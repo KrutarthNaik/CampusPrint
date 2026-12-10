@@ -1795,6 +1795,213 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             prod = runner.invoke(args=["setup-demo-accounts"])
             self.assertNotEqual(prod.exit_code, 0)
 
+    def test_student_profile_edit_password_change_and_navigation(self):
+        # Register student with optional college/department/roll number
+        reg = self.post(
+            "/register",
+            name="Priya Sharma",
+            email="priya@example.test",
+            password="priya-password-1",
+            college="School of Engineering",
+            department="Computer Science",
+            roll_number="CS24B101",
+        )
+        self.assertIn(b"Account created", reg.data)
+
+        # Login and verify consistent student navigation + dashboard overview + profile fields
+        dash = self.login("priya@example.test", "priya-password-1")
+        self.assertIn(b"/student/account", dash.data)
+        self.assertIn(b"/student/complaints", dash.data)
+        self.assertIn(b"CS24B101", dash.data)
+
+        acct = self.client.get("/student/account")
+        self.assertEqual(acct.status_code, 200)
+        self.assertIn(b"School of Engineering", acct.data)
+        self.assertIn(b"Computer Science", acct.data)
+        self.assertIn(b"CS24B101", acct.data)
+
+        # Cannot take an already registered email
+        conflict = self.post(
+            "/student/account/profile",
+            name="Priya Sharma",
+            email="other@example.test",
+            college="School of Engineering",
+            department="Computer Science",
+            roll_number="CS24B101",
+        )
+        self.assertEqual(conflict.status_code, 409)
+
+        # Edit profile and verify persistence
+        updated = self.post(
+            "/student/account/profile",
+            name="Priya S. Rao",
+            email="priya.rao@example.test",
+            college="Institute of Technology",
+            department="Electrical Engineering",
+            roll_number="EE24B209",
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertIn(b"Student profile updated", updated.data)
+        self.assertIn(b"Institute of Technology", updated.data)
+        self.assertIn(b"EE24B209", updated.data)
+
+        # Secure password change: wrong current password rejected, mismatch rejected, valid update works
+        wrong_pw = self.post(
+            "/student/account/password",
+            current_password="wrong-password",
+            new_password="new-strong-password-1",
+            confirm_password="new-strong-password-1",
+        )
+        self.assertEqual(wrong_pw.status_code, 403)
+        mismatch = self.post(
+            "/student/account/password",
+            current_password="priya-password-1",
+            new_password="new-strong-password-1",
+            confirm_password="different-password-2",
+        )
+        self.assertEqual(mismatch.status_code, 400)
+
+        changed = self.post(
+            "/student/account/password",
+            current_password="priya-password-1",
+            new_password="new-strong-password-1",
+            confirm_password="new-strong-password-1",
+        )
+        self.assertIn(b"Password updated successfully", changed.data)
+
+        self.post("/logout")
+        self.assertNotIn(b"Your print desk", self.login("priya.rao@example.test", "priya-password-1").data)
+        self.assertIn(b"Your print desk", self.login("priya.rao@example.test", "new-strong-password-1").data)
+
+    def test_student_complaints_and_strict_cross_student_isolation(self):
+        # Student A places an order
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            order_a = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+
+        # Student A submits an order-linked complaint and a general complaint
+        r1 = self.post(
+            "/student/complaints",
+            category="Print quality",
+            order_id=str(order_a),
+            subject="Slight toner streak on page 1",
+            description="Page 1 of the printed notes has vertical streaks near the margin.",
+        )
+        self.assertIn(b"submitted", r1.data)
+        self.assertIn(b"Slight toner streak on page 1", r1.data)
+
+        r2 = self.post(
+            "/student/complaints",
+            category="Queue / delay",
+            order_id="",
+            subject="Queue screen delayed",
+            description="Estimated pickup time remained unchanged for fifteen minutes.",
+        )
+        self.assertIn(b"Queue screen delayed", r2.data)
+
+        with campusprint.app.app_context():
+            complaint_a = campusprint.db().execute("SELECT id FROM complaints WHERE order_id=?", (order_a,)).fetchone()["id"]
+
+        # Register Student B: must NOT see Student A's order/complaint/receipt/notifications or link Student A's order
+        self.post("/register", name="Second Student", email="second@example.test", password="second-password-1")
+        self.login("second@example.test", "second-password-1")
+
+        b_complaints = self.client.get("/student/complaints")
+        self.assertEqual(b_complaints.status_code, 200)
+        self.assertNotIn(b"Slight toner streak on page 1", b_complaints.data)
+
+        # Cross-student access checks -> 403 / 404
+        self.assertEqual(self.client.get(f"/student/complaints/{complaint_a}").status_code, 403)
+        self.assertEqual(
+            self.post(
+                "/student/complaints",
+                category="Print quality",
+                order_id=str(order_a),
+                subject="Trying to probe another order",
+                description="Attempting to attach a complaint to someone else's order id.",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.client.get(f"/orders/{order_a}/payment").status_code, 403)
+        self.assertEqual(self.client.get(f"/orders/{order_a}/receipt").status_code, 403)
+        self.assertEqual(self.client.get(f"/shop/{order_a}/pdf").status_code, 403)
+
+        # Shopkeeper updates Student A's complaint status & resolution note
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.client.get("/student/account").status_code, 403)
+        self.assertEqual(self.client.get("/student/complaints").status_code, 403)
+        upd = self.post(
+            f"/complaints/{complaint_a}/status",
+            status="Resolved",
+            resolution_note="Reprinted cleanly and verified at the desk.",
+        )
+        self.assertIn(b"Updated complaint", upd.data)
+
+        # Student A sees updated status, resolution note, and in-app notification
+        self.login("other@example.test", "other-password")
+        detail = self.client.get(f"/student/complaints/{complaint_a}")
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(b"Resolved", detail.data)
+        self.assertIn(b"Reprinted cleanly and verified at the desk.", detail.data)
+        notices = self.client.get("/notifications/status").json["notifications"]
+        self.assertTrue(any(f"Complaint #{complaint_a} resolved" == n["title"] for n in notices))
+
+    def test_student_account_deletion_request_and_admin_anonymization(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        self.login("other@example.test", "other-password")
+        # Student creates an unpaid Cash order (Awaiting acceptance) and updates profile
+        self.create_order(payment_method="Cash")
+        self.post("/student/account/profile", name="Other Student", email="other@example.test", college="Campus College", department="Physics", roll_number="PH21001")
+
+        # Wrong password rejected on deletion request; valid request can be withdrawn and re-submitted
+        self.assertEqual(
+            self.post("/student/account/delete-request", current_password="wrong-password", reason="Done studying").status_code,
+            403,
+        )
+        req1 = self.post("/student/account/delete-request", current_password="other-password", reason="Leaving campus")
+        self.assertIn(b"Pending administrator review", req1.data)
+        withdrawn = self.post("/student/account/delete-cancel")
+        self.assertIn(b"withdrawn", withdrawn.data)
+
+        # Keep an isolated active student session to verify instant invalidation on approval
+        student_client = campusprint.app.test_client()
+        student_client.get("/login")
+        with student_client.session_transaction() as sess:
+            s_csrf = sess["csrf"]
+        student_client.post("/login", data={"email": "other@example.test", "password": "other-password", "csrf": s_csrf})
+        with student_client.session_transaction() as sess:
+            s_csrf = sess["csrf"]
+        student_client.post("/student/account/delete-request", data={"current_password": "other-password", "reason": "Graduated", "csrf": s_csrf}, follow_redirects=True)
+
+        with campusprint.app.app_context():
+            uid = campusprint.db().execute("SELECT id FROM users WHERE email='other@example.test'").fetchone()["id"]
+            oid = campusprint.db().execute("SELECT id FROM orders WHERE user_id=?", (uid,)).fetchone()["id"]
+
+        # Admin cannot approve while student still has an active order awaiting acceptance
+        self.login("admin@example.test", "AdminStrongPassword1")
+        blocked = self.post(f"/admin/users/{uid}/deletion", decision="approve", note="Attempting early delete")
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn(b"active or unsettled print orders remain", blocked.data)
+
+        # Student cancels the unpaid order, then admin approves deletion
+        student_client.post(f"/orders/{oid}/cancel", data={"reason": "No longer needed", "csrf": s_csrf}, follow_redirects=True)
+        approved = self.post(f"/admin/users/{uid}/deletion", decision="approve", note="No active orders remain")
+        self.assertIn(b"Approved deletion and anonymized profile", approved.data)
+
+        # Verify PII anonymized while order financial row preserved, active session cleared, and login blocked
+        with campusprint.app.app_context():
+            u_row = campusprint.db().execute("SELECT name,email,college,department,roll_number,status,deletion_status FROM users WHERE id=?", (uid,)).fetchone()
+            o_row = campusprint.db().execute("SELECT id,status,total_paise FROM orders WHERE id=?", (oid,)).fetchone()
+        self.assertEqual((u_row["status"], u_row["deletion_status"], u_row["college"], u_row["department"], u_row["roll_number"]), ("deleted", "approved", "", "", ""))
+        self.assertNotEqual(u_row["email"], "other@example.test")
+        self.assertEqual(o_row["status"], "Cancelled")
+        self.assertEqual(student_client.get("/student", follow_redirects=False).status_code, 302)
+        self.assertEqual(self.post("/login", email="other@example.test", password="other-password").status_code, 200)  # email no longer exists -> invalid credentials
+
 
 if __name__ == "__main__":
     unittest.main()

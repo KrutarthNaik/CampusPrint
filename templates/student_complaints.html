@@ -1,0 +1,86 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">STUDENT SUPPORT</p>
+<div class="split">
+  <h1>Complaints &amp; Status Tracking</h1>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('student') }}">Back to print desk</a>
+    <a class="button secondary" href="{{ url_for('student_account') }}">Account &amp; profile</a>
+  </div>
+</div>
+
+{% if selected_complaint %}
+<section class="panel" style="margin-bottom:24px">
+  <div class="split">
+    <h2>Complaint #{{ selected_complaint.id }} · {{ selected_complaint.subject }}</h2>
+    <span class="tag">{{ selected_complaint.status }}</span>
+  </div>
+  <p class="muted">Category: {{ selected_complaint.category }}{% if selected_complaint.order_id %} · Related order #{{ selected_complaint.order_id }} ({{ selected_complaint.order_filename }}){% endif %} · Submitted {{ selected_complaint.created }}</p>
+  <p>{{ selected_complaint.description }}</p>
+  {% if selected_complaint.resolution_note %}
+    <p class="notice"><strong>Resolution note:</strong> {{ selected_complaint.resolution_note }}</p>
+  {% endif %}
+  <a class="button secondary" href="{{ url_for('student_complaints') }}">Show all my complaints</a>
+</section>
+{% endif %}
+
+<div class="layout">
+  <form class="panel" method="post" action="{{ url_for('student_complaints') }}">
+    <h2>Submit a complaint</h2>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Category
+      <select name="category" required>
+        {% for cat in categories %}
+          <option value="{{ cat }}">{{ cat }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Related order (optional)
+      <select name="order_id">
+        <option value="">General complaint (no specific order)</option>
+        {% for o in student_orders %}
+          <option value="{{ o.id }}">#{{ o.id }} · {{ o.filename }} ({{ o.status }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Subject<input type="text" name="subject" minlength="3" maxlength="120" required placeholder="For example: Color pages had ink streaks"></label>
+    <label>Description<textarea name="description" minlength="10" maxlength="1500" rows="5" required placeholder="Describe the issue clearly so the print shop or admin can resolve it."></textarea></label>
+    <button type="submit">Submit complaint</button>
+  </form>
+
+  <section class="panel">
+    <h2>My complaints ({{ complaints|length }})</h2>
+    <form class="filter-grid" method="get" action="{{ url_for('student_complaints') }}">
+      <label>Search<input type="text" name="q" value="{{ filters.q }}" placeholder="Complaint #id, order #id, subject"></label>
+      <label>Status
+        <select name="status">
+          <option value="">All statuses</option>
+          {% for st in statuses %}
+            <option value="{{ st }}" {{ 'selected' if filters.status==st }}>{{ st }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <div>
+        <button type="submit">Filter</button>
+        {% if has_filters %}<a class="button secondary" href="{{ url_for('student_complaints') }}">Reset</a>{% endif %}
+      </div>
+    </form>
+    {% for c in complaints %}
+      <article class="order" id="complaint-{{ c.id }}">
+        <div class="split">
+          <strong>#{{ c.id }} · {{ c.subject }}</strong>
+          <span class="tag">{{ c.status }}</span>
+        </div>
+        <p class="muted">{{ c.category }}{% if c.order_id %} · Order #{{ c.order_id }} ({{ c.order_filename }}){% endif %} · Submitted {{ c.created }} · Updated {{ c.updated }}</p>
+        <p>{{ c.description }}</p>
+        {% if c.resolution_note %}
+          <p class="notice"><strong>Resolution note:</strong> {{ c.resolution_note }}{% if c.resolved_at %} ({{ c.resolved_at }}){% endif %}</p>
+        {% endif %}
+        <a href="{{ url_for('student_complaint_detail', cid=c.id) }}">View complaint details</a>
+      </article>
+    {% else %}
+      <p class="muted">No complaints match your current filter.</p>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}

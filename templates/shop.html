@@ -232,6 +232,40 @@
   {% endif %}
 </section>
 
+<section class="panel"><h2>Student complaints</h2>
+{% if complaints %}
+<div class="tablewrap">
+  <table>
+    <thead><tr><th>ID</th><th>Student</th><th>Order</th><th>Category &amp; Subject</th><th>Status</th><th>Update</th></tr></thead>
+    <tbody>
+    {% for c in complaints %}
+      <tr>
+        <td>#{{ c.id }}</td>
+        <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}</span></td>
+        <td>{% if c.order_id %}#{{ c.order_id }} ({{ c.order_filename }}){% else %}General{% endif %}</td>
+        <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span></td>
+        <td><span class="tag">{{ c.status }}</span></td>
+        <td>
+          <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <select name="status">
+              {% for st in complaint_statuses %}
+                <option value="{{ st }}" {{ 'selected' if c.status==st }}>{{ st }}</option>
+              {% endfor %}
+            </select>
+            <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Resolution note">
+            <button class="secondary">Update complaint</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="muted">No student complaints filed yet.</p>
+{% endif %}
+</section>
 <section class="panel"><h2>Payment &amp; order status audit log</h2>{% for log in order_audits %}<p class="order">#{{ log.order_id }} · {{ log.event_type }}{% if log.old_status != log.new_status %} · status: {{ log.old_status or 'None' }} → {{ log.new_status }}{% endif %}{% if log.old_payment != log.new_payment %} · payment: {{ log.old_payment or 'None' }} → {{ log.new_payment }}{% endif %}{% if log.amount_paise is not none %} · ₹{{ money(log.amount_paise) }}{% endif %} · {{ log.actor_name or log.actor_role }} ({{ log.actor_role }}){% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No payment or status audit events recorded yet.</p>{% endfor %}</section>
 <section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<p class="muted">No priority changes recorded.</p>{% endfor %}</section>
 {% endblock %}

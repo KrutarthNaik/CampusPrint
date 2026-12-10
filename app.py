@@ -42,6 +42,8 @@ ROOT=Path(os.getenv('CAMPUSPRINT_INSTANCE_DIR') or app.instance_path); ROOT.mkdi
 UPLOAD=ROOT/'uploads'; UPLOAD.mkdir(mode=0o700,exist_ok=True)
 UPI=os.getenv('SHOP_UPI_ID','')
 STATES=['Queued','Printing','Ready','Collected']
+COMPLAINT_CATEGORIES=('Print quality','Payment / refund','Queue / delay','Missing pages / binding','Pickup / QR issue','Other')
+COMPLAINT_STATUSES=('Open','In review','Resolved','Closed')
 DUMMY_PASSWORD_HASH=generate_password_hash('campusprint-dummy-password-check')
 
 def db():
@@ -58,10 +60,10 @@ def close(_):
     if 'db' in g: g.db.close()
 
 def init():
-    db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student',status TEXT NOT NULL DEFAULT 'active',created TEXT DEFAULT CURRENT_TIMESTAMP,approved_by INTEGER REFERENCES users(id),approved_at TEXT,suspended_reason TEXT NOT NULL DEFAULT '');
+    db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student',status TEXT NOT NULL DEFAULT 'active',created TEXT DEFAULT CURRENT_TIMESTAMP,approved_by INTEGER REFERENCES users(id),approved_at TEXT,suspended_reason TEXT NOT NULL DEFAULT '',college TEXT NOT NULL DEFAULT '',department TEXT NOT NULL DEFAULT '',roll_number TEXT NOT NULL DEFAULT '',deletion_status TEXT NOT NULL DEFAULT '',deletion_reason TEXT NOT NULL DEFAULT '',deletion_requested_at TEXT,deletion_decided_at TEXT,deletion_decision_note TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);''')
     user_columns={row['name'] for row in db().execute('PRAGMA table_info(users)')}
-    for name, definition in [('status',"TEXT NOT NULL DEFAULT 'active'"), ('created',"TEXT NOT NULL DEFAULT ''"), ('approved_by','INTEGER REFERENCES users(id)'), ('approved_at','TEXT'), ('suspended_reason',"TEXT NOT NULL DEFAULT ''")]:
+    for name, definition in [('status',"TEXT NOT NULL DEFAULT 'active'"), ('created',"TEXT NOT NULL DEFAULT ''"), ('approved_by','INTEGER REFERENCES users(id)'), ('approved_at','TEXT'), ('suspended_reason',"TEXT NOT NULL DEFAULT ''"), ('college',"TEXT NOT NULL DEFAULT ''"), ('department',"TEXT NOT NULL DEFAULT ''"), ('roll_number',"TEXT NOT NULL DEFAULT ''"), ('deletion_status',"TEXT NOT NULL DEFAULT ''"), ('deletion_reason',"TEXT NOT NULL DEFAULT ''"), ('deletion_requested_at','TEXT'), ('deletion_decided_at','TEXT'), ('deletion_decision_note',"TEXT NOT NULL DEFAULT ''")]:
         if name not in user_columns: db().execute(f'ALTER TABLE users ADD COLUMN {name} {definition}')
     db().execute("UPDATE users SET status='active' WHERE status IS NULL OR status=''")
     db().execute("UPDATE users SET created=CURRENT_TIMESTAMP WHERE created IS NULL OR created=''")
@@ -109,6 +111,14 @@ def init():
         actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,actor_role TEXT NOT NULL,action TEXT NOT NULL,
         details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_account_audit_created ON account_audit_logs(id DESC)')
+    db().execute('''CREATE TABLE IF NOT EXISTS complaints(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,category TEXT NOT NULL,
+        subject TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Open',
+        resolution_note TEXT NOT NULL DEFAULT '',resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,resolved_at TEXT)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_user_id ON complaints(user_id,id DESC)')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status,id DESC)')
     db().execute('''CREATE TABLE IF NOT EXISTS rate_limits(
         id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,actor TEXT NOT NULL,ts INTEGER NOT NULL)''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup ON rate_limits(scope,actor,ts)')
@@ -145,6 +155,11 @@ def dashboard_endpoint(role):
     if role=='shop': return 'shop'
     return 'student'
 
+def clean_profile_text(value,max_len):
+    text=(value or '').strip()
+    if len(text)>max_len or any(ord(ch)<32 for ch in text): return None
+    return text
+
 def valid_user_fields(name,email,password):
     valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
     valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
@@ -169,6 +184,7 @@ def protect():
             session.clear()
             if status=='suspended': flash('Your account has been suspended. Contact an administrator.')
             elif status=='pending_approval': flash('Your shopkeeper account is awaiting administrator approval.')
+            elif status=='deleted': flash('This account has been deleted.')
             return redirect(url_for('login'))
         session['name']=u['name']
         session['role']=u['role']
@@ -230,6 +246,7 @@ def auth(*roles):
                 session.clear()
                 if status=='suspended': flash('Your account has been suspended. Contact an administrator.')
                 elif status=='pending_approval': flash('Your shopkeeper account is awaiting administrator approval.')
+                elif status=='deleted': flash('This account has been deleted.')
                 return redirect(url_for('login'))
             session['name']=u['name']
             session['role']=u['role']
@@ -249,10 +266,14 @@ def register():
         requested_role=(request.form.get('role') or '').strip().lower()
         if requested_role not in ('','student'): abort(403)
         name=request.form.get('name','').strip(); email=request.form.get('email','').strip().lower(); password=request.form.get('password','')
-        if not valid_user_fields(name,email,password): flash('Enter a name (max 100 chars), valid email and password of 8–128 characters.')
+        college=clean_profile_text(request.form.get('college',''),120)
+        department=clean_profile_text(request.form.get('department',''),120)
+        roll_number=clean_profile_text(request.form.get('roll_number',''),50)
+        if not valid_user_fields(name,email,password) or college is None or department is None or roll_number is None:
+            flash('Enter a name (max 100 chars), valid email, optional academic profile fields and password of 8–128 characters.')
         else:
             try:
-                cur=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,'student','active',CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password)))
+                cur=db().execute("INSERT INTO users(name,email,password,role,status,created,college,department,roll_number) VALUES(?,?,?,'student','active',CURRENT_TIMESTAMP,?,?,?)",(name,email,generate_password_hash(password),college,department,roll_number))
                 log_account_audit(cur.lastrowid,'student_registered',email,actor_id=cur.lastrowid,actor_role='student')
                 db().commit()
                 flash('Account created. Sign in.'); return redirect(url_for('login'))
@@ -306,6 +327,9 @@ def handle_login(route_role=None):
                 return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
             if u['status']=='suspended':
                 flash('This account is suspended. Contact an administrator.')
+                return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
+            if u['status']=='deleted':
+                flash('This account has been deleted.')
                 return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
             if u['status']!='active':
                 flash('This shopkeeper account is pending administrator approval.')
@@ -630,7 +654,202 @@ def render_student(pickup_data=None):
     reorder_raw=(request.args.get('reorder') or '').strip()
     reorder_prefill=db().execute('SELECT * FROM orders WHERE id=? AND user_id=?',(int(reorder_raw),session['uid'])).fetchone() if reorder_raw.isdigit() else None
     availability,estimates,statuses=queue_snapshot(session['uid'])
-    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
+    student_profile=db().execute('SELECT id,name,email,college,department,roll_number,created FROM users WHERE id=?',(session['uid'],)).fetchone()
+    active_orders_count=sum(1 for o in all_orders if o['status'] in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready'))
+    open_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE user_id=? AND status IN ('Open','In review')",(session['uid'],)).fetchone()[0]
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
+
+def student_account_context(uid):
+    user=db().execute('SELECT id,name,email,role,status,created,college,department,roll_number,deletion_status,deletion_reason,deletion_requested_at,deletion_decided_at,deletion_decision_note FROM users WHERE id=?',(uid,)).fetchone()
+    orders=db().execute('SELECT * FROM orders WHERE user_id=?',(uid,)).fetchall()
+    docs=documents_for([o['id'] for o in orders])
+    active_orders=sum(1 for o in orders if o['status'] in ('Awaiting acceptance','Queued','Printing','Ready') or (o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid' and o['status'] not in ('Cancelled','Rejected')))
+    open_complaints=db().execute("SELECT COUNT(*) FROM complaints WHERE user_id=? AND status IN ('Open','In review')",(uid,)).fetchone()[0]
+    return dict(user=user,total_orders=len(orders),active_orders=active_orders,paper_saved=completed_paper_savings(orders,docs),open_complaints=open_complaints)
+
+@app.get('/student/account')
+@auth('student')
+def student_account():
+    return render_template('student_account.html',**student_account_context(session['uid']))
+
+@app.post('/student/account/profile')
+@auth('student')
+def student_update_profile():
+    name=request.form.get('name','').strip()
+    email=request.form.get('email','').strip().lower()
+    college=clean_profile_text(request.form.get('college',''),120)
+    department=clean_profile_text(request.form.get('department',''),120)
+    roll_number=clean_profile_text(request.form.get('roll_number',''),50)
+    valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
+    valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
+    if not valid_name or not valid_email or college is None or department is None or roll_number is None:
+        flash('Enter a valid name, email, and profile details without control characters.')
+        return render_template('student_account.html',**student_account_context(session['uid'])),400
+    try:
+        db().execute('UPDATE users SET name=?,email=?,college=?,department=?,roll_number=? WHERE id=?',(name,email,college,department,roll_number,session['uid']))
+        log_account_audit(session['uid'],'profile_updated',f'{email} | {college} | {department} | {roll_number}')
+        db().commit()
+        session['name']=name
+        flash('Student profile updated.')
+        return redirect(url_for('student_account'))
+    except sqlite3.IntegrityError:
+        db().rollback()
+        flash('Email is already registered to another account.')
+        return render_template('student_account.html',**student_account_context(session['uid'])),409
+
+@app.post('/student/account/password')
+@auth('student')
+def student_change_password():
+    actor=f"user:{session['uid']}"
+    limit=max(1,int(app.config.get('LOGIN_RATE_LIMIT',5)))
+    window=max(1,int(app.config.get('LOGIN_RATE_WINDOW',300)))
+    if is_rate_limited('pw_change',actor,limit,window):
+        return abort_rate_limited(window,'Too many incorrect password attempts. Please wait before trying again.')
+    current_password=request.form.get('current_password','')
+    new_password=request.form.get('new_password','')
+    confirm_password=request.form.get('confirm_password','')
+    user_row=db().execute('SELECT password FROM users WHERE id=?',(session['uid'],)).fetchone()
+    if len(current_password)>128 or not user_row or not check_password_hash(user_row['password'],current_password):
+        record_rate_event('pw_change',actor,window)
+        db().commit()
+        flash('Current password is incorrect.')
+        return render_template('student_account.html',**student_account_context(session['uid'])),403
+    if not 8<=len(new_password)<=128:
+        flash('New password must be between 8 and 128 characters.')
+        return render_template('student_account.html',**student_account_context(session['uid'])),400
+    if new_password!=confirm_password:
+        flash('New password and confirmation do not match.')
+        return render_template('student_account.html',**student_account_context(session['uid'])),400
+    db().execute('UPDATE users SET password=? WHERE id=?',(generate_password_hash(new_password),session['uid']))
+    log_account_audit(session['uid'],'password_changed','Student updated password')
+    db().commit()
+    session['csrf']=secrets.token_hex(24)
+    session['issued_at']=int(time.time())
+    flash('Password updated successfully.')
+    return redirect(url_for('student_account'))
+
+@app.post('/student/account/delete-request')
+@auth('student')
+def student_request_deletion():
+    actor=f"user:{session['uid']}"
+    limit=max(1,int(app.config.get('LOGIN_RATE_LIMIT',5)))
+    window=max(1,int(app.config.get('LOGIN_RATE_WINDOW',300)))
+    if is_rate_limited('pw_change',actor,limit,window):
+        return abort_rate_limited(window,'Too many incorrect password attempts. Please wait before trying again.')
+    current_password=request.form.get('current_password','')
+    reason=clean_profile_text(request.form.get('reason',''),250)
+    user_row=db().execute('SELECT password,deletion_status FROM users WHERE id=?',(session['uid'],)).fetchone()
+    if len(current_password)>128 or not user_row or not check_password_hash(user_row['password'],current_password):
+        record_rate_event('pw_change',actor,window)
+        db().commit()
+        flash('Current password is incorrect.')
+        return render_template('student_account.html',**student_account_context(session['uid'])),403
+    if reason is None or len(reason)<3:
+        flash('Provide a deletion reason (3–250 characters).')
+        return render_template('student_account.html',**student_account_context(session['uid'])),400
+    if user_row['deletion_status']=='pending':
+        flash('An account deletion request is already pending administrator review.')
+        return redirect(url_for('student_account'))
+    db().execute("UPDATE users SET deletion_status='pending', deletion_reason=?, deletion_requested_at=CURRENT_TIMESTAMP, deletion_decided_at=NULL, deletion_decision_note='' WHERE id=?",(reason,session['uid']))
+    log_account_audit(session['uid'],'account_deletion_requested',reason)
+    db().commit()
+    flash('Account deletion request submitted for administrator review.')
+    return redirect(url_for('student_account'))
+
+@app.post('/student/account/delete-cancel')
+@auth('student')
+def student_cancel_deletion():
+    cur=db().execute("UPDATE users SET deletion_status='', deletion_reason='', deletion_requested_at=NULL WHERE id=? AND deletion_status='pending'",(session['uid'],))
+    if cur.rowcount:
+        log_account_audit(session['uid'],'account_deletion_cancelled','Student withdrew deletion request')
+        db().commit()
+        flash('Account deletion request withdrawn.')
+    return redirect(url_for('student_account'))
+
+def render_student_complaints(selected_complaint=None,status_code=200):
+    status_filter=(request.args.get('status') or '').strip()
+    if status_filter not in COMPLAINT_STATUSES:
+        status_filter=''
+    q=(request.args.get('q') or '').strip()
+    clauses=['c.user_id=?']; params=[session['uid']]
+    if status_filter:
+        clauses.append('c.status=?'); params.append(status_filter)
+    if q:
+        like=f'%{q.lower()}%'
+        if q.isdigit():
+            clauses.append('(c.id=? OR c.order_id=? OR LOWER(c.subject) LIKE ? OR LOWER(c.description) LIKE ?)')
+            params.extend([int(q),int(q),like,like])
+        else:
+            clauses.append('(LOWER(c.subject) LIKE ? OR LOWER(c.description) LIKE ? OR LOWER(c.category) LIKE ?)')
+            params.extend([like,like,like])
+    where='WHERE '+' AND '.join(clauses)
+    complaints=db().execute(f'''SELECT c.*, o.filename AS order_filename, o.status AS order_status
+        FROM complaints c LEFT JOIN orders o ON o.id=c.order_id
+        {where} ORDER BY c.id DESC''',params).fetchall()
+    student_orders=db().execute('SELECT id,filename,status,created FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 100',(session['uid'],)).fetchall()
+    return render_template(
+        'student_complaints.html',
+        complaints=complaints,
+        student_orders=student_orders,
+        categories=COMPLAINT_CATEGORIES,
+        statuses=COMPLAINT_STATUSES,
+        selected_complaint=selected_complaint,
+        filters={'status':status_filter,'q':q},
+        has_filters=bool(status_filter or q),
+    ),status_code
+
+@app.route('/student/complaints',methods=['GET','POST'])
+@auth('student')
+def student_complaints():
+    if request.method=='POST':
+        category=(request.form.get('category') or '').strip()
+        subject=clean_profile_text(request.form.get('subject',''),120)
+        description=(request.form.get('description') or '').strip()
+        order_raw=(request.form.get('order_id') or '').strip()
+        if category not in COMPLAINT_CATEGORIES: abort(400)
+        if subject is None or len(subject)<3 or not 10<=len(description)<=1500:
+            flash('Enter a subject (3–120 chars) and description (10–1500 chars).')
+            return render_student_complaints(status_code=400)
+        order_id=None
+        if order_raw:
+            if not order_raw.isdigit() or int(order_raw)<=0: abort(400)
+            ord_row=db().execute('SELECT id,user_id FROM orders WHERE id=?',(int(order_raw),)).fetchone()
+            if not ord_row: abort(404)
+            if ord_row['user_id']!=session['uid']: abort(403)
+            order_id=ord_row['id']
+        cur=db().execute("INSERT INTO complaints(user_id,order_id,category,subject,description,status) VALUES(?,?,?,?,?,'Open')",(session['uid'],order_id,category,subject,description))
+        log_account_audit(session['uid'],'complaint_submitted',f'Complaint #{cur.lastrowid}: {subject}')
+        db().commit()
+        flash(f'Complaint #{cur.lastrowid} submitted. Track updates below.')
+        return redirect(url_for('student_complaints'))
+    return render_student_complaints()
+
+@app.get('/student/complaints/<int:cid>')
+@auth('student')
+def student_complaint_detail(cid):
+    c=db().execute('''SELECT c.*, o.filename AS order_filename, o.status AS order_status
+        FROM complaints c LEFT JOIN orders o ON o.id=c.order_id WHERE c.id=?''',(cid,)).fetchone()
+    if not c: abort(404)
+    if c['user_id']!=session['uid']: abort(403)
+    return render_student_complaints(selected_complaint=c)
+
+@app.post('/complaints/<int:cid>/status')
+@auth('shop','admin')
+def update_complaint_status(cid):
+    c=db().execute('SELECT * FROM complaints WHERE id=?',(cid,)).fetchone()
+    if not c: abort(404)
+    new_status=(request.form.get('status') or '').strip()
+    note=clean_profile_text(request.form.get('resolution_note',''),500)
+    if new_status not in COMPLAINT_STATUSES or note is None: abort(400)
+    resolved_by=session['uid'] if new_status in ('Resolved','Closed') else c['resolved_by']
+    resolved_at=datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S') if new_status in ('Resolved','Closed') else None
+    db().execute('UPDATE complaints SET status=?, resolution_note=?, resolved_by=?, resolved_at=?, updated=CURRENT_TIMESTAMP WHERE id=?',(new_status,note,resolved_by,resolved_at,cid))
+    if c['order_id']:
+        notify_student(c['order_id'],f'complaint-status:{cid}:{new_status}:{int(time.time())}',f'Complaint #{cid} {new_status.lower()}',f'Complaint "{c["subject"]}" marked {new_status}.')
+    log_account_audit(c['user_id'],'complaint_updated',f'Complaint #{cid} -> {new_status}')
+    db().commit()
+    flash(f'Updated complaint #{cid} to {new_status}.')
+    return redirect(url_for('admin_dashboard' if session['role']=='admin' else 'shop'))
 
 @app.get('/queue/status')
 @auth('student','shop')
@@ -1478,6 +1697,9 @@ def shop():
     downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
     audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
     order_audits=db().execute('''SELECT l.*,u.name AS actor_name FROM order_audit_logs l LEFT JOIN users u ON u.id=l.actor_id ORDER BY l.id DESC LIMIT 30''').fetchall()
+    complaints=db().execute('''SELECT c.*, u.name AS student_name, u.email AS student_email, o.filename AS order_filename
+        FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id
+        ORDER BY CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''').fetchall()
     return render_template(
         'shop.html',
         orders=all_orders,
@@ -1501,6 +1723,8 @@ def shop():
         downtime_minutes=downtime_minutes,
         audits=audits,
         order_audits=order_audits,
+        complaints=complaints,
+        complaint_statuses=COMPLAINT_STATUSES,
         can_download_pdf=can_download_order_pdf,
         order_financials=order_financials,
     )
@@ -1977,9 +2201,7 @@ def pdf_document(oid,document_id):
     response.headers['Cache-Control']='private, no-store'
     return response
 
-@app.get('/admin')
-@auth('admin')
-def admin_dashboard():
+def admin_dashboard_context():
     q=(request.args.get('q') or '').strip()
     role_filter=normalize_role(request.args.get('role')) or ''
     status_filter=(request.args.get('status') or '').strip().lower()
@@ -2001,6 +2223,10 @@ def admin_dashboard():
     where=('WHERE '+' AND '.join(clauses)) if clauses else ''
     users_list=db().execute(f'SELECT users.*, approver.name AS approver_name FROM users LEFT JOIN users approver ON approver.id=users.approved_by {where} ORDER BY users.id DESC',params).fetchall()
     pending_shops=db().execute("SELECT * FROM users WHERE role='shop' AND status='pending_approval' ORDER BY id ASC").fetchall()
+    pending_deletions=db().execute("SELECT * FROM users WHERE role='student' AND deletion_status='pending' ORDER BY deletion_requested_at ASC, id ASC").fetchall()
+    complaints=db().execute('''SELECT c.*, u.name AS student_name, u.email AS student_email, o.filename AS order_filename
+        FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id
+        ORDER BY CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''').fetchall()
     summary_row=db().execute('''SELECT
         COUNT(*) AS total_users,
         SUM(CASE WHEN role='student' THEN 1 ELSE 0 END) AS students_count,
@@ -2016,16 +2242,23 @@ def admin_dashboard():
         LEFT JOIN users tu ON tu.id=l.target_user_id
         LEFT JOIN users au ON au.id=l.actor_id
         ORDER BY l.id DESC LIMIT 40''').fetchall()
-    return render_template(
-        'admin.html',
+    return dict(
         users_list=users_list,
         pending_shops=pending_shops,
+        pending_deletions=pending_deletions,
+        complaints=complaints,
+        complaint_statuses=COMPLAINT_STATUSES,
         summary=summary_row,
         order_summary=order_row,
         audit_logs=audit_logs,
         filters={'q':q,'role':role_filter,'status':status_filter},
         has_filters=bool(q or role_filter or status_filter),
     )
+
+@app.get('/admin')
+@auth('admin')
+def admin_dashboard():
+    return render_template('admin.html',**admin_dashboard_context())
 
 @app.post('/admin/shopkeepers')
 @auth('admin')
@@ -2086,6 +2319,36 @@ def admin_update_user_status(uid):
         log_account_audit(uid,'account_activated',target['email'])
         flash(f'Activated account {target["email"]}.')
     db().commit()
+    return redirect(url_for('admin_dashboard'))
+
+@app.post('/admin/users/<int:uid>/deletion')
+@auth('admin')
+def admin_process_deletion_request(uid):
+    decision=(request.form.get('decision') or '').strip().lower()
+    note=clean_profile_text(request.form.get('note',''),200)
+    if decision not in ('approve','reject') or note is None: abort(400)
+    target=db().execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+    if not target: abort(404)
+    if target['role']!='student' or target['deletion_status']!='pending': abort(400)
+    if decision=='reject':
+        msg=note or 'Declined by administrator'
+        db().execute("UPDATE users SET deletion_status='rejected', deletion_decided_at=CURRENT_TIMESTAMP, deletion_decision_note=? WHERE id=?",(msg,uid))
+        log_account_audit(uid,'account_deletion_rejected',f'{target["email"]}: {msg}')
+        db().commit()
+        flash(f'Declined deletion request for {target["email"]}.')
+        return redirect(url_for('admin_dashboard'))
+    active_count=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND (status IN ('Awaiting acceptance','Queued','Printing','Ready') OR (payment_method='Cash' AND cash_accepted=1 AND payment='Unpaid' AND status NOT IN ('Cancelled','Rejected')))",(uid,)).fetchone()[0]
+    if active_count>0:
+        flash('Cannot delete student account while active or unsettled print orders remain.')
+        return render_template('admin.html',**admin_dashboard_context()),400
+    student_orders=db().execute('SELECT id FROM orders WHERE user_id=?',(uid,)).fetchall()
+    for row in student_orders:
+        purge_order_pdfs(row['id'],reason='Student account deleted',actor_id=session['uid'],actor_role='admin')
+    anonymized_email=f'deleted-{uid}-{secrets.token_hex(4)}@deleted.campus.local'
+    db().execute("UPDATE users SET name='Deleted Student', email=?, password=?, college='', department='', roll_number='', status='deleted', deletion_status='approved', deletion_decided_at=CURRENT_TIMESTAMP, deletion_decision_note=? WHERE id=?",(anonymized_email,generate_password_hash(secrets.token_urlsafe(32)),note or 'Approved and anonymized',uid))
+    log_account_audit(uid,'account_deletion_approved',f'Anonymized user #{uid}')
+    db().commit()
+    flash(f'Approved deletion and anonymized profile for user #{uid}.')
     return redirect(url_for('admin_dashboard'))
 
 @app.get('/health')

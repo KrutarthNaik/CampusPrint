@@ -1,0 +1,81 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">STUDENT ACCOUNT</p>
+<div class="split">
+  <h1>Account &amp; Profile</h1>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('student') }}">Back to print desk</a>
+    <a class="button secondary" href="{{ url_for('student_complaints') }}">Complaints</a>
+  </div>
+</div>
+
+<section class="metrics">
+  <div class="panel">Print orders<strong>{{ total_orders }} total</strong><span class="muted">{{ active_orders }} active or awaiting settlement</span></div>
+  <div class="panel">Paper saved<strong>{{ paper_saved }} sheets</strong><span class="muted">From completed double-sided prints</span></div>
+  <div class="panel">Support tickets<strong>{{ open_complaints }} open</strong><span class="muted"><a href="{{ url_for('student_complaints') }}">Manage complaints</a></span></div>
+</section>
+
+<div class="layout">
+  <section class="panel">
+    <h2>Student profile</h2>
+    <p class="muted">Member since {{ user.created or '—' }} · Role <span class="tag">{{ role_label(user.role) }}</span></p>
+    <form method="post" action="{{ url_for('student_update_profile') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Full name<input name="name" maxlength="100" value="{{ user.name }}" required></label>
+      <label>Email address<input type="email" name="email" maxlength="254" value="{{ user.email }}" required></label>
+      <label>College<input name="college" maxlength="120" value="{{ user.college }}" placeholder="For example: School of Engineering"></label>
+      <div class="settings-grid">
+        <label>Department<input name="department" maxlength="120" value="{{ user.department }}" placeholder="For example: Computer Science"></label>
+        <label>Roll number<input name="roll_number" maxlength="50" value="{{ user.roll_number }}" placeholder="For example: CS23B042"></label>
+      </div>
+      <button type="submit">Save profile</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Security &amp; password</h2>
+    <form method="post" action="{{ url_for('student_change_password') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Current password<input type="password" name="current_password" maxlength="128" required></label>
+      <label>New password (8–128 characters)<input type="password" name="new_password" minlength="8" maxlength="128" required></label>
+      <label>Confirm new password<input type="password" name="confirm_password" minlength="8" maxlength="128" required></label>
+      <button type="submit">Update password</button>
+    </form>
+    <hr>
+    <div class="split">
+      <div>
+        <strong>Session control</strong>
+        <p class="muted">Sign out on shared campus machines after downloading your pickup QR code.</p>
+      </div>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="secondary" type="submit">Sign out</button>
+      </form>
+    </div>
+  </section>
+</div>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Account deletion request</h2>
+  {% if user.deletion_status == 'pending' %}
+    <p class="notice">Deletion request status: <strong>Pending administrator review</strong> (submitted {{ user.deletion_requested_at }}). Reason: {{ user.deletion_reason }}</p>
+    <form method="post" action="{{ url_for('student_cancel_deletion') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="secondary" type="submit">Withdraw deletion request</button>
+    </form>
+  {% else %}
+    {% if user.deletion_status == 'rejected' %}
+      <p class="notice">Previous deletion request was declined{% if user.deletion_decided_at %} on {{ user.deletion_decided_at }}{% endif %}: {{ user.deletion_decision_note or 'Contact administrator' }}</p>
+    {% endif %}
+    <p class="muted">Request permanent profile anonymization. Order receipts and financial audit records are preserved after approval, and any active print orders must be completed or cancelled first.</p>
+    <form method="post" action="{{ url_for('student_request_deletion') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <div class="settings-grid">
+        <label>Reason for deletion request<input type="text" name="reason" minlength="3" maxlength="250" required placeholder="For example: Graduated / no longer using portal"></label>
+        <label>Confirm current password<input type="password" name="current_password" maxlength="128" required></label>
+      </div>
+      <button class="secondary" type="submit">Submit deletion request</button>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

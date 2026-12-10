@@ -134,6 +134,73 @@
 </section>
 
 <section class="panel" style="margin-top:24px">
+  <h2>Student account deletion requests</h2>
+  {% if pending_deletions %}
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Student</th><th>Profile</th><th>Reason &amp; Requested</th><th>Decision</th></tr></thead>
+      <tbody>
+      {% for u in pending_deletions %}
+        <tr>
+          <td>#{{ u.id }}</td>
+          <td><strong>{{ u.name }}</strong><br><span class="muted">{{ u.email }}</span></td>
+          <td>{{ u.college or '—' }} / {{ u.department or '—' }} ({{ u.roll_number or '—' }})</td>
+          <td>{{ u.deletion_reason }}<br><span class="muted">{{ u.deletion_requested_at }}</span></td>
+          <td>
+            <form method="post" action="{{ url_for('admin_process_deletion_request', uid=u.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input name="note" maxlength="200" placeholder="Decision note (optional)">
+              <button name="decision" value="approve">Approve &amp; anonymize</button>
+              <button name="decision" value="reject" class="secondary">Decline</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted">No pending student account deletion requests.</p>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Student complaints overview</h2>
+  {% if complaints %}
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Student</th><th>Order</th><th>Issue</th><th>Status</th><th>Update</th></tr></thead>
+      <tbody>
+      {% for c in complaints %}
+        <tr>
+          <td>#{{ c.id }}</td>
+          <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}</span></td>
+          <td>{% if c.order_id %}#{{ c.order_id }}{% else %}General{% endif %}</td>
+          <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span></td>
+          <td><span class="tag">{{ c.status }}</span></td>
+          <td>
+            <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <select name="status">
+                {% for st in complaint_statuses %}
+                  <option value="{{ st }}" {{ 'selected' if c.status==st }}>{{ st }}</option>
+                {% endfor %}
+              </select>
+              <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Resolution note">
+              <button class="secondary">Update</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted">No student complaints filed yet.</p>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-top:24px">
   <h2>Recent account audit log</h2>
   <div class="tablewrap">
     <table>

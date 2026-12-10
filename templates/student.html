@@ -2,6 +2,11 @@
 {% block content %}
 <p class="eyebrow">STUDENT WORKSPACE</p>
 <h1>Your print desk</h1>
+<section class="metrics" aria-label="Student portal overview">
+  <div class="panel">Active print jobs<strong>{{ active_orders_count }} active</strong><span class="muted">{{ all_orders_count }} total orders · <a href="#my-orders">Jump to history</a></span></div>
+  <div class="panel">Eco paper savings<strong>{{ paper_saved }} sheets</strong><span class="muted">Saved with double-sided printing</span></div>
+  <div class="panel">Profile &amp; support<strong>{{ student_profile.roll_number or student_profile.department or 'Student profile' }}</strong><span class="muted"><a href="{{ url_for('student_account') }}">Edit profile &amp; password</a> · <a href="{{ url_for('student_complaints') }}">{{ open_complaints_count }} open complaints</a></span></div>
+</section>
 <p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data">
@@ -31,7 +36,7 @@
     <button id="confirm-order" type="submit">Confirm order &amp; continue to payment</button>
     <p class="muted">Price is recalculated and validated by the server when you confirm.</p>
   </form>
-  <section class="panel">
+  <section class="panel" id="my-orders">
     <h2>My orders</h2>
     <p class="notice">Your completed orders have saved {{ paper_saved }} sheets through double-sided printing.</p>
     <form method="get" action="{{ url_for('student') }}" class="filter-grid">
