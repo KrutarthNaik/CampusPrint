@@ -200,6 +200,56 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             rejected = campusprint.db().execute("SELECT status,payment FROM orders WHERE id=?", (first_id,)).fetchone()
             self.assertEqual(tuple(rejected), ("Rejected", "Unpaid"))
 
+    def test_queue_fifo_eta_uses_mode_binding_delay_and_downtime(self):
+        rows = [
+            {"queue_id": 1, "order_id": 1, "priority": 0, "available_at": 1300, "status": "Queued", "pages": 99, "selected_pages": 20, "copies": 2, "mode": "bw", "binding": "spiral"},
+            {"queue_id": 2, "order_id": 2, "priority": 0, "available_at": 0, "status": "Queued", "pages": 10, "selected_pages": 10, "copies": 1, "mode": "color", "binding": "none"},
+        ]
+        config = {"printer_bw_ppm": 10, "printer_color_ppm": 5, "binding_minutes": 5, "printer_paused_until": 1060}
+        estimates = campusprint.calculate_queue_estimates(rows, config, now=1000)
+        self.assertEqual((estimates[1]["position"], estimates[1]["wait_minutes"], estimates[1]["pickup_epoch"]), (1, 5, 1840))
+        self.assertEqual((estimates[2]["position"], estimates[2]["wait_minutes"], estimates[2]["pickup_epoch"]), (2, 14, 1960))
+        priority_rows = [dict(rows[0]), dict(rows[1], priority=5)]
+        self.assertEqual(campusprint.calculate_queue_estimates(priority_rows, {**config, "printer_paused_until": 0}, now=1000)[2]["position"], 1)
+        priority_rows.append({"queue_id": 3, "order_id": 3, "priority": -10, "available_at": 0, "status": "Printing", "pages": 1, "selected_pages": 1, "copies": 1, "mode": "bw", "binding": "none"})
+        self.assertEqual(campusprint.calculate_queue_estimates(priority_rows, config, now=1000)[3]["position"], 1)
+
+    def test_verified_order_queues_once_and_respects_printer_downtime_and_delay(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        self.create_order()
+        with campusprint.app.app_context():
+            ids = [row[0] for row in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        oid, later_oid = ids
+        self.post(f"/orders/{oid}/payment", reference="QUEUE-REF-1")
+        self.post(f"/orders/{later_oid}/payment", reference="QUEUE-REF-2")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+        self.post(f"/shop/{later_oid}/verify")
+        self.login("other@example.test", "other-password")
+        snapshot = self.client.get("/queue/status").json
+        self.assertEqual((snapshot["orders"][str(oid)]["position"], snapshot["orders"][str(later_oid)]["position"]), (1, 2))
+        self.login("shop@example.test", "shop-password")
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (oid,)).fetchone()[0], 1)
+            campusprint.init()
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (oid,)).fetchone()[0], 1)
+
+        self.post("/shop/queue-settings", printer_bw_ppm="30", printer_color_ppm="12", binding_minutes="10", downtime_minutes="1")
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 400)
+        self.post("/shop/queue-settings", printer_bw_ppm="30", printer_color_ppm="12", binding_minutes="10", downtime_minutes="0")
+        self.post(f"/shop/{oid}/delay", delay_minutes="10")
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 400)
+        self.assertEqual(self.post(f"/shop/{later_oid}/next").status_code, 400)
+        self.post(f"/shop/{oid}/delay", delay_minutes="0")
+        self.post(f"/shop/{oid}/next")
+        self.assertEqual(self.post(f"/shop/{later_oid}/next").status_code, 400)
+        self.post(f"/shop/{later_oid}/priority", priority="5", reason="Urgent accessibility job")
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0], "Printing")
+            audit = campusprint.db().execute("SELECT old_priority,new_priority,reason FROM queue_priority_audit WHERE order_id=?", (later_oid,)).fetchone()
+            self.assertEqual(tuple(audit), (0, 5, "Urgent accessibility job"))
+
     def test_student_cannot_view_or_pay_for_another_students_order(self):
         self.login("other@example.test", "other-password")
         self.create_order()

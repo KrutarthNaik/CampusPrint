@@ -1,4 +1,4 @@
-import io, os, re, sqlite3, secrets, uuid
+import io, os, re, sqlite3, secrets, uuid, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from functools import wraps
@@ -47,6 +47,17 @@ def init():
         page_range TEXT NOT NULL DEFAULT '')''')
     db().execute('CREATE TABLE IF NOT EXISTS app_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL)')
     db().execute("INSERT OR IGNORE INTO app_settings(name,value) VALUES('pending_cash_order_limit','3')")
+    db().execute('''CREATE TABLE IF NOT EXISTS print_queue(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id),
+        priority INTEGER NOT NULL DEFAULT 0,available_at INTEGER NOT NULL DEFAULT 0,created TEXT DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('''CREATE TABLE IF NOT EXISTS queue_priority_audit(
+        id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),shopkeeper_id INTEGER NOT NULL REFERENCES users(id),
+        old_priority INTEGER NOT NULL,new_priority INTEGER NOT NULL,reason TEXT NOT NULL,created TEXT DEFAULT CURRENT_TIMESTAMP)''')
+    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0')]:
+        db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
+    db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
+        SELECT id FROM orders WHERE status IN ('Queued','Printing')
+        AND (payment='Verified' OR (payment_method='Cash' AND cash_accepted=1)) ORDER BY id''')
     password=os.getenv('SHOP_PASSWORD')
     if password:
         db().execute('INSERT OR IGNORE INTO users(name,email,password,role) VALUES(?,?,?,?)',('Print Shop',os.getenv('SHOP_EMAIL','shop@campus.local').lower(),generate_password_hash(password),'shop'))
@@ -116,6 +127,67 @@ def setting(name,default=None):
 
 def money(paise):
     return f'{paise//100}.{paise%100:02d}'
+
+def queue_config():
+    defaults={'printer_bw_ppm':30,'printer_color_ppm':12,'binding_minutes':10,'printer_paused_until':0}
+    config={}
+    for name,default in defaults.items():
+        try: config[name]=int(setting(name,str(default)))
+        except (TypeError,ValueError): config[name]=default
+    config['printer_bw_ppm']=min(120,max(1,config['printer_bw_ppm']))
+    config['printer_color_ppm']=min(120,max(1,config['printer_color_ppm']))
+    config['binding_minutes']=min(240,max(0,config['binding_minutes']))
+    config['printer_paused_until']=max(0,config['printer_paused_until'])
+    return config
+
+def calculate_queue_estimates(rows,config,now=None):
+    now=int(time.time() if now is None else now)
+    rows=sorted(rows,key=lambda row:(0 if row['status']=='Printing' else 1,-int(row['priority']),int(row['queue_id'])))
+    printer_ready=max(now,int(config['printer_paused_until']))
+    estimates={}
+    for position,row in enumerate(rows,1):
+        start=max(printer_ready,now,int(row['available_at']))
+        speed=config['printer_color_ppm'] if row['mode']=='color' else config['printer_bw_ppm']
+        pages=int(row['selected_pages'] or row['pages'])*int(row['copies'])
+        print_seconds=(pages*60+speed-1)//speed
+        binding_seconds=config['binding_minutes']*60 if row['binding']=='spiral' else 0
+        finish=start+print_seconds+binding_seconds
+        estimates[int(row['order_id'])]={'position':position,'priority':int(row['priority']),'status':row['status'],'wait_minutes':(max(0,start-now)+59)//60,'pickup_epoch':finish,'completion_minutes':(finish-now+59)//60}
+        printer_ready=finish
+    return estimates
+
+def queue_snapshot(user_id=None,now=None):
+    now=int(time.time() if now is None else now)
+    rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding
+        FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing')
+        ORDER BY q.priority DESC,q.id''').fetchall()
+    config=queue_config()
+    estimates=calculate_queue_estimates(rows,config,now)
+    paused_until=config['printer_paused_until']
+    if paused_until>now:
+        availability={'state':'Temporarily unavailable','until':paused_until}
+    elif rows:
+        availability={'state':'Open · queue active','until':None}
+    else:
+        availability={'state':'Open · accepting orders','until':None}
+    if user_id is not None:
+        own=db().execute('SELECT id,status FROM orders WHERE user_id=?',(user_id,)).fetchall()
+        estimates={int(row['id']):estimates[int(row['id'])] for row in own if int(row['id']) in estimates}
+        for row in own:
+            if row['status']=='Ready': estimates[int(row['id'])]={'position':None,'priority':0,'status':'Ready','wait_minutes':0,'pickup_epoch':now,'completion_minutes':0,'ready':True}
+        statuses={int(row['id']):row['status'] for row in own}
+    else:
+        statuses={int(row['id']):row['status'] for row in db().execute('SELECT id,status FROM orders').fetchall()}
+    return availability,estimates,statuses
+
+def ensure_print_can_start(oid,now=None):
+    now=int(time.time() if now is None else now)
+    config=queue_config()
+    first=db().execute("SELECT q.order_id,q.available_at FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' ORDER BY q.priority DESC,q.id LIMIT 1").fetchone()
+    if not first or int(first['order_id'])!=oid: abort(400)
+    entry=first
+    if not entry or config['printer_paused_until']>now or int(entry['available_at'])>now: abort(400)
+    if db().execute("SELECT 1 FROM orders WHERE status='Printing' AND id<>? LIMIT 1",(oid,)).fetchone(): abort(400)
 
 def selected_page_count(page_range,pages):
     page_range=page_range.strip()
@@ -190,7 +262,15 @@ def documents_for(order_ids):
 @auth('student')
 def student():
     orders=db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC',(session['uid'],)).fetchall()
-    return render_template('student.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]))
+    availability,estimates,statuses=queue_snapshot(session['uid'])
+    return render_template('student.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),availability=availability,queue_estimates=estimates,statuses=statuses)
+
+@app.get('/queue/status')
+def queue_status():
+    if not session.get('uid'): return redirect(url_for('login'))
+    if session.get('role') not in ('student','shop'): abort(403)
+    availability,estimates,statuses=queue_snapshot(session['uid'] if session['role']=='student' else None)
+    return {'availability':availability,'orders':estimates,'statuses':statuses}
 
 @app.post('/orders/quote')
 @auth('student')
@@ -282,7 +362,11 @@ def shop():
     cash_outstanding=db().execute("SELECT COALESCE(SUM(total_paise),0) FROM orders WHERE payment_method='Cash' AND cash_accepted=1 AND payment='Unpaid'").fetchone()[0]
     try: pending_cash_limit=int(setting('pending_cash_order_limit','3'))
     except (TypeError,ValueError): pending_cash_limit=3
-    return render_template('shop.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money)
+    availability,estimates,statuses=queue_snapshot()
+    config=queue_config()
+    downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
+    audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
+    return render_template('shop.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money,queue_estimates=estimates,statuses=statuses,availability=availability,queue_config=config,downtime_minutes=downtime_minutes,audits=audits)
 
 @app.post('/shop/settings/cash-limit')
 @auth('shop')
@@ -296,15 +380,64 @@ def configure_cash_limit():
         flash('Pending cash order limit updated.')
     return redirect(url_for('shop'))
 
+@app.post('/shop/queue-settings')
+@auth('shop')
+def configure_queue():
+    try:
+        bw=int(request.form.get('printer_bw_ppm',''))
+        color=int(request.form.get('printer_color_ppm',''))
+        binding=int(request.form.get('binding_minutes',''))
+        downtime=int(request.form.get('downtime_minutes',''))
+    except (TypeError,ValueError): bw=color=binding=downtime=-1
+    if not 1<=bw<=120 or not 1<=color<=120 or not 0<=binding<=240 or not 0<=downtime<=10080:
+        flash('Use speeds from 1–120 pages/min, binding from 0–240 minutes, and downtime from 0–10080 minutes.')
+    else:
+        paused_until=int(time.time())+downtime*60 if downtime else 0
+        for name,value in [('printer_bw_ppm',bw),('printer_color_ppm',color),('binding_minutes',binding),('printer_paused_until',paused_until)]:
+            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+        db().commit(); flash('Queue settings updated.')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/<int:oid>/priority')
+@auth('shop')
+def adjust_priority(oid):
+    order(oid)
+    try: priority=int(request.form.get('priority',''))
+    except (TypeError,ValueError): priority=99
+    reason=request.form.get('reason','').strip()
+    if not -10<=priority<=10 or not 8<=len(reason)<=250: abort(400)
+    db().execute('BEGIN IMMEDIATE')
+    row=db().execute("SELECT q.priority FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE q.order_id=? AND o.status='Queued'",(oid,)).fetchone()
+    if not row: db().rollback(); abort(400)
+    old_priority=row['priority']
+    cur=db().execute('UPDATE print_queue SET priority=? WHERE order_id=?',(priority,oid))
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    db().execute('INSERT INTO queue_priority_audit(order_id,shopkeeper_id,old_priority,new_priority,reason) VALUES(?,?,?,?,?)',(oid,session['uid'],old_priority,priority,reason))
+    db().commit(); return redirect(url_for('shop'))
+
+@app.post('/shop/<int:oid>/delay')
+@auth('shop')
+def delay_order(oid):
+    order(oid)
+    try: delay=int(request.form.get('delay_minutes',''))
+    except (TypeError,ValueError): delay=-1
+    if not 0<=delay<=10080: abort(400)
+    available_at=int(time.time())+delay*60 if delay else 0
+    cur=db().execute("UPDATE print_queue SET available_at=? WHERE order_id=? AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='Queued')",(available_at,oid,oid))
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    db().commit(); return redirect(url_for('shop'))
+
 @app.post('/shop/<int:oid>/<action>')
 @auth('shop')
 def update(oid,action):
     o=order(oid)
     if action=='verify' and o['payment_method']=='UPI' and o['payment']=='Pending verification':
         cur=db().execute("UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=? WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(session['uid'],oid))
+        db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
     elif action=='reject' and o['payment_method']=='UPI' and o['payment']=='Pending verification': cur=db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(oid,))
     elif action=='accept-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
         cur=db().execute("UPDATE orders SET cash_accepted=1,status='Queued' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
+        db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
     elif action=='reject-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
         cur=db().execute("UPDATE orders SET status='Rejected' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
     elif action=='settle-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['cash_accepted'] and o['status']=='Ready':
@@ -320,10 +453,12 @@ def update(oid,action):
         if cur.rowcount!=1: db().rollback(); abort(400)
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
     elif action=='next' and o['payment_method']=='UPI' and o['payment']=='Verified' and o['status'] in STATES[:-1]:
+        if o['status']=='Queued': ensure_print_can_start(oid)
         cur=db().execute('UPDATE orders SET status=? WHERE id=? AND status=? AND payment=\'Verified\'',(STATES[STATES.index(o['status'])+1],oid,o['status']))
     elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-1]:
         if o['status']=='Ready' and o['payment']!='Verified': abort(400)
         if o['status']!='Ready' and o['payment']!='Unpaid': abort(400)
+        if o['status']=='Queued': ensure_print_can_start(oid)
         cur=db().execute("UPDATE orders SET status=? WHERE id=? AND status=? AND payment=? AND cash_accepted=1",(STATES[STATES.index(o['status'])+1],oid,o['status'],o['payment']))
     else: abort(400)
     if cur.rowcount!=1: db().rollback(); abort(400)

@@ -2,6 +2,7 @@
 {% block content %}
 <p class="eyebrow">STUDENT WORKSPACE</p>
 <h1>Your print desk</h1>
+<p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data">
     <h2>New print order</h2>
@@ -31,8 +32,9 @@
     <h2>My orders</h2>
     <p class="muted">Refresh to see the latest shop updates.</p>
     {% for o in orders %}
-      <article class="order">
+      <article class="order" data-order-id="{{ o.id }}">
         <div class="split"><strong>#{{ o.id }} · {{ o.filename }}</strong><span class="tag">{{ o.status }}</span></div>
+        {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue position {{ eta.position }} · Estimated wait before printing {{ eta.wait_minutes }} min · Estimated pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% elif o.status=='Ready' %}<p class="notice" data-queue-estimate>Ready for pickup</p>{% elif o.status=='Awaiting acceptance' %}<p class="muted" data-queue-estimate>Waiting for shopkeeper acceptance</p>{% endif %}
         {% for doc in order_documents[o.id] %}
           <p>{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>
         {% else %}
@@ -49,4 +51,4 @@
   </section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}
