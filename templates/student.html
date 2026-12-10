@@ -30,6 +30,7 @@
   </form>
   <section class="panel">
     <h2>My orders</h2>
+    <p class="notice">Your completed orders have saved {{ paper_saved }} sheets through double-sided printing.</p>
     <p class="muted">Refresh to see the latest shop updates.</p>
     {% for o in orders %}
       <article class="order" id="order-{{ o.id }}" data-order-id="{{ o.id }}">

@@ -74,6 +74,16 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         }
         return self.post("/orders", **data)
 
+    def test_paper_requirements_handle_odd_even_pages_document_boundaries_and_copies(self):
+        odd = campusprint.paper_requirements([{"selected_pages": 3}], 2)
+        self.assertEqual(odd, {"single_sided_sheets": 6, "double_sided_sheets": 4, "sheets_saved": 2})
+        even = campusprint.paper_requirements([{"selected_pages": 4}], 2)
+        self.assertEqual(even, {"single_sided_sheets": 8, "double_sided_sheets": 4, "sheets_saved": 4})
+        # Two one-page PDFs each need their own sheet in each copy; their last
+        # pages cannot share a sheet across the document boundary.
+        separate_docs = campusprint.paper_requirements([{"selected_pages": 1}, {"selected_pages": 1}], 3)
+        self.assertEqual(separate_docs, {"single_sided_sheets": 6, "double_sided_sheets": 6, "sheets_saved": 0})
+
     def test_student_registration_and_login(self):
         response = self.post(
             "/register", name="New Student", email="STUDENT@example.test", password="student-password"
@@ -548,6 +558,9 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(quote.json["total"], 188)
         self.assertEqual((quote.json["page_charge_paise"], quote.json["binding_charge_paise"], quote.json["total_paise"]), (12800, 6000, 18800))
         self.assertEqual([doc["pages"] for doc in quote.json["documents"]], [4, 3])
+        self.assertEqual((quote.json["single_sided_sheets"], quote.json["double_sided_sheets"], quote.json["sheets_saved"]), (8, 4, 4))
+        self.assertFalse(quote.json["recommend_double_sided"])
+        self.assertNotIn("cost_savings_paise", quote.json)
 
         created = self.post(
             "/orders",

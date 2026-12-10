@@ -131,6 +131,20 @@ def price_breakdown(pages,copies,mode,binding,paper_size='A4'):
 def price(pages,copies,mode,binding,paper_size='A4'):
     return sum(price_breakdown(pages,copies,mode,binding,paper_size))
 
+def paper_requirements(documents,copies):
+    """Return sheet counts, keeping each document's duplex sides together."""
+    copies=int(copies)
+    single=sum(int(doc['selected_pages'])*copies for doc in documents)
+    double=sum(((int(doc['selected_pages'])+1)//2)*copies for doc in documents)
+    return {'single_sided_sheets':single,'double_sided_sheets':double,'sheets_saved':single-double}
+
+def completed_paper_savings(orders,documents_by_order):
+    return sum(
+        paper_requirements(documents_by_order.get(order['id']) or [{'selected_pages':order['selected_pages']}],order['copies'])['sheets_saved']
+        for order in orders
+        if order['status'] in ('Ready','Collected') and order['sidedness']=='double'
+    )
+
 def setting(name,default=None):
     row=db().execute('SELECT value FROM app_settings WHERE name=?',(name,)).fetchone()
     return row['value'] if row else default
@@ -281,8 +295,9 @@ def student():
 
 def render_student(pickup_data=None):
     orders=db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC',(session['uid'],)).fetchall()
+    order_documents=documents_for([o['id'] for o in orders])
     availability,estimates,statuses=queue_snapshot(session['uid'])
-    return render_template('student.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
+    return render_template('student.html',orders=orders,order_documents=order_documents,paper_saved=completed_paper_savings(orders,order_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
 
 @app.get('/queue/status')
 def queue_status():
@@ -337,10 +352,12 @@ def order_quote():
     try:
         _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
         options=order_options(request.form)
+        paper=paper_requirements(documents,options['copies'])
         return {'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
                 'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],'paper_size':options['paper_size'],
                 'sidedness':options['sidedness'],'binding':options['binding'],'page_charge_paise':page_charge,
-                'binding_charge_paise':binding_charge,'total_paise':total_paise,'total':total_paise//100},200
+                'binding_charge_paise':binding_charge,'total_paise':total_paise,'total':total_paise//100,
+                **paper,'recommend_double_sided':paper['sheets_saved']>0 and options['binding']!='spiral' and options['sidedness']!='double'},200
     except ValueError as exc: return {'error':str(exc)},400
 
 @app.post('/orders')
@@ -429,6 +446,7 @@ def receipt(oid):
 @auth('shop')
 def shop():
     orders=db().execute('SELECT orders.*,users.name FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id').fetchall()
+    order_documents=documents_for([o['id'] for o in orders])
     cash_outstanding=db().execute("SELECT COALESCE(SUM(total_paise),0) FROM orders WHERE payment_method='Cash' AND cash_accepted=1 AND payment='Unpaid'").fetchone()[0]
     try: pending_cash_limit=int(setting('pending_cash_order_limit','3'))
     except (TypeError,ValueError): pending_cash_limit=3
@@ -436,7 +454,7 @@ def shop():
     config=queue_config()
     downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
     audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
-    return render_template('shop.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money,queue_estimates=estimates,statuses=statuses,availability=availability,queue_config=config,downtime_minutes=downtime_minutes,audits=audits)
+    return render_template('shop.html',orders=orders,order_documents=order_documents,paper_saved=completed_paper_savings(orders,order_documents),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money,queue_estimates=estimates,statuses=statuses,availability=availability,queue_config=config,downtime_minutes=downtime_minutes,audits=audits)
 
 def pickup_eligible(o):
     return o['status']=='Ready' and (o['payment']=='Verified' and (o['payment_method']=='UPI' or o['payment_method']=='Cash' and o['cash_received_paise'] is not None))

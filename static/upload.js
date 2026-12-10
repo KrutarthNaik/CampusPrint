@@ -163,7 +163,20 @@
       const total = document.createElement('strong');
       total.className = 'quote-total';
       total.textContent = `Total: ₹${formatRupees(result.total_paise)}`;
-      quotePanel.append(heading, documentList, breakdown, total);
+      const paper = document.createElement('p');
+      paper.textContent = `Paper estimate: ${result.single_sided_sheets} sheets single-sided or ${result.double_sided_sheets} double-sided · ${result.sheets_saved} sheets saved with double-sided printing. Savings are calculated separately within each document and for every copy.`;
+      quotePanel.append(heading, documentList, breakdown, paper, total);
+      if (result.recommend_double_sided) {
+        const apply = document.createElement('button');
+        apply.type = 'button';
+        apply.className = 'secondary';
+        apply.textContent = 'Apply double-sided recommendation';
+        apply.addEventListener('click', () => {
+          form.querySelector('[name="sidedness"]').value = 'double';
+          quoteButton.click();
+        });
+        quotePanel.append(apply);
+      }
       delete quotePanel.dataset.stale;
       quotePanel.hidden = false;
       quoteValid = true;
