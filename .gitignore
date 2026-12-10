@@ -3,6 +3,7 @@ __pycache__/
 instance/
 .env
 .env.*
+!.env.example
 *.pyc
 *.pyo
 *.db

@@ -1,4 +1,5 @@
 import csv
+import hmac
 import io
 import json
 import os
@@ -1222,6 +1223,161 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             active_row = campusprint.db().execute("SELECT files_deleted_at, stored FROM orders WHERE id=?", (active_cash_oid,)).fetchone()
             self.assertIsNone(active_row["files_deleted_at"])
             self.assertTrue((self.upload_dir / active_row["stored"]).is_file())
+
+    def test_gateway_requires_env_credentials_and_preserves_manual_and_cash_flows(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "", "RAZORPAY_KEY_SECRET": "", "RAZORPAY_WEBHOOK_SECRET": ""}, clear=False):
+            page = self.client.get(f"/orders/{oid}/payment")
+            self.assertIn(b"RAZORPAY_KEY_ID", page.data)
+            create_resp = self.post(f"/orders/{oid}/gateway/order")
+            self.assertEqual(create_resp.status_code, 503)
+            webhook_resp = self.client.post("/webhooks/razorpay", data=b"{}", content_type="application/json")
+            self.assertEqual(webhook_resp.status_code, 503)
+            # Manual UPI reference fallback still works cleanly
+            manual = self.post(f"/orders/{oid}/payment", reference="MANUAL-FALLBACK-1")
+            self.assertIn(b"Pending verification", manual.data)
+
+    def test_razorpay_order_signature_backend_verification_pending_and_mismatch_guards(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+
+        env = {
+            "RAZORPAY_KEY_ID": "rzp_test_campusprint",
+            "RAZORPAY_KEY_SECRET": "test_secret_123456789",
+            "RAZORPAY_WEBHOOK_SECRET": "whsec_test_123456789",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            # 1. Backend creates gateway order
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "order_rzp_100", "amount": 800, "currency": "INR"}) as mock_req:
+                order_resp = self.post(f"/orders/{oid}/gateway/order")
+                self.assertEqual(order_resp.status_code, 200)
+                self.assertEqual(order_resp.json["gateway_order_id"], "order_rzp_100")
+                self.assertEqual(order_resp.json["amount"], 800)
+                mock_req.assert_called_once()
+
+            sig = hmac.new(env["RAZORPAY_KEY_SECRET"].encode(), b"order_rzp_100|pay_rzp_100", hashlib.sha256).hexdigest()
+
+            # 2. Tampered signature is rejected (400) and order stays Unpaid / not queued
+            self.assertEqual(
+                self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_100", razorpay_payment_id="pay_rzp_100", razorpay_signature="bad_sig").status_code,
+                400,
+            )
+
+            # 3. Amount mismatch from provider is rejected (400) and never marks Verified
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_rzp_100", "order_id": "order_rzp_100", "amount": 100, "currency": "INR", "status": "captured"}):
+                self.assertEqual(
+                    self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_100", razorpay_payment_id="pay_rzp_100", razorpay_signature=sig).status_code,
+                    400,
+                )
+
+            # 4. Authorized (pending) payment does NOT mark Verified or queue order
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_rzp_100", "order_id": "order_rzp_100", "amount": 800, "currency": "INR", "status": "authorized"}):
+                pending_resp = self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_100", razorpay_payment_id="pay_rzp_100", razorpay_signature=sig)
+                self.assertIn(b"pending confirmation", pending_resp.data)
+            with campusprint.app.app_context():
+                row = campusprint.db().execute("SELECT payment, status, gateway_status FROM orders WHERE id=?", (oid,)).fetchone()
+                self.assertEqual(tuple(row), ("Unpaid", "Awaiting payment", "pending"))
+                self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (oid,)).fetchone()[0], 0)
+
+            # 5. Captured payment verifies, queues once, and rejects duplicate verify/manual verify
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_rzp_100", "order_id": "order_rzp_100", "amount": 800, "currency": "INR", "status": "captured"}):
+                ok_resp = self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_100", razorpay_payment_id="pay_rzp_100", razorpay_signature=sig)
+                self.assertIn(b"UPI payment verified", ok_resp.data)
+            with campusprint.app.app_context():
+                row = campusprint.db().execute("SELECT payment, status, reference, gateway_payment_id, payment_amount_paise FROM orders WHERE id=?", (oid,)).fetchone()
+                self.assertEqual(tuple(row), ("Verified", "Queued", "pay_rzp_100", "pay_rzp_100", 800))
+                self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (oid,)).fetchone()[0], 1)
+
+            # Duplicate verify returns already_verified safely without duplicating queue entry
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_rzp_100", "order_id": "order_rzp_100", "amount": 800, "currency": "INR", "status": "captured"}):
+                dup_resp = self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_100", razorpay_payment_id="pay_rzp_100", razorpay_signature=sig)
+                self.assertEqual(dup_resp.status_code, 200)
+            with campusprint.app.app_context():
+                self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (oid,)).fetchone()[0], 1)
+
+    def test_razorpay_webhooks_retry_flow_and_authorized_refunds(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+
+        env = {
+            "RAZORPAY_KEY_ID": "rzp_test_campusprint",
+            "RAZORPAY_KEY_SECRET": "test_secret_123456789",
+            "RAZORPAY_WEBHOOK_SECRET": "whsec_test_123456789",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            # 1. Create initial gateway order and simulate failed webhook
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "order_rzp_fail", "amount": 800, "currency": "INR"}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/order").status_code, 200)
+
+            fail_body = json.dumps({
+                "event": "payment.failed",
+                "payload": {"payment": {"entity": {
+                    "id": "pay_fail_1", "order_id": "order_rzp_fail", "amount": 800,
+                    "currency": "INR", "status": "failed", "error_description": "UPI PIN incorrect",
+                }}},
+            }).encode("utf-8")
+            # Invalid webhook signature -> 400
+            self.assertEqual(
+                self.client.post("/webhooks/razorpay", data=fail_body, headers={"X-Razorpay-Signature": "wrong", "X-Razorpay-Event-Id": "evt_1"}, content_type="application/json").status_code,
+                400,
+            )
+            fail_sig = hmac.new(env["RAZORPAY_WEBHOOK_SECRET"].encode(), fail_body, hashlib.sha256).hexdigest()
+            self.assertEqual(
+                self.client.post("/webhooks/razorpay", data=fail_body, headers={"X-Razorpay-Signature": fail_sig, "X-Razorpay-Event-Id": "evt_fail_1"}, content_type="application/json").status_code,
+                200,
+            )
+            with campusprint.app.app_context():
+                row = campusprint.db().execute("SELECT payment, status, gateway_status, gateway_error FROM orders WHERE id=?", (oid,)).fetchone()
+                self.assertEqual(tuple(row), ("Unpaid", "Awaiting payment", "failed", "UPI PIN incorrect"))
+
+            # 2. Safe retry creates a fresh gateway order, then captured webhook settles & queues it idempotently
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "order_rzp_retry", "amount": 800, "currency": "INR"}):
+                retry_resp = self.post(f"/orders/{oid}/gateway/order", retry="1")
+                self.assertEqual(retry_resp.status_code, 200)
+                self.assertEqual(retry_resp.json["gateway_order_id"], "order_rzp_retry")
+
+            cap_body = json.dumps({
+                "event": "payment.captured",
+                "payload": {"payment": {"entity": {
+                    "id": "pay_ok_2", "order_id": "order_rzp_retry", "amount": 800,
+                    "currency": "INR", "status": "captured",
+                }}},
+            }).encode("utf-8")
+            cap_sig = hmac.new(env["RAZORPAY_WEBHOOK_SECRET"].encode(), cap_body, hashlib.sha256).hexdigest()
+            self.assertEqual(
+                self.client.post("/webhooks/razorpay", data=cap_body, headers={"X-Razorpay-Signature": cap_sig, "X-Razorpay-Event-Id": "evt_cap_2"}, content_type="application/json").status_code,
+                200,
+            )
+            # Duplicate webhook delivery ignored
+            dup = self.client.post("/webhooks/razorpay", data=cap_body, headers={"X-Razorpay-Signature": cap_sig, "X-Razorpay-Event-Id": "evt_cap_2"}, content_type="application/json")
+            self.assertEqual(dup.status_code, 200)
+            self.assertEqual(dup.json["status"], "duplicate_ignored")
+
+            # Student cannot trigger shop refund
+            self.assertEqual(self.post(f"/shop/{oid}/refund", refund_amount="8.00").status_code, 403)
+
+            # 3. Shopkeeper refund calls gateway API; failure preserves Verified state, success updates Refunded
+            self.login("shop@example.test", "shop-password")
+            with patch.object(campusprint, "razorpay_request", side_effect=campusprint.GatewayError("Gateway timeout")):
+                failed_refund = self.post(f"/shop/{oid}/refund", refund_amount="8.00", refund_reason="Printer fault")
+                self.assertIn(b"Gateway refund failed", failed_refund.data)
+            with campusprint.app.app_context():
+                self.assertEqual(campusprint.db().execute("SELECT payment, refund_paise FROM orders WHERE id=?", (oid,)).fetchone()[:], ("Verified", 0))
+
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "rfnd_rzp_1", "payment_id": "pay_ok_2", "amount": 800, "status": "processed"}) as mock_refund:
+                ok_refund = self.post(f"/shop/{oid}/refund", refund_amount="8.00", refund_reason="Printer fault")
+                self.assertIn(b"Confirmed refund", ok_refund.data)
+                mock_refund.assert_called_once()
+            with campusprint.app.app_context():
+                row = campusprint.db().execute("SELECT payment, status, refund_paise, gateway_refund_id FROM orders WHERE id=?", (oid,)).fetchone()
+                self.assertEqual(tuple(row), ("Refunded", "Cancelled", 800, "rfnd_rzp_1"))
 
 
 if __name__ == "__main__":
