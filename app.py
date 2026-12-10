@@ -53,6 +53,13 @@ def init():
     db().execute('''CREATE TABLE IF NOT EXISTS queue_priority_audit(
         id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),shopkeeper_id INTEGER NOT NULL REFERENCES users(id),
         old_priority INTEGER NOT NULL,new_priority INTEGER NOT NULL,reason TEXT NOT NULL,created TEXT DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('''CREATE TABLE IF NOT EXISTS notifications(
+        id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,event_key TEXT NOT NULL,
+        title TEXT NOT NULL,message TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,read_at TEXT,
+        UNIQUE(user_id,event_key))''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id,id)')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id,read_at)')
     for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
@@ -189,6 +196,12 @@ def ensure_print_can_start(oid,now=None):
     if not entry or config['printer_paused_until']>now or int(entry['available_at'])>now: abort(400)
     if db().execute("SELECT 1 FROM orders WHERE status='Printing' AND id<>? LIMIT 1",(oid,)).fetchone(): abort(400)
 
+def notify_student(oid,event_key,title,message):
+    row=db().execute('SELECT user_id FROM orders WHERE id=?',(oid,)).fetchone()
+    if row:
+        db().execute('INSERT OR IGNORE INTO notifications(user_id,order_id,event_key,title,message) VALUES(?,?,?,?,?)',
+                     (row['user_id'],oid,event_key,title,message))
+
 def selected_page_count(page_range,pages):
     page_range=page_range.strip()
     if not page_range or page_range.lower()=='all': return pages, ''
@@ -270,7 +283,47 @@ def queue_status():
     if not session.get('uid'): return redirect(url_for('login'))
     if session.get('role') not in ('student','shop'): abort(403)
     availability,estimates,statuses=queue_snapshot(session['uid'] if session['role']=='student' else None)
-    return {'availability':availability,'orders':estimates,'statuses':statuses}
+    if session['role']=='student':
+        payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders WHERE user_id=?',(session['uid'],)).fetchall()}
+    else:
+        payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders').fetchall()}
+    return {'availability':availability,'orders':estimates,'statuses':statuses,'payments':payments}
+
+@app.get('/notifications')
+@auth('student')
+def notification_history():
+    rows=db().execute('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100',(session['uid'],)).fetchall()
+    unread=db().execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL',(session['uid'],)).fetchone()[0]
+    return render_template('notifications.html',notifications=rows,unread_count=unread)
+
+@app.get('/notifications/status')
+@auth('student')
+def notification_status():
+    raw=request.args.get('after_id')
+    try: after_id=int(raw) if raw is not None else None
+    except ValueError: abort(400)
+    if after_id is not None and after_id<0: abort(400)
+    if after_id is None:
+        rows=db().execute('SELECT id,order_id,title,message,created,read_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50',(session['uid'],)).fetchall()
+        rows=list(reversed(rows))
+    else:
+        rows=db().execute('SELECT id,order_id,title,message,created,read_at FROM notifications WHERE user_id=? AND id>? ORDER BY id LIMIT 100',(session['uid'],after_id)).fetchall()
+    unread=db().execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL',(session['uid'],)).fetchone()[0]
+    return {'unread_count':unread,'latest_id':int(rows[-1]['id']) if rows else (after_id or 0),
+            'notifications':[dict(row) for row in rows]}
+
+@app.post('/notifications/<int:notification_id>/read')
+@auth('student')
+def mark_notification_read(notification_id):
+    cur=db().execute('UPDATE notifications SET read_at=COALESCE(read_at,CURRENT_TIMESTAMP) WHERE id=? AND user_id=?',(notification_id,session['uid']))
+    if cur.rowcount!=1: abort(404)
+    db().commit(); return redirect(url_for('notification_history'))
+
+@app.post('/notifications/read-all')
+@auth('student')
+def mark_all_notifications_read():
+    db().execute('UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE user_id=? AND read_at IS NULL',(session['uid'],))
+    db().commit(); return redirect(url_for('notification_history'))
 
 @app.post('/orders/quote')
 @auth('student')
@@ -299,7 +352,7 @@ def create_order():
         if options['payment_method']=='Cash':
             try: pending_limit=int(setting('pending_cash_order_limit','3'))
             except (TypeError,ValueError): pending_limit=3
-            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Collected')",(session['uid'],)).fetchone()[0]
+            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Cancelled','Collected')",(session['uid'],)).fetchone()[0]
             if pending>=pending_limit: raise ValueError('You have reached the limit for pending Cash at Pickup orders.')
         total_pages=sum(doc['pages'] for doc in documents)
         display_name=documents[0]['filename'] if len(documents)==1 else f"{documents[0]['filename']} + {len(documents)-1} more"
@@ -342,6 +395,16 @@ def payment(oid):
             except sqlite3.IntegrityError: db().rollback(); flash('Reference already used.')
     link='upi://pay?'+urlencode(dict(pa=UPI,pn='CampusPrint',am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if UPI and o['payment_method']=='UPI' else None
     return render_template('payment.html',o=o,documents=documents,link=link)
+
+@app.post('/orders/<int:oid>/cancel')
+@auth('student')
+def cancel_order(oid):
+    o=order(oid)
+    if o['user_id']!=session['uid']: abort(404)
+    cur=db().execute("UPDATE orders SET status='Cancelled',reference=NULL WHERE id=? AND user_id=? AND payment='Unpaid' AND status IN ('Awaiting payment','Awaiting acceptance','Queued')",(oid,session['uid']))
+    if cur.rowcount!=1: abort(400)
+    notify_student(oid,f'order-cancelled:{oid}','Order cancelled',f'Order #{oid} was cancelled.')
+    db().commit(); return redirect(url_for('student'))
 
 @app.get('/orders/<int:oid>/receipt')
 @auth('student')
@@ -422,9 +485,13 @@ def delay_order(oid):
     try: delay=int(request.form.get('delay_minutes',''))
     except (TypeError,ValueError): delay=-1
     if not 0<=delay<=10080: abort(400)
+    entry=db().execute('SELECT available_at FROM print_queue WHERE order_id=?',(oid,)).fetchone()
+    if not entry: abort(400)
     available_at=int(time.time())+delay*60 if delay else 0
     cur=db().execute("UPDATE print_queue SET available_at=? WHERE order_id=? AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='Queued')",(available_at,oid,oid))
     if cur.rowcount!=1: db().rollback(); abort(400)
+    if delay and int(entry['available_at'])!=available_at:
+        notify_student(oid,f'order-delayed:{oid}:{available_at}','Order delayed',f'Order #{oid} has been delayed; its pickup estimate will be recalculated.')
     db().commit(); return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/<action>')
@@ -434,12 +501,18 @@ def update(oid,action):
     if action=='verify' and o['payment_method']=='UPI' and o['payment']=='Pending verification':
         cur=db().execute("UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=? WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(session['uid'],oid))
         db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
-    elif action=='reject' and o['payment_method']=='UPI' and o['payment']=='Pending verification': cur=db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(oid,))
+        notify_student(oid,f'payment-verified:{oid}','Payment verified',f'Payment for order #{oid} has been confirmed.')
+        notify_student(oid,f'order-accepted:{oid}','Order accepted',f'Order #{oid} has been accepted and added to the print queue.')
+    elif action=='reject' and o['payment_method']=='UPI' and o['payment']=='Pending verification':
+        cur=db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(oid,))
+        notify_student(oid,f'payment-rejected:{oid}:{o["reference"] or "unknown"}','Payment not verified',f'Payment for order #{oid} could not be verified. You can submit a corrected reference.')
     elif action=='accept-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
         cur=db().execute("UPDATE orders SET cash_accepted=1,status='Queued' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
         db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
+        notify_student(oid,f'order-accepted:{oid}','Order accepted',f'Cash at Pickup order #{oid} has been accepted and added to the print queue.')
     elif action=='reject-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
         cur=db().execute("UPDATE orders SET status='Rejected' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
+        notify_student(oid,f'order-rejected:{oid}','Order rejected',f'Cash at Pickup order #{oid} was rejected by the shop.')
     elif action=='settle-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['cash_accepted'] and o['status']=='Ready':
         try:
             tendered=Decimal(request.form.get('cash_received','').strip())
@@ -451,6 +524,7 @@ def update(oid,action):
             flash(f"Insufficient cash. Amount due: ₹{money(o['total_paise'])}."); return redirect(url_for('shop'))
         cur=db().execute("UPDATE orders SET payment='Verified',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=?,cash_received_paise=?,cash_change_paise=? WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND cash_accepted=1 AND status='Ready' AND cash_received_paise IS NULL",(session['uid'],received_paise,received_paise-o['total_paise'],oid))
         if cur.rowcount!=1: db().rollback(); abort(400)
+        notify_student(oid,f'cash-payment-confirmed:{oid}','Cash payment confirmed',f'Cash payment for order #{oid} has been confirmed.')
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
     elif action=='next' and o['payment_method']=='UPI' and o['payment']=='Verified' and o['status'] in STATES[:-1]:
         if o['status']=='Queued': ensure_print_can_start(oid)
@@ -462,6 +536,11 @@ def update(oid,action):
         cur=db().execute("UPDATE orders SET status=? WHERE id=? AND status=? AND payment=? AND cash_accepted=1",(STATES[STATES.index(o['status'])+1],oid,o['status'],o['payment']))
     else: abort(400)
     if cur.rowcount!=1: db().rollback(); abort(400)
+    if action=='next':
+        next_status=STATES[STATES.index(o['status'])+1]
+        if next_status=='Printing': notify_student(oid,f'printing-started:{oid}','Printing started',f'Printing has started for order #{oid}.')
+        elif next_status=='Ready': notify_student(oid,f'documents-ready:{oid}','Documents ready',f'Order #{oid} is ready for pickup.')
+        elif next_status=='Collected': notify_student(oid,f'order-collected:{oid}','Order collected',f'Order #{oid} was marked collected.')
     db().commit(); return redirect(url_for('shop'))
 
 @app.get('/shop/<int:oid>/pdf')

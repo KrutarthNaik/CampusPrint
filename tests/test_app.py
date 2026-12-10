@@ -250,6 +250,90 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             audit = campusprint.db().execute("SELECT old_priority,new_priority,reason FROM queue_priority_audit WHERE order_id=?", (later_oid,)).fetchone()
             self.assertEqual(tuple(audit), (0, 5, "Urgent accessibility job"))
 
+    def test_upi_notifications_progress_unread_state_and_cross_user_authorization(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post(f"/orders/{oid}/payment", reference="NOTICE-REF-1")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+        with campusprint.app.app_context():
+            count_after_verify = campusprint.db().execute("SELECT COUNT(*) FROM notifications").fetchone()[0]
+        self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 400)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM notifications").fetchone()[0], count_after_verify)
+        for _ in range(3):
+            self.post(f"/shop/{oid}/next")
+
+        self.login("other@example.test", "other-password")
+        status = self.client.get("/notifications/status").json
+        history = self.client.get("/notifications")
+        self.assertEqual(history.status_code, 200)
+        self.assertIn(b"Payment verified", history.data)
+        with campusprint.app.app_context():
+            event_keys = {row[0] for row in campusprint.db().execute("SELECT event_key FROM notifications").fetchall()}
+        self.assertEqual(event_keys, {
+            f"payment-verified:{oid}", f"order-accepted:{oid}", f"printing-started:{oid}",
+            f"documents-ready:{oid}", f"order-collected:{oid}",
+        })
+        self.assertEqual(status["unread_count"], 5)
+        notification_id = status["notifications"][0]["id"]
+        self.post(f"/notifications/{notification_id}/read")
+        self.assertEqual(self.client.get("/notifications/status").json["unread_count"], 4)
+        self.post("/notifications/read-all")
+        self.assertEqual(self.client.get("/notifications/status").json["unread_count"], 0)
+
+        self.post("/register", name="Another Student", email="another@example.test", password="another-password")
+        self.login("another@example.test", "another-password")
+        self.assertEqual(self.client.get("/notifications/status").json["unread_count"], 0)
+        live = self.client.get("/queue/status").json
+        self.assertEqual(live["payments"], {})
+        self.assertNotIn(str(oid), live["statuses"])
+        self.assertEqual(self.client.post(f"/notifications/{notification_id}/read", data={"csrf": "wrong"}).status_code, 400)
+        with self.client as client:
+            client.get("/login")
+            with client.session_transaction() as session:
+                csrf = session["csrf"]
+            response = client.post(f"/notifications/{notification_id}/read", data={"csrf": csrf})
+        self.assertEqual(response.status_code, 404)
+
+    def test_cash_delay_rejection_and_cancellation_create_notifications(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            cash_id = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{cash_id}/accept-cash")
+        self.post(f"/shop/{cash_id}/delay", delay_minutes="5")
+        self.post(f"/shop/{cash_id}/delay", delay_minutes="0")
+        self.post(f"/shop/{cash_id}/next")
+        self.post(f"/shop/{cash_id}/next")
+        self.post(f"/shop/{cash_id}/settle-cash", cash_received="8.00")
+        self.post(f"/shop/{cash_id}/next")
+
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            rejected_id = campusprint.db().execute("SELECT MAX(id) FROM orders").fetchone()[0]
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{rejected_id}/reject-cash")
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            cancelled_id = campusprint.db().execute("SELECT MAX(id) FROM orders").fetchone()[0]
+        self.post(f"/orders/{cancelled_id}/cancel")
+
+        with campusprint.app.app_context():
+            rows = campusprint.db().execute("SELECT event_key,title FROM notifications").fetchall()
+        keys = {row["event_key"] for row in rows}
+        titles = {row["title"] for row in rows}
+        self.assertIn(f"order-accepted:{cash_id}", keys)
+        self.assertTrue(any(key.startswith(f"order-delayed:{cash_id}:") for key in keys))
+        self.assertIn(f"order-rejected:{rejected_id}", keys)
+        self.assertIn(f"order-cancelled:{cancelled_id}", keys)
+        self.assertTrue({"Order accepted", "Order delayed", "Printing started", "Documents ready", "Cash payment confirmed", "Order collected", "Order rejected", "Order cancelled"}.issubset(titles))
+
     def test_student_cannot_view_or_pay_for_another_students_order(self):
         self.login("other@example.test", "other-password")
         self.create_order()
@@ -290,6 +374,9 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         with campusprint.app.app_context():
             row = campusprint.db().execute("SELECT payment,reference,status FROM orders WHERE id=?", (oid,)).fetchone()
             self.assertEqual(tuple(row), ("Unpaid", None, "Awaiting payment"))
+            rejected_notification = campusprint.db().execute("SELECT title,message FROM notifications WHERE user_id=(SELECT user_id FROM orders WHERE id=?)", (oid,)).fetchone()
+            self.assertEqual(rejected_notification["title"], "Payment not verified")
+            self.assertIn(b"could not be verified", rejected_notification["message"].encode())
 
         self.login("other@example.test", "other-password")
         resubmitted = self.post(f"/orders/{oid}/payment", reference="TXN-REJECT-1")

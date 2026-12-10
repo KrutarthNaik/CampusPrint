@@ -12,6 +12,7 @@
   formatTimes();
 
   const refresh = async () => {
+    if (document.hidden) return;
     try {
       const response = await fetch('/queue/status', { headers: { Accept: 'application/json' } });
       if (!response.ok) return;
@@ -27,11 +28,19 @@
         const id = card.dataset.orderId;
         const estimate = snapshot.orders[id];
         const status = snapshot.statuses[id];
+        const payment = snapshot.payments[id];
         const badge = card.querySelector('.tag');
         if (badge && status) badge.textContent = status;
+        const paymentLabel = card.querySelector('[data-payment-status]');
+        if (paymentLabel && payment) paymentLabel.textContent = `${payment.method} · ${payment.status}`;
+        const progress = card.querySelector('[data-order-progress]');
+        const progressLabel = card.querySelector('[data-progress-label]');
+        if (progress && status) progress.value = ['Queued', 'Printing', 'Ready', 'Collected'].indexOf(status) + 1;
+        if (progressLabel && status) progressLabel.textContent = status;
         let line = card.querySelector('[data-queue-estimate]');
         if (!estimate) {
-          if (line) line.remove();
+          if (line && status === 'Awaiting acceptance') line.textContent = 'Waiting for shopkeeper acceptance';
+          else if (line) line.remove();
           return;
         }
         if (!line) {
@@ -58,5 +67,9 @@
     }
   };
 
+  if (!document.hidden) refresh();
   window.setInterval(refresh, 30000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refresh();
+  });
 })();
