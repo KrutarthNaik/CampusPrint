@@ -1461,6 +1461,109 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_complete_end_to_end_upi_and_cash_workflows_and_analytics_reconciliation(self):
+        # 1. Student registration -> PDF upload -> customization -> eco quote -> UPI order -> verification -> queue -> print -> notify -> QR pickup -> receipt -> auto PDF cleanup
+        self.assertIn(b"Account created", self.post("/register", name="Asha Patel", email="asha@example.test", password="asha-password-1").data)
+        self.login("asha@example.test", "asha-password-1")
+
+        quote = self.post(
+            "/orders/quote",
+            pdfs=[(make_pdf(4), "chapter1.pdf"), (make_pdf(2), "chapter2.pdf")],
+            page_ranges=["1-4", "1-2"],
+            copies="1",
+            mode="bw",
+            paper_size="A4",
+            sidedness="single",
+            binding="none",
+        )
+        self.assertEqual(quote.status_code, 200)
+        self.assertTrue(quote.json["recommend_double_sided"])
+        self.assertEqual(quote.json["sheets_saved"], 3)
+
+        # Submit UPI order using double-sided recommendation
+        self.post(
+            "/orders",
+            pdfs=[(make_pdf(4), "chapter1.pdf"), (make_pdf(2), "chapter2.pdf")],
+            page_ranges=["1-4", "1-2"],
+            copies="1",
+            mode="bw",
+            paper_size="A4",
+            sidedness="double",
+            binding="none",
+            payment_method="UPI",
+        )
+        # Submit Cash at Pickup order
+        self.post(
+            "/orders",
+            pdfs=[(make_pdf(3), "lab-sheet.pdf")],
+            page_ranges=["1-3"],
+            copies="2",
+            mode="color",
+            paper_size="A4",
+            sidedness="single",
+            binding="spiral",
+            payment_method="Cash",
+        )
+        with campusprint.app.app_context():
+            ids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        upi_oid, cash_oid = ids
+
+        self.post(f"/orders/{upi_oid}/payment", reference="E2E-UPI-REF-1")
+
+        # Shopkeeper verifies UPI, accepts Cash, processes both through queue -> printing -> ready
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{upi_oid}/verify")
+        self.post(f"/shop/{cash_oid}/accept-cash")
+
+        # Verify PDF download works while active, then complete UPI job
+        pdf_resp = self.client.get(f"/shop/{upi_oid}/pdf")
+        self.assertEqual(pdf_resp.status_code, 200)
+        pdf_resp.close()
+        self.post(f"/shop/{upi_oid}/next")  # Printing
+        self.post(f"/shop/{upi_oid}/next")  # Ready
+
+        # Advance Cash job -> Printing -> Ready -> Settle cash with change
+        self.post(f"/shop/{cash_oid}/next")  # Printing
+        self.post(f"/shop/{cash_oid}/next")  # Ready
+        # 3 pages * 2 copies * ₹8 + 2 * ₹30 spiral = 48 + 60 = ₹108.00 (10800 paise)
+        settle = self.post(f"/shop/{cash_oid}/settle-cash", cash_received="120.00")
+        self.assertIn(b"Change due: \xe2\x82\xb912.00", settle.data)
+
+        # Student generates single-use QR pickup tokens and confirms notifications
+        self.login("asha@example.test", "asha-password-1")
+        notices = self.client.get("/notifications/status").json
+        titles = {item["title"] for item in notices["notifications"]}
+        self.assertTrue({"Payment verified", "Order accepted", "Printing started", "Documents ready", "Cash payment confirmed"}.issubset(titles))
+
+        upi_tok = "e2e-upi-pickup-token-123456"
+        cash_tok = "e2e-cash-pickup-token-12345"
+        with patch.object(campusprint.secrets, "token_urlsafe", side_effect=[upi_tok, cash_tok]):
+            self.assertIn(b"data:image/svg+xml;base64", self.post(f"/orders/{upi_oid}/pickup-token").data)
+            self.assertIn(b"data:image/svg+xml;base64", self.post(f"/orders/{cash_oid}/pickup-token").data)
+
+        # Shopkeeper confirms both collections via QR/pickup flow
+        self.login("shop@example.test", "shop-password")
+        upi_rcpt = self.post("/shop/pickup/confirm", code=upi_tok)
+        cash_rcpt = self.post("/shop/pickup/confirm", code=cash_tok)
+        self.assertIn(b"Final payment receipt", upi_rcpt.data)
+        self.assertIn(b"Final payment receipt", cash_rcpt.data)
+
+        # Verify PDFs purged automatically after collection while receipts and revenue analytics remain exact
+        with campusprint.app.app_context():
+            all_orders = campusprint.db().execute("SELECT orders.*, users.name, users.email FROM orders JOIN users ON users.id=orders.user_id").fetchall()
+            all_docs = campusprint.documents_for([o["id"] for o in all_orders])
+            stats = campusprint.compute_shop_analytics(all_orders, all_docs)
+            self.assertEqual(stats["upi_revenue_paise"], 1200)
+            self.assertEqual(stats["cash_revenue_paise"], 10800)
+            self.assertEqual(stats["net_revenue_paise"], 12000)
+            self.assertEqual(stats["printed_pages"], 12)
+            self.assertEqual(stats["paper_saved_sheets"], 3)
+            for o in all_orders:
+                self.assertIsNotNone(o["files_deleted_at"])
+        self.login("asha@example.test", "asha-password-1")
+        self.assertEqual(self.client.get(f"/orders/{upi_oid}/receipt").status_code, 200)
+        self.assertEqual(self.client.get(f"/orders/{cash_oid}/receipt").status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
