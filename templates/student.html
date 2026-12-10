@@ -1,0 +1,50 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">STUDENT WORKSPACE</p>
+<h1>Your print desk</h1>
+<div class="layout">
+  <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data">
+    <h2>New print order</h2>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="drop-zone" id="drop-zone" for="pdfs">
+      <strong>Drop PDF files here or browse</strong>
+      <span>Up to 10 PDFs · 20 MB total · 500 pages per PDF</span>
+      <input id="pdfs" type="file" name="pdfs" accept="application/pdf,.pdf" multiple>
+    </label>
+    <div id="document-list" class="document-list" aria-live="polite"></div>
+    <div class="settings-grid">
+      <label>Copies<input type="number" name="copies" min="1" max="50" value="1" required></label>
+      <label>Print type<select name="mode"><option value="bw">Black &amp; white · ₹2/page</option><option value="color">Color · ₹8/page</option></select></label>
+      <label>Paper size<select name="paper_size"><option value="A4">A4</option><option value="A3">A3 · 2× page rate</option></select></label>
+      <label>Printing sides<select name="sidedness"><option value="single">Single-sided</option><option value="double">Double-sided</option></select></label>
+      <label>Binding<select name="binding"><option value="none">No binding</option><option value="spiral">Spiral · ₹30/copy</option></select></label>
+    </div>
+    <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately"></textarea></label>
+    <button id="quote-button" type="button">Update price breakdown</button>
+    <div id="quote" class="quote panel" aria-live="polite" hidden></div>
+    <p id="quote-error" class="notice" role="alert" hidden></p>
+    <button id="confirm-order" type="submit">Confirm order &amp; continue to payment</button>
+    <p class="muted">Price is recalculated and validated by the server when you confirm.</p>
+  </form>
+  <section class="panel">
+    <h2>My orders</h2>
+    <p class="muted">Refresh to see the latest shop updates.</p>
+    {% for o in orders %}
+      <article class="order">
+        <div class="split"><strong>#{{ o.id }} · {{ o.filename }}</strong><span class="tag">{{ o.status }}</span></div>
+        {% for doc in order_documents[o.id] %}
+          <p>{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>
+        {% else %}
+          <p>{{ o.pages }} pages</p>
+        {% endfor %}
+        <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+        {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
+        <div class="split"><strong>₹{{ o.total }}</strong><span>{{ o.payment }}</span></div>
+        {% if o.payment=='Unpaid' %}<a href="/orders/{{ o.id }}/payment">View price &amp; pay</a>{% endif %}
+        {% if o.status=='Ready' %}<p class="notice">Your prints are ready for collection!</p>{% endif %}
+      </article>
+    {% else %}<p>No orders yet.</p>{% endfor %}
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script>{% endblock %}

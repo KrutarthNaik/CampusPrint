@@ -1,0 +1,247 @@
+import io
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pypdf import PdfWriter
+from werkzeug.security import generate_password_hash
+
+import app as campusprint
+
+
+def make_pdf(page_count=2):
+    writer = PdfWriter()
+    for _ in range(page_count):
+        writer.add_blank_page(width=612, height=792)
+    stream = io.BytesIO()
+    writer.write(stream)
+    stream.seek(0)
+    return stream
+
+
+class CampusPrintWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.upload_dir = self.root / "uploads"
+        self.upload_dir.mkdir()
+        self.root_patch = patch.object(campusprint, "ROOT", self.root)
+        self.upload_patch = patch.object(campusprint, "UPLOAD", self.upload_dir)
+        self.root_patch.start()
+        self.upload_patch.start()
+        campusprint.app.config.update(TESTING=True, SECRET_KEY="test-only-secret")
+        with campusprint.app.app_context():
+            campusprint.init()
+            db = campusprint.db()
+            db.executemany(
+                "INSERT INTO users(name,email,password,role) VALUES(?,?,?,?)",
+                [
+                    ("Shopkeeper", "shop@example.test", generate_password_hash("shop-password"), "shop"),
+                    ("Other Student", "other@example.test", generate_password_hash("other-password"), "student"),
+                ],
+            )
+            db.commit()
+        self.client = campusprint.app.test_client()
+
+    def tearDown(self):
+        self.upload_patch.stop()
+        self.root_patch.stop()
+        self.temp.cleanup()
+
+    def post(self, path, **data):
+        with self.client as client:
+            client.get("/login")
+            with client.session_transaction() as session:
+                csrf = session["csrf"]
+            return client.post(path, data={**data, "csrf": csrf}, follow_redirects=True)
+
+    def login(self, email, password):
+        return self.post("/login", email=email, password=password)
+
+    def create_order(self, **options):
+        data = {
+            "pdf": (make_pdf(), "lecture-notes.pdf"),
+            "copies": "2",
+            "mode": "bw",
+            "binding": "none",
+            "paper_size": "A4",
+            "sidedness": "single",
+            **options,
+        }
+        return self.post("/orders", **data)
+
+    def test_student_registration_and_login(self):
+        response = self.post(
+            "/register", name="New Student", email="STUDENT@example.test", password="student-password"
+        )
+        self.assertIn(b"Account created", response.data)
+        response = self.login("student@example.test", "student-password")
+        self.assertIn(b"Your print desk", response.data)
+
+    def test_shop_login_and_role_authorization(self):
+        self.assertIn(b"Print queue", self.login("shop@example.test", "shop-password").data)
+        self.post("/logout")
+        self.assertEqual(self.client.get("/shop").status_code, 302)
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.client.get("/shop").status_code, 403)
+
+    def test_pdf_pages_preferences_price_and_order_history(self):
+        self.login("other@example.test", "other-password")
+        response = self.create_order(mode="color", binding="spiral")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"lecture-notes.pdf", response.data)
+        with campusprint.app.app_context():
+            order = campusprint.db().execute("SELECT * FROM orders").fetchone()
+            self.assertEqual((order["pages"], order["copies"], order["mode"], order["binding"]), (2, 2, "color", "spiral"))
+            self.assertEqual(order["total"], 92)
+            self.assertTrue((self.upload_dir / order["stored"]).is_file())
+
+    def test_rejects_invalid_pdf_without_creating_order_or_file(self):
+        self.login("other@example.test", "other-password")
+        response = self.post(
+            "/orders", pdf=(io.BytesIO(b"not a PDF"), "broken.pdf"), copies="1", mode="bw", binding="none"
+        )
+        self.assertIn(b"Could not read a PDF", response.data)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+        self.assertEqual(list(self.upload_dir.iterdir()), [])
+
+    def test_payment_verification_and_all_order_status_transitions(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+
+        with patch.object(campusprint, "UPI", "campus@upi"):
+            payment_page = self.client.get(f"/orders/{oid}/payment")
+            self.assertIn(b"upi://pay?", payment_page.data)
+            self.assertIn(b"pa=campus%40upi", payment_page.data)
+
+        payment = self.post(f"/orders/{oid}/payment", reference="TXN-123456")
+        self.assertIn(b"Pending verification", payment.data)
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+        download = self.client.get(f"/shop/{oid}/pdf")
+        self.assertEqual(download.status_code, 200)
+        download.close()
+        for expected in ("Printing", "Ready", "Collected"):
+            response = self.post(f"/shop/{oid}/next")
+            self.assertIn(expected.encode(), response.data)
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT payment,status,reference FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row), ("Verified", "Collected", "TXN-123456"))
+
+    def test_student_cannot_view_or_pay_for_another_students_order(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post("/logout")
+        self.post("/register", name="Owner", email="owner@example.test", password="owner-password")
+        self.login("owner@example.test", "owner-password")
+        self.assertEqual(self.client.get(f"/orders/{oid}/payment").status_code, 403)
+
+    def test_initialization_is_idempotent_and_preserves_existing_rows(self):
+        with campusprint.app.app_context():
+            campusprint.db().execute(
+                "INSERT INTO users(name,email,password) VALUES(?,?,?)",
+                ("Existing Student", "existing@example.test", "existing-hash"),
+            )
+            campusprint.db().commit()
+            campusprint.init()
+            existing = campusprint.db().execute("SELECT name FROM users WHERE email=?", ("existing@example.test",)).fetchone()
+            count = campusprint.db().execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            self.assertEqual(existing["name"], "Existing Student")
+            self.assertEqual(count, 3)
+
+    def test_legacy_order_schema_migrates_without_losing_order_data(self):
+        legacy_root = self.root / "legacy"
+        legacy_root.mkdir()
+        connection = sqlite3.connect(legacy_root / "campus.db")
+        connection.executescript("""
+            CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student');
+            CREATE TABLE orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO users(name,email,password) VALUES('Legacy Student','legacy@example.test','hash');
+            INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,payment,status) VALUES(1,'old.pdf','stored.pdf',5,2,'bw','none',20,'Verified','Queued');
+        """)
+        connection.commit()
+        connection.close()
+        with patch.object(campusprint, "ROOT", legacy_root), campusprint.app.app_context():
+            campusprint.init()
+            migrated = campusprint.db().execute("SELECT * FROM orders WHERE id=1").fetchone()
+            self.assertEqual((migrated["filename"], migrated["stored"], migrated["pages"], migrated["total"], migrated["payment"]),
+                             ("old.pdf", "stored.pdf", 5, 20, "Verified"))
+            self.assertEqual((migrated["paper_size"], migrated["sidedness"], migrated["selected_pages"]), ("A4", "single", 5))
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM order_documents").fetchone()[0], 0)
+
+    def test_price_uses_selected_pages_copies_size_mode_and_binding(self):
+        self.assertEqual(campusprint.price(12, 2, "bw", "none", "A4"), 48)
+        self.assertEqual(campusprint.price(12, 2, "color", "none", "A4"), 192)
+        self.assertEqual(campusprint.price(12, 2, "bw", "none", "A3"), 96)
+        self.assertEqual(campusprint.price(12, 2, "color", "spiral", "A3"), 444)
+
+    def test_multi_pdf_quote_and_order_store_selected_pages_and_options(self):
+        self.login("other@example.test", "other-password")
+        quote = self.post(
+            "/orders/quote",
+            pdfs=[(make_pdf(4), "lecture-a.pdf"), (make_pdf(3), "lecture-b.pdf")],
+            page_ranges=["2-3", "1,3"], copies="2", mode="color", paper_size="A3",
+            sidedness="double", binding="spiral", instructions="Staple separately",
+        )
+        self.assertEqual(quote.status_code, 200)
+        self.assertEqual(quote.json["selected_pages"], 4)
+        self.assertEqual(quote.json["total"], 188)
+        self.assertEqual([doc["pages"] for doc in quote.json["documents"]], [4, 3])
+
+        created = self.post(
+            "/orders",
+            pdfs=[(make_pdf(4), "lecture-a.pdf"), (make_pdf(3), "lecture-b.pdf")],
+            page_ranges=["2-3", "1,3"], copies="2", mode="color", paper_size="A3",
+            sidedness="double", binding="spiral", instructions="Staple separately", total="1",
+        )
+        self.assertEqual(created.status_code, 200)
+        with campusprint.app.app_context():
+            order = campusprint.db().execute("SELECT * FROM orders").fetchone()
+            docs = campusprint.db().execute("SELECT * FROM order_documents ORDER BY id").fetchall()
+            self.assertEqual((order["pages"], order["selected_pages"], order["total"]), (7, 4, 188))
+            self.assertEqual((order["paper_size"], order["sidedness"], order["instructions"]), ("A3", "double", "Staple separately"))
+            self.assertEqual([doc["page_range"] for doc in docs], ["2-3", "1,3"])
+            self.assertTrue(all((self.upload_dir / doc["stored"]).is_file() for doc in docs))
+
+    def test_page_range_validation_rejects_invalid_and_repeated_pages(self):
+        self.login("other@example.test", "other-password")
+        for value in ("0", "3-2", "1-3,3", "1; DROP TABLE orders", "1-4"):
+            response = self.post(
+                "/orders/quote", pdfs=[(make_pdf(3), "pages.pdf")], page_ranges=[value],
+                copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none",
+            )
+            self.assertEqual(response.status_code, 400, value)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+    def test_upload_validation_rejects_non_pdf_invalid_settings_and_too_many_files(self):
+        self.login("other@example.test", "other-password")
+        invalid_file = self.post("/orders/quote", pdfs=[(make_pdf(), "notes.txt")], copies="1", mode="bw", binding="none")
+        invalid_size = self.post("/orders/quote", pdfs=[(make_pdf(), "notes.pdf")], copies="0", mode="bw", binding="none")
+        invalid_paper = self.post("/orders/quote", pdfs=[(make_pdf(), "notes.pdf")], copies="1", mode="bw", paper_size="A0", binding="none")
+        many_files = self.post("/orders/quote", pdfs=[(make_pdf(1), f"{index}.pdf") for index in range(11)], copies="1", mode="bw", binding="none")
+        self.assertEqual([invalid_file.status_code, invalid_size.status_code, invalid_paper.status_code, many_files.status_code], [400, 400, 400, 400])
+
+    def test_request_size_limit_rejects_oversized_pdf_upload(self):
+        self.login("other@example.test", "other-password")
+        previous_limit = campusprint.app.config["MAX_CONTENT_LENGTH"]
+        campusprint.app.config["MAX_CONTENT_LENGTH"] = 2048
+        try:
+            response = self.post(
+                "/orders/quote", pdfs=[(io.BytesIO(b"x" * 4096), "large.pdf")],
+                copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none",
+            )
+        finally:
+            campusprint.app.config["MAX_CONTENT_LENGTH"] = previous_limit
+        self.assertEqual(response.status_code, 413)
+
+
+if __name__ == "__main__":
+    unittest.main()

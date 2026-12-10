@@ -1,0 +1,24 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">SHOP OPERATIONS</p><h1>Print queue</h1>
+<div class="metrics"><div class="panel">Total orders<strong>{{ orders|length }}</strong></div><div class="panel">Verified revenue<strong>₹{{ revenue }}</strong></div><div class="panel">Ready for pickup<strong>{{ orders|selectattr('status','equalto','Ready')|list|length }}</strong></div></div>
+<section class="panel"><h2>Order management</h2><div class="tablewrap"><table><thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+{% for o in orders %}
+<tr>
+  <td>#{{ o.id }} · {{ o.name }}<br>{{ o.filename }}
+    {% for doc in order_documents[o.id] %}<br>{% if o.payment=='Verified' %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
+  </td>
+  <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ o.total }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
+  <td>{{ o.payment }}<br>{{ o.reference or '' }}</td><td><span class="tag">{{ o.status }}</span></td>
+  <td>
+    {% if o.payment=='Pending verification' %}
+      {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ action|capitalize }}</button></form>{% endfor %}
+    {% elif o.payment=='Verified' %}
+      {% if not order_documents[o.id] %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
+      {% if o.status in states[:-1] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
+    {% endif %}
+  </td>
+</tr>
+{% endfor %}
+</tbody></table></div></section>
+{% endblock %}
