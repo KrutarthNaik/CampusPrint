@@ -6,6 +6,7 @@
   <p>Payment method: {{ o.payment_method }}</p>
   <p>Payment status: {{ o.payment }}</p>
   <p>Amount paid: ₹{{ amount }}</p>
+  {% if refunded_paise %}<p>Refund confirmed: ₹{{ money(refunded_paise) }}{% if o.refund_reason %} ({{ o.refund_reason }}){% endif %}</p><p>Net paid: ₹{{ net_amount }}</p>{% endif %}
   <p>Confirmed at: {{ o.payment_verified_at }}</p>
   <p>Confirmed by shopkeeper: {{ verifier }}</p>
   {% if o.reference %}<p>UPI transaction reference: {{ o.reference }}</p>{% endif %}

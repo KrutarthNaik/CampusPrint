@@ -1,9 +1,11 @@
+import csv
 import io
 import sqlite3
 import tempfile
 import unittest
 import hashlib
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -608,6 +610,266 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         finally:
             campusprint.app.config["MAX_CONTENT_LENGTH"] = previous_limit
         self.assertEqual(response.status_code, 413)
+
+    def test_configurable_pricing_preserves_historical_order_totals(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(copies="2", mode="bw", paper_size="A4", binding="none")
+        with campusprint.app.app_context():
+            old_oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+            old_order = campusprint.db().execute("SELECT total_paise, page_charge_paise, binding_charge_paise FROM orders WHERE id=?", (old_oid,)).fetchone()
+            self.assertEqual(tuple(old_order), (800, 800, 0))
+        self.post(f"/orders/{old_oid}/payment", reference="HIST-PRICE-1")
+
+        self.login("shop@example.test", "shop-password")
+        updated = self.post(
+            "/shop/settings/pricing",
+            bw_page_price="3.50",
+            color_page_price="10.00",
+            a4_surcharge="0.50",
+            a3_multiplier="2.50",
+            spiral_binding_price="45.00",
+        )
+        self.assertIn(b"Pricing updated for new orders", updated.data)
+
+        self.login("other@example.test", "other-password")
+        quote = self.post(
+            "/orders/quote",
+            pdfs=[(make_pdf(2), "new-rates.pdf")],
+            copies="2",
+            mode="bw",
+            paper_size="A4",
+            sidedness="single",
+            binding="spiral",
+        )
+        self.assertEqual(quote.status_code, 200)
+        # 2 pages * 2 copies * (3.50 + 0.50) = 16.00 (1600 paise) + 2 * 45.00 = 90.00 (9000 paise) => 10600 paise
+        self.assertEqual((quote.json["page_charge_paise"], quote.json["binding_charge_paise"], quote.json["total_paise"]), (1600, 9000, 10600))
+
+        self.create_order(copies="1", mode="color", paper_size="A3", binding="none")
+        with campusprint.app.app_context():
+            orders = campusprint.db().execute("SELECT id, total_paise, page_charge_paise, binding_charge_paise FROM orders ORDER BY id").fetchall()
+            self.assertEqual(tuple(orders[0]), (old_oid, 800, 800, 0))
+            # 2 pages * 1 copy * (10.00 * 2.50) = 50.00 (5000 paise)
+            self.assertEqual((orders[1]["total_paise"], orders[1]["page_charge_paise"], orders[1]["binding_charge_paise"]), (5000, 5000, 0))
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{old_oid}/verify")
+        with campusprint.app.app_context():
+            verified = campusprint.db().execute("SELECT total_paise, payment_amount_paise FROM orders WHERE id=?", (old_oid,)).fetchone()
+            self.assertEqual(tuple(verified), (800, 800))
+
+    def test_shop_hours_temporary_closure_and_printer_availability_controls(self):
+        self.login("shop@example.test", "shop-password")
+        closed = self.post(
+            "/shop/settings/hours",
+            open_time="09:00",
+            close_time="18:00",
+            temporarily_closed="1",
+            closure_reason="Inventory check",
+        )
+        self.assertIn(b"Temporarily closed", closed.data)
+
+        self.login("other@example.test", "other-password")
+        blocked = self.create_order()
+        self.assertIn(b"not accepting new orders", blocked.data)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+        self.login("shop@example.test", "shop-password")
+        self.post(
+            "/shop/settings/hours",
+            open_time="00:00",
+            close_time="23:59",
+            closure_reason="",
+        )
+
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post(f"/orders/{oid}/payment", reference="PRINTER-OFF-1")
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+        self.post(
+            "/shop/queue-settings",
+            printer_bw_ppm="30",
+            printer_color_ppm="12",
+            binding_minutes="10",
+            downtime_minutes="0",
+            printer_available="0",
+            printer_note="Paper jam service",
+        )
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 400)
+        status = self.client.get("/queue/status").json
+        self.assertIn("Paper jam service", status["availability"]["state"])
+
+        self.post(
+            "/shop/queue-settings",
+            printer_bw_ppm="30",
+            printer_color_ppm="12",
+            binding_minutes="10",
+            downtime_minutes="0",
+            printer_available="1",
+            printer_note="",
+        )
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 200)
+
+    def test_shop_order_filtering_stage_separation_and_secure_pdf_download(self):
+        self.post("/register", name="Priya Sharma", email="priya@example.test", password="priya-password")
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        self.login("priya@example.test", "priya-password")
+        self.create_order(payment_method="Cash")
+
+        with campusprint.app.app_context():
+            oids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        upi_id, cash_id = oids
+
+        self.login("shop@example.test", "shop-password")
+        # Unverified UPI PDF download is blocked
+        self.assertEqual(self.client.get(f"/shop/{upi_id}/pdf").status_code, 403)
+        self.assertEqual(self.client.get(f"/shop/{cash_id}/pdf").status_code, 403)
+
+        self.post(f"/shop/{cash_id}/accept-cash")
+        cash_pdf = self.client.get(f"/shop/{cash_id}/pdf")
+        self.assertEqual(cash_pdf.status_code, 200)
+        self.assertEqual(cash_pdf.headers.get("X-Content-Type-Options"), "nosniff")
+        cash_pdf.close()
+
+        # Verify stage sections on dashboard
+        dash = self.client.get("/shop").data.decode("utf-8")
+        incoming_block = dash.split('id="orders-incoming"')[1].split('id="orders-queued"')[0]
+        queued_block = dash.split('id="orders-queued"')[1].split('id="orders-printing"')[0]
+        self.assertIn(f"#{upi_id} · Other Student", incoming_block)
+        self.assertIn(f"#{cash_id} · Priya Sharma", queued_block)
+
+        # Filter by student, status, payment method, and order ID
+        by_student = self.client.get("/shop?student=priya").data.decode("utf-8")
+        self.assertIn(f"#{cash_id} · Priya Sharma", by_student)
+        self.assertNotIn(f"#{upi_id} · Other Student", by_student)
+
+        by_id = self.client.get(f"/shop?order_id={upi_id}").data.decode("utf-8")
+        self.assertIn(f"#{upi_id} · Other Student", by_id)
+        self.assertNotIn(f"#{cash_id} · Priya Sharma", by_id)
+
+        by_status_method = self.client.get("/shop?status=Queued&payment_method=Cash").data.decode("utf-8")
+        self.assertIn(f"#{cash_id} · Priya Sharma", by_status_method)
+        self.assertNotIn(f"#{upi_id} · Other Student", by_status_method)
+
+        # Student cannot access shop PDF endpoint
+        self.login("priya@example.test", "priya-password")
+        self.assertEqual(self.client.get(f"/shop/{cash_id}/pdf").status_code, 403)
+
+    def test_analytics_revenue_refunds_paper_savings_and_csv_export(self):
+        now_dt = datetime.now(timezone.utc)
+        today_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        week_str = (now_dt - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+        month_str = (now_dt - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
+        old_str = (now_dt - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
+
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            student_id = db.execute("SELECT id FROM users WHERE email='other@example.test'").fetchone()[0]
+            shop_id = db.execute("SELECT id FROM users WHERE email='shop@example.test'").fetchone()[0]
+            db.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,?)", ("=CMD|Formula", "formula@example.test", "hash", "student"))
+            formula_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+            # 1: UPI Verified today, Ready, double-sided 4 pages x 2 copies = 8 pages, 4 sheets saved, 2000 paise (will be partially refunded 500 paise)
+            db.execute(
+                """INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,selected_pages,total_paise,payment_method,payment,reference,status,created,payment_verified_at,payment_amount_paise,payment_verified_by,ready_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (student_id, "today.pdf", "s1.pdf", 4, 2, "bw", "none", 20, "A4", "double", 4, 2000, "UPI", "Verified", "REV-UPI-1", "Ready",
+                 (now_dt - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S"), today_str, 2000, shop_id, today_str),
+            )
+            upi_partial_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+            # 2: Cash Verified 3 days ago, Collected, color A3 spiral 6 pages x 1 copy = 6 pages, 5000 paise
+            db.execute(
+                """INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,selected_pages,total_paise,payment_method,cash_accepted,payment,status,created,payment_verified_at,payment_amount_paise,payment_verified_by,ready_at,collected_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (student_id, "week.pdf", "s2.pdf", 6, 1, "color", "spiral", 50, "A3", "single", 6, 5000, "Cash", 1, "Verified", "Collected",
+                 (now_dt - timedelta(days=3, minutes=40)).strftime("%Y-%m-%d %H:%M:%S"), week_str, 5000, shop_id, week_str, week_str),
+            )
+
+            # 3: UPI Verified 20 days ago, Collected, 3000 paise
+            db.execute(
+                """INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,selected_pages,total_paise,payment_method,payment,reference,status,created,payment_verified_at,payment_amount_paise,payment_verified_by,ready_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (student_id, "month.pdf", "s3.pdf", 10, 1, "bw", "none", 30, "A4", "double", 10, 3000, "UPI", "Verified", "REV-UPI-2", "Collected",
+                 (now_dt - timedelta(days=20, minutes=30)).strftime("%Y-%m-%d %H:%M:%S"), month_str, 3000, shop_id, month_str),
+            )
+
+            # 4: UPI Verified 45 days ago, Collected, 4000 paise (will be fully refunded)
+            db.execute(
+                """INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,selected_pages,total_paise,payment_method,payment,reference,status,created,payment_verified_at,payment_amount_paise,payment_verified_by,ready_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (student_id, "old.pdf", "s4.pdf", 2, 1, "bw", "none", 40, "A4", "single", 2, 4000, "UPI", "Verified", "REV-UPI-3", "Collected",
+                 old_str, old_str, 4000, shop_id, old_str),
+            )
+            full_refund_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+            # 5: Unpaid accepted Cash order (Queued) - excluded from revenue, included in outstanding cash (1500 paise)
+            db.execute(
+                """INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,selected_pages,total_paise,payment_method,cash_accepted,payment,status,created)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (formula_id, "+evil.pdf", "s5.pdf", 3, 1, "bw", "none", 15, "A4", "single", 3, 1500, "Cash", 1, "Unpaid", "Queued", today_str),
+            )
+
+            # 6: Pending verification UPI order - excluded from revenue
+            db.execute(
+                """INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,selected_pages,total_paise,payment_method,payment,reference,status,created)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (student_id, "pending.pdf", "s6.pdf", 5, 1, "bw", "none", 10, "A4", "single", 5, 1000, "UPI", "Pending verification", "REV-PEND-1", "Awaiting payment", today_str),
+            )
+            db.commit()
+
+        self.login("shop@example.test", "shop-password")
+        # Partial refund of ₹5.00 on today's ₹20.00 UPI order
+        self.post(f"/shop/{upi_partial_id}/refund", refund_amount="5.00", refund_reason="Page smudge")
+        # Full refund on the 45-day-old ₹40.00 UPI order
+        self.post(f"/shop/{full_refund_id}/refund", refund_amount="", refund_reason="Duplicate charge")
+
+        with campusprint.app.app_context():
+            all_orders = campusprint.db().execute("SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id").fetchall()
+            all_docs = campusprint.documents_for([o["id"] for o in all_orders])
+            stats = campusprint.compute_shop_analytics(all_orders, all_docs, now=now_dt.timestamp())
+
+        # Today: 2000 paid - 500 refunded today - 4000 refunded today = -2500 paise; Weekly: 2000 + 5000 - 4500 = 2500; Monthly: 10000 - 4500 = 5500
+        self.assertEqual(stats["daily_revenue_paise"], -2500)
+        self.assertEqual(stats["weekly_revenue_paise"], 2500)
+        self.assertEqual(stats["monthly_revenue_paise"], 5500)
+        # Net all-time: (2000 - 500) + 5000 + 3000 + (4000 - 4000) = 9500 paise
+        self.assertEqual(stats["net_revenue_paise"], 9500)
+        self.assertEqual(stats["refunded_total_paise"], 4500)
+        self.assertEqual(stats["upi_revenue_paise"], 4500)
+        self.assertEqual(stats["cash_revenue_paise"], 5000)
+        self.assertEqual(stats["cash_outstanding_paise"], 1500)
+        self.assertEqual(stats["total_orders"], 6)
+        self.assertEqual(stats["printed_pages"], 8 + 6 + 10 + 2)
+        self.assertEqual(stats["paper_saved_sheets"], 4 + 5)
+        self.assertIsNotNone(stats["avg_processing_minutes"])
+        self.assertGreater(stats["avg_processing_minutes"], 0)
+        self.assertNotEqual(stats["peak_hour_label"], "No orders yet")
+
+        # CSV export authorization and output checks
+        csv_resp = self.client.get("/shop/export.csv")
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertEqual(csv_resp.headers.get("X-Content-Type-Options"), "nosniff")
+        body = csv_resp.data.decode("utf-8")
+        rows = list(csv.reader(io.StringIO(body)))
+        self.assertEqual(len(rows), 7)  # header + 6 orders
+        formula_row = [r for r in rows[1:] if r[2].startswith("'=CMD")][0]
+        self.assertEqual(formula_row[4], "'+evil.pdf")
+        self.assertNotIn("password", rows[0])
+        self.assertNotIn("stored", rows[0])
+
+        filtered_csv = self.client.get("/shop/export.csv?payment_method=Cash")
+        filtered_rows = list(csv.reader(io.StringIO(filtered_csv.data.decode("utf-8"))))
+        self.assertEqual(len(filtered_rows), 3)  # header + 2 cash orders
+
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.client.get("/shop/export.csv").status_code, 403)
 
 
 if __name__ == "__main__":

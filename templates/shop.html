@@ -1,37 +1,215 @@
 {% extends 'base.html' %}
 {% block content %}
 <p class="eyebrow">SHOP OPERATIONS</p><h1>Print queue</h1>
-<p><a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter pickup code</a></p>
+<div class="nav">
+  <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter pickup code</a>
+  <a class="button secondary" href="{{ url_for('export_shop_csv') }}">Export orders &amp; financials (CSV)</a>
+  {% if has_filters %}
+    <a class="button secondary" href="{{ url_for('export_shop_csv', order_id=filters.order_id, student=filters.student, status=filters.status, payment_method=filters.payment_method, q=filters.q) }}">Export filtered CSV</a>
+  {% endif %}
+</div>
 <p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
-<div class="metrics"><div class="panel">Total orders<strong>{{ orders|length }}</strong></div><div class="panel">Verified revenue<strong>₹{{ revenue }}</strong></div><div class="panel">Ready for pickup<strong>{{ orders|selectattr('status','equalto','Ready')|list|length }}</strong></div><div class="panel">Outstanding cash<strong>₹{{ money(cash_outstanding) }}</strong></div><div class="panel">Paper saved on completed jobs<strong>{{ paper_saved }} sheets</strong></div></div>
-<section class="panel narrow"><h2>Pending cash order limit</h2><form method="post" action="{{ url_for('configure_cash_limit') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Maximum open unpaid cash orders per student<input type="number" name="pending_cash_limit" min="0" max="50" value="{{ pending_cash_limit }}" required></label><button>Save limit</button><p class="muted">Set to 0 to disable new Cash at Pickup orders.</p></form></section>
-<section class="panel"><h2>Printer and queue estimates</h2><form method="post" action="{{ url_for('configure_queue') }}" class="settings-grid"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Black-and-white speed (pages/min)<input type="number" name="printer_bw_ppm" min="1" max="120" value="{{ queue_config.printer_bw_ppm }}" required></label><label>Color speed (pages/min)<input type="number" name="printer_color_ppm" min="1" max="120" value="{{ queue_config.printer_color_ppm }}" required></label><label>Spiral binding time (minutes/order)<input type="number" name="binding_minutes" min="0" max="240" value="{{ queue_config.binding_minutes }}" required></label><label>Temporary downtime (minutes from now)<input type="number" name="downtime_minutes" min="0" max="10080" value="{{ downtime_minutes }}" required></label><button>Save printer settings</button></form><p class="muted">FIFO order is used by default. Estimates recalculate from current queue, printer speeds, binding time, delays, and downtime.</p></section>
-<section class="panel"><h2>Order management</h2><div class="tablewrap"><table><thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody>
-{% for o in orders %}
-<tr data-order-id="{{ o.id }}">
-  <td>#{{ o.id }} · {{ o.name }}<br>{{ o.filename }}
-    {% for doc in order_documents[o.id] %}<br>{% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
-  </td>
-  <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
-  <td>{{ o.payment_method }} · {{ o.payment }}{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}</td><td><span class="tag">{{ o.status }}</span></td>
-  <td>
-    {% if o.payment_method=='UPI' and o.payment=='Pending verification' %}
-      {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ action|capitalize }}</button></form>{% endfor %}
-    {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.status=='Awaiting acceptance' %}
-      {% for action in ['accept-cash','reject-cash'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ 'Accept cash order' if action=='accept-cash' else 'Reject cash order' }}</button></form>{% endfor %}
-    {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.cash_accepted and o.status=='Ready' %}
-      <form method="post" action="/shop/{{ o.id }}/settle-cash"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Cash received (₹)<input type="number" name="cash_received" min="0" step="0.01" required></label><button>Confirm cash &amp; calculate change</button></form>
-    {% endif %}
-    {% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}
-      {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue #{{ eta.position }} · Wait {{ eta.wait_minutes }} min · Pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% endif %}
-      {% if not order_documents[o.id] and (o.payment=='Verified' or o.status in states) %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
-      {% if o.status in states[:-2] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
-      {% if o.status=='Queued' %}<form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary">Adjust priority</button></form><form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary">Set delay</button></form>{% endif %}
-    {% endif %}
-  </td>
-</tr>
-{% endfor %}
-</tbody></table></div></section>
+
+<section aria-label="Business analytics">
+  <div class="metrics">
+    <div class="panel">Daily net revenue<strong>₹{{ money(analytics.daily_revenue_paise) }}</strong><span class="muted">Today (UTC)</span></div>
+    <div class="panel">Weekly net revenue<strong>₹{{ money(analytics.weekly_revenue_paise) }}</strong><span class="muted">Last 7 days</span></div>
+    <div class="panel">Monthly net revenue<strong>₹{{ money(analytics.monthly_revenue_paise) }}</strong><span class="muted">Last 30 days</span></div>
+    <div class="panel">Confirmed net revenue<strong>₹{{ money(analytics.net_revenue_paise) }}</strong><span class="muted">Refunds deducted: ₹{{ money(analytics.refunded_total_paise) }}</span></div>
+    <div class="panel">UPI revenue<strong>₹{{ money(analytics.upi_revenue_paise) }}</strong><span class="muted">Cash revenue: ₹{{ money(analytics.cash_revenue_paise) }}</span></div>
+    <div class="panel">Outstanding cash<strong>₹{{ money(analytics.cash_outstanding_paise) }}</strong><span class="muted">{{ analytics.cash_outstanding_count }} accepted unpaid orders</span></div>
+    <div class="panel">Total orders &amp; pages<strong>{{ analytics.total_orders }} orders</strong><span class="muted">{{ analytics.printed_pages }} printed pages ({{ analytics.printed_orders }} ready/collected)</span></div>
+    <div class="panel">Avg processing time<strong>{% if analytics.avg_processing_minutes is not none %}{{ analytics.avg_processing_minutes }} min{% else %}N/A{% endif %}</strong><span class="muted">{% if analytics.processed_sample_size %}From {{ analytics.processed_sample_size }} completed/ready orders{% else %}No completed timestamps yet{% endif %}</span></div>
+    <div class="panel">Paper saved<strong>{{ analytics.paper_saved_sheets }} sheets</strong><span class="muted">{{ analytics.saved_percent }}% of {{ analytics.baseline_sheets }} single-sided baseline ({{ analytics.double_sided_orders }} duplex orders)</span></div>
+  </div>
+
+  <div class="layout analytics-grid">
+    <section class="panel">
+      <h2>Peak ordering hours</h2>
+      <p class="muted">Busiest hour: <strong>{{ analytics.peak_hour_label }}</strong></p>
+      <div class="bar-list">
+        {% for item in analytics.peak_hours %}
+          <div class="bar-item">
+            <div class="split"><span>{{ item.label }}</span><strong>{{ item.count }}</strong></div>
+            <progress max="{{ analytics.max_hour_count or 1 }}" value="{{ item.count }}"></progress>
+          </div>
+        {% else %}
+          <p class="muted">No orders recorded yet.</p>
+        {% endfor %}
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Popular printing services &amp; paper savings</h2>
+      {% if analytics.service_pool_count %}
+        <p class="muted">B&amp;W: {{ analytics.mode_counts.bw }} · Color: {{ analytics.mode_counts.color }} | A4: {{ analytics.size_counts.A4 }} · A3: {{ analytics.size_counts.A3 }} | Double-sided: {{ analytics.side_counts.double }} · Single-sided: {{ analytics.side_counts.single }} | Spiral: {{ analytics.bind_counts.spiral }}</p>
+        <div class="bar-list">
+          {% for combo in analytics.top_combos %}
+            <div class="bar-item">
+              <div class="split"><span>{{ combo.label }}</span><strong>{{ combo.count }}</strong></div>
+              <progress max="{{ analytics.service_pool_count or 1 }}" value="{{ combo.count }}"></progress>
+            </div>
+          {% endfor %}
+        </div>
+        <p class="muted">Printed sheets used: {{ analytics.actual_sheets }} of {{ analytics.baseline_sheets }} baseline. Potential extra savings on single-sided ready/collected jobs: {{ analytics.potential_extra_sheets }} sheets.</p>
+      {% else %}
+        <p class="muted">No service demand recorded yet.</p>
+      {% endif %}
+    </section>
+  </div>
+</section>
+
+<div class="layout config-grid">
+  <section class="panel">
+    <h2>Printing, paper size &amp; binding prices</h2>
+    <form method="post" action="{{ url_for('configure_pricing') }}" class="settings-grid">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>B&amp;W rate (₹/page)<input type="number" name="bw_page_price" min="0.01" max="500" step="0.01" value="{{ money(pricing.bw_page_price_paise) }}" required></label>
+      <label>Color rate (₹/page)<input type="number" name="color_page_price" min="0.01" max="1000" step="0.01" value="{{ money(pricing.color_page_price_paise) }}" required></label>
+      <label>A4 surcharge (₹/page)<input type="number" name="a4_surcharge" min="0" max="500" step="0.01" value="{{ money(pricing.a4_surcharge_paise) }}" required></label>
+      <label>A3 page multiplier (×)<input type="number" name="a3_multiplier" min="1" max="10" step="0.01" value="{{ multiplier_label(pricing.a3_multiplier_bps) }}" required></label>
+      <label>Spiral binding (₹/copy)<input type="number" name="spiral_binding_price" min="0" max="2000" step="0.01" value="{{ money(pricing.spiral_binding_price_paise) }}" required></label>
+      <div><button>Save pricing</button></div>
+    </form>
+    <p class="muted">New rates apply to future quotes and orders only; historical orders keep their saved prices.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Shop opening hours &amp; closure</h2>
+    <form method="post" action="{{ url_for('configure_hours') }}" class="settings-grid">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Opening time<input type="time" name="open_time" value="{{ shop_hours.open_time }}" required></label>
+      <label>Closing time<input type="time" name="close_time" value="{{ shop_hours.close_time }}" required></label>
+      <label class="inline-check"><input type="checkbox" name="temporarily_closed" value="1" {% if shop_hours.temporarily_closed %}checked{% endif %}><span>Temporarily close shop (blocks new student orders)</span></label>
+      <label>Closure note (optional)<input type="text" name="closure_reason" maxlength="200" value="{{ shop_hours.closure_reason }}" placeholder="For example: Lunch break until 14:00"></label>
+      <div><button>Save hours &amp; status</button></div>
+    </form>
+  </section>
+</div>
+
+<div class="layout config-grid">
+  <section class="panel">
+    <h2>Printer availability, downtime &amp; queue estimates</h2>
+    <form method="post" action="{{ url_for('configure_queue') }}" class="settings-grid">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Black-and-white speed (pages/min)<input type="number" name="printer_bw_ppm" min="1" max="120" value="{{ queue_config.printer_bw_ppm }}" required></label>
+      <label>Color speed (pages/min)<input type="number" name="printer_color_ppm" min="1" max="120" value="{{ queue_config.printer_color_ppm }}" required></label>
+      <label>Spiral binding time (minutes/order)<input type="number" name="binding_minutes" min="0" max="240" value="{{ queue_config.binding_minutes }}" required></label>
+      <label>Temporary downtime (minutes from now)<input type="number" name="downtime_minutes" min="0" max="10080" value="{{ downtime_minutes }}" required></label>
+      <label>Printer status<select name="printer_available"><option value="1" {% if queue_config.printer_available %}selected{% endif %}>Online · ready to print</option><option value="0" {% if not queue_config.printer_available %}selected{% endif %}>Offline · maintenance / out of paper</option></select></label>
+      <label>Printer status note<input type="text" name="printer_note" maxlength="160" value="{{ queue_config.printer_note }}" placeholder="For example: Color toner replacement"></label>
+      <div><button>Save printer settings</button></div>
+    </form>
+    <p class="muted">FIFO order is used by default. Estimates recalculate from current queue, printer speeds, binding time, delays, and downtime.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Pending cash order limit</h2>
+    <form method="post" action="{{ url_for('configure_cash_limit') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Maximum open unpaid cash orders per student<input type="number" name="pending_cash_limit" min="0" max="50" value="{{ pending_cash_limit }}" required></label>
+      <button>Save limit</button>
+      <p class="muted">Set to 0 to disable new Cash at Pickup orders.</p>
+    </form>
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Order management</h2>
+  <form method="get" action="{{ url_for('shop') }}" class="filter-grid">
+    <label>Order ID<input type="text" name="order_id" value="{{ filters.order_id }}" placeholder="e.g. 12"></label>
+    <label>Student name or email<input type="text" name="student" value="{{ filters.student }}" placeholder="Name or email"></label>
+    <label>Status
+      <select name="status">
+        <option value="">All statuses</option>
+        <option value="Incoming" {% if filters.status=='Incoming' %}selected{% endif %}>Incoming (Awaiting payment / acceptance)</option>
+        <option value="Awaiting payment" {% if filters.status=='Awaiting payment' %}selected{% endif %}>Awaiting payment</option>
+        <option value="Awaiting acceptance" {% if filters.status=='Awaiting acceptance' %}selected{% endif %}>Awaiting acceptance</option>
+        <option value="Queued" {% if filters.status=='Queued' %}selected{% endif %}>Queued</option>
+        <option value="Printing" {% if filters.status=='Printing' %}selected{% endif %}>Printing</option>
+        <option value="Ready" {% if filters.status=='Ready' %}selected{% endif %}>Ready</option>
+        <option value="Completed" {% if filters.status=='Completed' %}selected{% endif %}>Completed (Collected)</option>
+        <option value="Cancelled" {% if filters.status=='Cancelled' %}selected{% endif %}>Cancelled</option>
+        <option value="Rejected" {% if filters.status=='Rejected' %}selected{% endif %}>Rejected</option>
+      </select>
+    </label>
+    <label>Payment method
+      <select name="payment_method">
+        <option value="">All methods</option>
+        <option value="UPI" {% if filters.payment_method=='UPI' %}selected{% endif %}>UPI</option>
+        <option value="Cash" {% if filters.payment_method=='Cash' %}selected{% endif %}>Cash</option>
+      </select>
+    </label>
+    <div class="nav">
+      <button type="submit">Filter</button>
+      <a class="button secondary" href="{{ url_for('shop') }}">Reset</a>
+    </div>
+  </form>
+  <p class="muted">Showing {{ filtered_orders|length }} of {{ orders|length }} orders.</p>
+
+  {% macro render_order_group(title, section_id, items, empty_message) %}
+    <section id="{{ section_id }}" class="order-stage">
+      <h3>{{ title }} ({{ items|length }})</h3>
+      {% if items %}
+        <div class="tablewrap">
+          <table>
+            <thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              {% for o in items %}
+              {% set fin = order_financials(o) %}
+              <tr data-order-id="{{ o.id }}">
+                <td>#{{ o.id }} · {{ o.name }}<br><span class="muted">{{ o.email }}</span><br>{{ o.filename }}
+                  {% for doc in order_documents[o.id] %}<br>{% if can_download_pdf(o) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">Download {{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
+                </td>
+                <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
+                <td><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span>{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}{% if fin[1] > 0 %}<br>Refunded: ₹{{ money(fin[1]) }} · Net: ₹{{ money(fin[2]) }}{% endif %}</td>
+                <td><span class="tag">{{ o.status }}</span></td>
+                <td>
+                  {% if o.payment_method=='UPI' and o.payment=='Pending verification' %}
+                    {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ action|capitalize }}</button></form>{% endfor %}
+                  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.status=='Awaiting acceptance' %}
+                    {% for action in ['accept-cash','reject-cash'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ 'Accept cash order' if action=='accept-cash' else 'Reject cash order' }}</button></form>{% endfor %}
+                  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.cash_accepted and o.status=='Ready' %}
+                    <form method="post" action="/shop/{{ o.id }}/settle-cash"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Cash received (₹)<input type="number" name="cash_received" min="0" step="0.01" required></label><button>Confirm cash &amp; calculate change</button></form>
+                  {% endif %}
+                  {% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}
+                    {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue #{{ eta.position }} · Wait {{ eta.wait_minutes }} min · Pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% endif %}
+                    {% if not order_documents[o.id] and can_download_pdf(o) %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
+                    {% if o.status in states[:-2] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
+                    {% if o.status=='Queued' %}<form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary">Adjust priority</button></form><form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary">Set delay</button></form>{% endif %}
+                  {% endif %}
+                  {% if fin[2] > 0 %}
+                    <details class="refund-box">
+                      <summary>Confirm refund (max ₹{{ money(fin[2]) }})</summary>
+                      <form method="post" action="{{ url_for('refund_order',oid=o.id) }}">
+                        <input type="hidden" name="csrf" value="{{ csrf }}">
+                        <label>Refund amount (₹, blank = full ₹{{ money(fin[2]) }})<input type="number" name="refund_amount" min="0.01" max="{{ money(fin[2]) }}" step="0.01"></label>
+                        <label>Refund reason<input type="text" name="refund_reason" maxlength="250" placeholder="For example: Print issue or customer cancellation"></label>
+                        <button class="secondary">Confirm refund</button>
+                      </form>
+                    </details>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="muted">{{ empty_message }}</p>
+      {% endif %}
+    </section>
+  {% endmacro %}
+
+  {{ render_order_group('Incoming orders', 'orders-incoming', order_groups.incoming, 'No incoming orders awaiting payment or acceptance.') }}
+  {{ render_order_group('Queued orders', 'orders-queued', order_groups.queued, 'No orders currently queued.') }}
+  {{ render_order_group('Printing orders', 'orders-printing', order_groups.printing, 'No orders currently printing.') }}
+  {{ render_order_group('Ready for pickup', 'orders-ready', order_groups.ready, 'No orders ready for pickup.') }}
+  {{ render_order_group('Completed orders', 'orders-completed', order_groups.completed, 'No collected orders yet.') }}
+  {% if order_groups.closed or has_filters %}
+    {{ render_order_group('Cancelled & rejected orders', 'orders-closed', order_groups.closed, 'No cancelled or rejected orders.') }}
+  {% endif %}
+</section>
+
 <section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<p class="muted">No priority changes recorded.</p>{% endfor %}</section>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

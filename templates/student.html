@@ -15,10 +15,10 @@
     <div id="document-list" class="document-list" aria-live="polite"></div>
     <div class="settings-grid">
       <label>Copies<input type="number" name="copies" min="1" max="50" value="1" required></label>
-      <label>Print type<select name="mode"><option value="bw">Black &amp; white · ₹2/page</option><option value="color">Color · ₹8/page</option></select></label>
-      <label>Paper size<select name="paper_size"><option value="A4">A4</option><option value="A3">A3 · 2× page rate</option></select></label>
+      <label>Print type<select name="mode"><option value="bw">Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option><option value="color">Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option></select></label>
+      <label>Paper size<select name="paper_size"><option value="A4">A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option><option value="A3">A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option></select></label>
       <label>Printing sides<select name="sidedness"><option value="single">Single-sided</option><option value="double">Double-sided</option></select></label>
-      <label>Binding<select name="binding"><option value="none">No binding</option><option value="spiral">Spiral · ₹30/copy</option></select></label>
+      <label>Binding<select name="binding"><option value="none">No binding</option><option value="spiral">Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
     </div>
     <label>Payment method<select name="payment_method"><option value="UPI">UPI · verify transaction manually</option><option value="Cash">Cash at Pickup</option></select></label>
     <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately"></textarea></label>
@@ -44,7 +44,7 @@
         {% endfor %}
         <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
         {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
-        <div class="split"><strong>₹{{ o.total }}</strong><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span></div>
+        <div class="split"><strong>₹{{ o.total if o.total_paise % 100 == 0 else money(o.total_paise) }}</strong><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span></div>
         {% if o.payment in ['Unpaid','Pending verification'] %}<a href="/orders/{{ o.id }}/payment">View payment details</a>{% endif %}
         {% if o.payment=='Verified' %}<a href="/orders/{{ o.id }}/receipt">View receipt</a> · <a href="/orders/{{ o.id }}/receipt?download=1">Download receipt</a>{% endif %}
         {% if o.payment=='Unpaid' and o.status in ['Awaiting payment','Awaiting acceptance','Queued'] %}<form method="post" action="{{ url_for('cancel_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Cancel order</button></form>{% endif %}

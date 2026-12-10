@@ -1,9 +1,10 @@
-import io, os, re, sqlite3, secrets, uuid, time, hashlib, base64
+import csv, io, os, re, sqlite3, secrets, uuid, time, hashlib, base64
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from functools import wraps
 from urllib.parse import urlencode
-from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g
+from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g, has_app_context
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader
@@ -41,6 +42,8 @@ def init():
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     for name, definition in [('pickup_token_hash','TEXT'), ('pickup_token_expires_at','INTEGER'), ('pickup_token_issued_at','INTEGER'), ('collected_at','TEXT'), ('collected_by','INTEGER REFERENCES users(id)')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
+    for name, definition in [('page_charge_paise','INTEGER'), ('binding_charge_paise','INTEGER'), ('printing_started_at','TEXT'), ('ready_at','TEXT'), ('refund_paise','INTEGER NOT NULL DEFAULT 0'), ('refunded_at','TEXT'), ('refunded_by','INTEGER REFERENCES users(id)'), ('refund_reason','TEXT')]:
+        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
@@ -63,7 +66,7 @@ def init():
         UNIQUE(user_id,event_key))''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id,id)')
     db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id,read_at)')
-    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0')]:
+    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note','')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
         SELECT id FROM orders WHERE status IN ('Queued','Printing')
@@ -80,7 +83,7 @@ def protect():
 @app.context_processor
 def context():
     if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
-    return dict(csrf=session['csrf'], states=STATES, money=money)
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label)
 
 def auth(role):
     def decorate(fn):
@@ -122,10 +125,41 @@ def login():
 def logout():
     session.clear(); return redirect(url_for('home'))
 
-def price_breakdown(pages,copies,mode,binding,paper_size='A4'):
-    page_rate=BW_PAGE_PRICE_PAISE if mode=='bw' else COLOR_PAGE_PRICE_PAISE
-    page_charge=pages*copies*page_rate*(A3_PRICE_MULTIPLIER if paper_size=='A3' else 1)
-    binding_charge=SPIRAL_BINDING_PRICE_PAISE*copies if binding=='spiral' else 0
+def pricing_config():
+    defaults={
+        'bw_page_price_paise':BW_PAGE_PRICE_PAISE,
+        'color_page_price_paise':COLOR_PAGE_PRICE_PAISE,
+        'a4_surcharge_paise':0,
+        'a3_multiplier_bps':A3_PRICE_MULTIPLIER*100,
+        'spiral_binding_price_paise':SPIRAL_BINDING_PRICE_PAISE,
+    }
+    if not has_app_context(): return dict(defaults)
+    config={}
+    for name,default in defaults.items():
+        try: config[name]=int(setting(name,str(default)))
+        except (TypeError,ValueError): config[name]=default
+    config['bw_page_price_paise']=min(50000,max(1,config['bw_page_price_paise']))
+    config['color_page_price_paise']=min(100000,max(1,config['color_page_price_paise']))
+    config['a4_surcharge_paise']=min(50000,max(0,config['a4_surcharge_paise']))
+    config['a3_multiplier_bps']=min(1000,max(100,config['a3_multiplier_bps']))
+    config['spiral_binding_price_paise']=min(200000,max(0,config['spiral_binding_price_paise']))
+    return config
+
+def rate_label(paise):
+    return str(paise//100) if paise%100==0 else money(paise)
+
+def multiplier_label(bps):
+    return str(bps//100) if bps%100==0 else f'{bps/100:.2f}'.rstrip('0').rstrip('.')
+
+def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None):
+    rates=rates or pricing_config()
+    base_rate=rates['bw_page_price_paise'] if mode=='bw' else rates['color_page_price_paise']
+    if paper_size=='A3':
+        effective_page_rate=(base_rate*rates['a3_multiplier_bps']+50)//100
+    else:
+        effective_page_rate=base_rate+rates['a4_surcharge_paise']
+    page_charge=pages*copies*effective_page_rate
+    binding_charge=rates['spiral_binding_price_paise']*copies if binding=='spiral' else 0
     return page_charge,binding_charge
 
 def price(pages,copies,mode,binding,paper_size='A4'):
@@ -150,10 +184,35 @@ def setting(name,default=None):
     return row['value'] if row else default
 
 def money(paise):
-    return f'{paise//100}.{paise%100:02d}'
+    sign='-' if paise<0 else ''
+    paise=abs(int(paise))
+    return f'{sign}{paise//100}.{paise%100:02d}'
+
+def shop_hours_config():
+    time_re=re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
+    open_time=setting('shop_open_time','00:00') or '00:00'
+    close_time=setting('shop_close_time','23:59') or '23:59'
+    if not time_re.fullmatch(open_time) or not time_re.fullmatch(close_time) or open_time==close_time:
+        open_time,close_time='00:00','23:59'
+    temporarily_closed=1 if setting('shop_temporarily_closed','0')=='1' else 0
+    closure_reason=(setting('shop_closure_reason','') or '').strip()
+    return {'open_time':open_time,'close_time':close_time,'temporarily_closed':temporarily_closed,'closure_reason':closure_reason}
+
+def shop_open_state(now=None):
+    now=int(time.time() if now is None else now)
+    hours=shop_hours_config()
+    if hours['temporarily_closed']:
+        note=f"Temporarily closed · {hours['closure_reason']}" if hours['closure_reason'] else 'Temporarily closed'
+        return False,note
+    open_t,close_t=hours['open_time'],hours['close_time']
+    if (open_t,close_t)==('00:00','23:59'): return True,None
+    hm=time.strftime('%H:%M',time.localtime(now))
+    is_open=(open_t<=hm<close_t) if open_t<close_t else (hm>=open_t or hm<close_t)
+    if is_open: return True,f'{open_t}–{close_t}'
+    return False,f'Closed · Hours {open_t}–{close_t}'
 
 def queue_config():
-    defaults={'printer_bw_ppm':30,'printer_color_ppm':12,'binding_minutes':10,'printer_paused_until':0}
+    defaults={'printer_bw_ppm':30,'printer_color_ppm':12,'binding_minutes':10,'printer_paused_until':0,'printer_available':1}
     config={}
     for name,default in defaults.items():
         try: config[name]=int(setting(name,str(default)))
@@ -162,6 +221,8 @@ def queue_config():
     config['printer_color_ppm']=min(120,max(1,config['printer_color_ppm']))
     config['binding_minutes']=min(240,max(0,config['binding_minutes']))
     config['printer_paused_until']=max(0,config['printer_paused_until'])
+    config['printer_available']=1 if config['printer_available'] else 0
+    config['printer_note']=(setting('printer_note','') or '').strip()
     return config
 
 def calculate_queue_estimates(rows,config,now=None):
@@ -188,12 +249,18 @@ def queue_snapshot(user_id=None,now=None):
     config=queue_config()
     estimates=calculate_queue_estimates(rows,config,now)
     paused_until=config['printer_paused_until']
-    if paused_until>now:
+    is_open,hours_note=shop_open_state(now)
+    if not is_open:
+        availability={'state':hours_note,'until':None}
+    elif not config['printer_available']:
+        state=f"Temporarily unavailable · {config['printer_note']}" if config['printer_note'] else 'Temporarily unavailable · printer offline'
+        availability={'state':state,'until':paused_until if paused_until>now else None}
+    elif paused_until>now:
         availability={'state':'Temporarily unavailable','until':paused_until}
     elif rows:
-        availability={'state':'Open · queue active','until':None}
+        availability={'state':'Open · queue active'+(f' ({hours_note})' if hours_note else ''),'until':None}
     else:
-        availability={'state':'Open · accepting orders','until':None}
+        availability={'state':'Open · accepting orders'+(f' ({hours_note})' if hours_note else ''),'until':None}
     if user_id is not None:
         own=db().execute('SELECT id,status FROM orders WHERE user_id=?',(user_id,)).fetchall()
         estimates={int(row['id']):estimates[int(row['id'])] for row in own if int(row['id']) in estimates}
@@ -207,6 +274,7 @@ def queue_snapshot(user_id=None,now=None):
 def ensure_print_can_start(oid,now=None):
     now=int(time.time() if now is None else now)
     config=queue_config()
+    if not config['printer_available']: abort(400)
     first=db().execute("SELECT q.order_id,q.available_at FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' ORDER BY q.priority DESC,q.id LIMIT 1").fetchone()
     if not first or int(first['order_id'])!=oid: abort(400)
     entry=first
@@ -365,7 +433,9 @@ def order_quote():
 def create_order():
     created=[]
     try:
-        options,documents,selected,_,_,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
+        is_open,hours_note=shop_open_state()
+        if not is_open: raise ValueError(f'The shop is currently not accepting new orders ({hours_note}).')
+        options,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
         total=total_paise//100
         stored_documents=[]
         for doc in documents:
@@ -380,8 +450,8 @@ def create_order():
         total_pages=sum(doc['pages'] for doc in documents)
         display_name=documents[0]['filename'] if len(documents)==1 else f"{documents[0]['filename']} + {len(documents)-1} more"
         initial_status='Awaiting acceptance' if options['payment_method']=='Cash' else 'Awaiting payment'
-        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,payment_method,status)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,options['payment_method'],initial_status))
+        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,page_charge,binding_charge,options['payment_method'],initial_status))
         for doc,stored in stored_documents:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
@@ -434,30 +504,263 @@ def cancel_order(oid):
 def receipt(oid):
     o=order(oid)
     if o['user_id']!=session['uid']: abort(403)
-    if o['payment']!='Verified' or not o['payment_verified_at']: abort(403)
+    if o['payment'] not in ('Verified','Partially refunded','Refunded') or not o['payment_verified_at']: abort(403)
     verifier=db().execute('SELECT name FROM users WHERE id=?',(o['payment_verified_by'],)).fetchone() if o['payment_verified_by'] else None
     collector=db().execute('SELECT name FROM users WHERE id=?',(o['collected_by'],)).fetchone() if o['collected_by'] else None
-    response=app.make_response(render_template('receipt.html',o=o,amount=money(o['payment_amount_paise'] or o['total_paise']),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None))
+    gross,refunded,net=order_financials(o)
+    response=app.make_response(render_template('receipt.html',o=o,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None))
     if request.args.get('download')=='1':
         response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
     return response
 
+def parse_ts(value):
+    if not value: return None
+    raw=str(value).strip()
+    if not raw: return None
+    for fmt in ('%Y-%m-%d %H:%M:%S','%Y-%m-%dT%H:%M:%S','%Y-%m-%d %H:%M:%S.%f','%Y-%m-%dT%H:%M:%S.%f'):
+        try: return datetime.strptime(raw,fmt).replace(tzinfo=timezone.utc)
+        except ValueError: pass
+    try:
+        dt=datetime.fromisoformat(raw.replace('Z','+00:00'))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+def order_financials(o):
+    gross=int(o['payment_amount_paise'] if o['payment_amount_paise'] is not None else o['total_paise'])
+    raw_refund=max(0,int(o['refund_paise'] or 0))
+    state=o['payment']
+    if state=='Verified':
+        refunded=min(gross,raw_refund)
+        return gross,refunded,gross-refunded
+    if state in ('Refunded','Partially refunded'):
+        refunded=gross if (state=='Refunded' and raw_refund==0) else min(gross,raw_refund)
+        return gross,refunded,max(0,gross-refunded)
+    return 0,0,0
+
+def can_download_order_pdf(o):
+    return o['status'] in STATES and (o['payment'] in ('Verified','Partially refunded') or (o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid'))
+
+def filter_shop_orders(args):
+    order_id_raw=(args.get('order_id') or '').strip().lstrip('#')
+    student_raw=(args.get('student') or '').strip()
+    status_raw=(args.get('status') or '').strip()
+    payment_method_raw=(args.get('payment_method') or '').strip()
+    q_raw=(args.get('q') or '').strip()
+    clauses=[]; params=[]
+    if order_id_raw:
+        if order_id_raw.isdigit():
+            clauses.append('orders.id=?'); params.append(int(order_id_raw))
+        else:
+            clauses.append('1=0')
+    if student_raw:
+        like=f'%{student_raw.lower()}%'
+        clauses.append('(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ?)')
+        params.extend([like,like])
+    if q_raw:
+        like=f'%{q_raw.lower()}%'
+        if q_raw.lstrip('#').isdigit():
+            clauses.append('(orders.id=? OR LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            params.extend([int(q_raw.lstrip('#')),like,like,like,like])
+        else:
+            clauses.append('(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            params.extend([like,like,like,like])
+    if status_raw:
+        if status_raw=='Incoming':
+            clauses.append("orders.status IN ('Awaiting payment','Awaiting acceptance')")
+        elif status_raw=='Completed':
+            clauses.append("orders.status='Collected'")
+        elif status_raw in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready','Collected','Rejected','Cancelled'):
+            clauses.append('orders.status=?'); params.append(status_raw)
+    if payment_method_raw in ('UPI','Cash'):
+        clauses.append('orders.payment_method=?'); params.append(payment_method_raw)
+    where=('WHERE '+' AND '.join(clauses)) if clauses else ''
+    rows=db().execute(f'SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id {where} ORDER BY orders.id DESC',params).fetchall()
+    filters={'order_id':order_id_raw,'student':student_raw,'status':status_raw,'payment_method':payment_method_raw,'q':q_raw}
+    return rows,filters,any(filters.values())
+
+def compute_shop_analytics(all_orders,all_documents,now=None):
+    now_dt=datetime.now(timezone.utc) if now is None else datetime.fromtimestamp(now,timezone.utc)
+    today=now_dt.date()
+    week_start=today-timedelta(days=6)
+    month_start=today-timedelta(days=29)
+    daily=weekly=monthly=upi_rev=cash_rev=net_rev=refunded_total=0
+    for o in all_orders:
+        gross,refunded,net=order_financials(o)
+        if gross<=0: continue
+        paid_dt=parse_ts(o['payment_verified_at']) or parse_ts(o['created']) or now_dt
+        refund_dt=parse_ts(o['refunded_at']) or paid_dt
+        paid_date=paid_dt.date(); refund_date=refund_dt.date()
+        if paid_date==today: daily+=gross
+        if paid_date>=week_start: weekly+=gross
+        if paid_date>=month_start: monthly+=gross
+        if refunded>0:
+            if refund_date==today: daily-=refunded
+            if refund_date>=week_start: weekly-=refunded
+            if refund_date>=month_start: monthly-=refunded
+        if o['payment_method']=='UPI': upi_rev+=net
+        elif o['payment_method']=='Cash': cash_rev+=net
+        net_rev+=net; refunded_total+=refunded
+
+    outstanding_orders=[o for o in all_orders if o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid' and o['status'] in ('Queued','Printing','Ready')]
+    cash_outstanding_paise=sum(int(o['total_paise']) for o in outstanding_orders)
+    printed_orders=[o for o in all_orders if o['status'] in ('Ready','Collected')]
+    printed_pages=sum(int(o['selected_pages'] or o['pages'])*int(o['copies']) for o in printed_orders)
+
+    durations=[]
+    for o in printed_orders:
+        start=parse_ts(o['created']); end=parse_ts(o['ready_at']) or parse_ts(o['collected_at'])
+        if start and end and end>=start:
+            durations.append((end-start).total_seconds()/60.0)
+    avg_processing_minutes=round(sum(durations)/len(durations),1) if durations else None
+
+    hour_counts={}
+    for o in all_orders:
+        dt=parse_ts(o['created'])
+        if dt: hour_counts[dt.hour]=hour_counts.get(dt.hour,0)+1
+    peak_hours=sorted(
+        [{'hour':h,'label':f'{h:02d}:00–{(h+1)%24:02d}:00','count':c} for h,c in hour_counts.items()],
+        key=lambda item:(-item['count'],item['hour'])
+    )
+    max_hour_count=peak_hours[0]['count'] if peak_hours else 0
+    peak_hour_label=f"{peak_hours[0]['label']} ({peak_hours[0]['count']} orders)" if peak_hours else 'No orders yet'
+
+    service_pool=[o for o in all_orders if o['status'] not in ('Rejected','Cancelled')] or list(all_orders)
+    mode_counts={'bw':0,'color':0}; size_counts={'A4':0,'A3':0}; side_counts={'single':0,'double':0}; bind_counts={'none':0,'spiral':0}; combo_counts={}
+    for o in service_pool:
+        if o['mode'] in mode_counts: mode_counts[o['mode']]+=1
+        if o['paper_size'] in size_counts: size_counts[o['paper_size']]+=1
+        if o['sidedness'] in side_counts: side_counts[o['sidedness']]+=1
+        if o['binding'] in bind_counts: bind_counts[o['binding']]+=1
+        label=f"{'B&W' if o['mode']=='bw' else 'Color'} · {o['paper_size']} · {'Double-sided' if o['sidedness']=='double' else 'Single-sided'} · {'Spiral' if o['binding']=='spiral' else 'No binding'}"
+        combo_counts[label]=combo_counts.get(label,0)+1
+    top_combos=sorted([{'label':k,'count':v} for k,v in combo_counts.items()],key=lambda x:(-x['count'],x['label']))[:4]
+
+    baseline_sheets=actual_sheets=sheets_saved=potential_extra_sheets=double_sided_orders=0
+    for o in service_pool:
+        if o['sidedness']=='double': double_sided_orders+=1
+    for o in printed_orders:
+        docs=all_documents.get(o['id']) or [{'selected_pages':o['selected_pages'] or o['pages']}]
+        req=paper_requirements(docs,o['copies'])
+        baseline_sheets+=req['single_sided_sheets']
+        if o['sidedness']=='double':
+            actual_sheets+=req['double_sided_sheets']
+            sheets_saved+=req['sheets_saved']
+        else:
+            actual_sheets+=req['single_sided_sheets']
+            potential_extra_sheets+=req['sheets_saved']
+    saved_percent=round(sheets_saved*100.0/baseline_sheets,1) if baseline_sheets else 0.0
+
+    return {
+        'daily_revenue_paise':daily,
+        'weekly_revenue_paise':weekly,
+        'monthly_revenue_paise':monthly,
+        'net_revenue_paise':net_rev,
+        'refunded_total_paise':refunded_total,
+        'upi_revenue_paise':upi_rev,
+        'cash_revenue_paise':cash_rev,
+        'cash_outstanding_paise':cash_outstanding_paise,
+        'cash_outstanding_count':len(outstanding_orders),
+        'total_orders':len(all_orders),
+        'printed_orders':len(printed_orders),
+        'printed_pages':printed_pages,
+        'avg_processing_minutes':avg_processing_minutes,
+        'processed_sample_size':len(durations),
+        'peak_hours':peak_hours[:6],
+        'max_hour_count':max_hour_count,
+        'peak_hour_label':peak_hour_label,
+        'service_pool_count':len(service_pool),
+        'mode_counts':mode_counts,
+        'size_counts':size_counts,
+        'side_counts':side_counts,
+        'bind_counts':bind_counts,
+        'top_combos':top_combos,
+        'paper_saved_sheets':sheets_saved,
+        'baseline_sheets':baseline_sheets,
+        'actual_sheets':actual_sheets,
+        'saved_percent':saved_percent,
+        'potential_extra_sheets':potential_extra_sheets,
+        'double_sided_orders':double_sided_orders,
+    }
+
 @app.get('/shop')
 @auth('shop')
 def shop():
-    orders=db().execute('SELECT orders.*,users.name FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id').fetchall()
-    order_documents=documents_for([o['id'] for o in orders])
-    cash_outstanding=db().execute("SELECT COALESCE(SUM(total_paise),0) FROM orders WHERE payment_method='Cash' AND cash_accepted=1 AND payment='Unpaid'").fetchone()[0]
+    all_orders=db().execute('SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id').fetchall()
+    all_documents=documents_for([o['id'] for o in all_orders])
+    analytics=compute_shop_analytics(all_orders,all_documents)
+    filtered_orders,filters,has_filters=filter_shop_orders(request.args)
+    order_groups={
+        'incoming':[o for o in filtered_orders if o['status'] in ('Awaiting payment','Awaiting acceptance')],
+        'queued':[o for o in filtered_orders if o['status']=='Queued'],
+        'printing':[o for o in filtered_orders if o['status']=='Printing'],
+        'ready':[o for o in filtered_orders if o['status']=='Ready'],
+        'completed':[o for o in filtered_orders if o['status']=='Collected'],
+        'closed':[o for o in filtered_orders if o['status'] in ('Rejected','Cancelled')],
+    }
     try: pending_cash_limit=int(setting('pending_cash_order_limit','3'))
     except (TypeError,ValueError): pending_cash_limit=3
     availability,estimates,statuses=queue_snapshot()
     config=queue_config()
     downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
     audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
-    return render_template('shop.html',orders=orders,order_documents=order_documents,paper_saved=completed_paper_savings(orders,order_documents),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money,queue_estimates=estimates,statuses=statuses,availability=availability,queue_config=config,downtime_minutes=downtime_minutes,audits=audits)
+    return render_template(
+        'shop.html',
+        orders=all_orders,
+        filtered_orders=filtered_orders,
+        order_groups=order_groups,
+        filters=filters,
+        has_filters=has_filters,
+        order_documents=all_documents,
+        analytics=analytics,
+        paper_saved=analytics['paper_saved_sheets'],
+        revenue=analytics['net_revenue_paise']//100,
+        cash_outstanding=analytics['cash_outstanding_paise'],
+        pending_cash_limit=pending_cash_limit,
+        money=money,
+        queue_estimates=estimates,
+        statuses=statuses,
+        availability=availability,
+        queue_config=config,
+        shop_hours=shop_hours_config(),
+        downtime_minutes=downtime_minutes,
+        audits=audits,
+        can_download_pdf=can_download_order_pdf,
+        order_financials=order_financials,
+    )
+
+def csv_safe(value):
+    text='' if value is None else str(value)
+    if text and text[0] in ('=','+','-','@','\t','\r'):
+        return "'"+text
+    return text
+
+@app.get('/shop/export.csv')
+@auth('shop')
+def export_shop_csv():
+    rows,_,_=filter_shop_orders(request.args)
+    output=io.StringIO()
+    writer=csv.writer(output)
+    writer.writerow(['order_id','created','student_name','student_email','filename','pages','selected_pages','copies','mode','paper_size','sidedness','binding','total_inr','payment_method','payment_status','reference','gross_paid_inr','refunded_inr','net_revenue_inr','order_status','payment_verified_at','ready_at','collected_at','refunded_at','refund_reason'])
+    for o in rows:
+        gross,refunded,net=order_financials(o)
+        writer.writerow([
+            o['id'],csv_safe(o['created']),csv_safe(o['name']),csv_safe(o['email']),csv_safe(o['filename']),
+            o['pages'],o['selected_pages'],o['copies'],csv_safe(o['mode']),csv_safe(o['paper_size']),
+            csv_safe(o['sidedness']),csv_safe(o['binding']),money(o['total_paise']),csv_safe(o['payment_method']),
+            csv_safe(o['payment']),csv_safe(o['reference'] or ''),money(gross),money(refunded),money(net),
+            csv_safe(o['status']),csv_safe(o['payment_verified_at'] or ''),csv_safe(o['ready_at'] or ''),
+            csv_safe(o['collected_at'] or ''),csv_safe(o['refunded_at'] or ''),csv_safe(o['refund_reason'] or ''),
+        ])
+    response=app.make_response(output.getvalue())
+    response.headers['Content-Type']='text/csv; charset=utf-8'
+    response.headers['Content-Disposition']='attachment; filename="campusprint-orders.csv"'
+    response.headers['Cache-Control']='private, no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    return response
 
 def pickup_eligible(o):
-    return o['status']=='Ready' and (o['payment']=='Verified' and (o['payment_method']=='UPI' or o['payment_method']=='Cash' and o['cash_received_paise'] is not None))
+    return o['status']=='Ready' and o['payment'] in ('Verified','Partially refunded') and (o['payment_method']=='UPI' or (o['payment_method']=='Cash' and o['cash_received_paise'] is not None))
 
 def pickup_digest(token):
     return hashlib.sha256(token.encode('utf-8')).hexdigest()
@@ -469,7 +772,7 @@ def regenerate_pickup_token(oid):
     if o['user_id']!=session['uid']: abort(403)
     if not pickup_eligible(o): abort(400)
     token=secrets.token_urlsafe(32); now=int(time.time()); expires=now+900
-    cur=db().execute("UPDATE orders SET pickup_token_hash=?,pickup_token_issued_at=?,pickup_token_expires_at=? WHERE id=? AND user_id=? AND status='Ready' AND payment='Verified' AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(pickup_digest(token),now,expires,oid,session['uid']))
+    cur=db().execute("UPDATE orders SET pickup_token_hash=?,pickup_token_issued_at=?,pickup_token_expires_at=? WHERE id=? AND user_id=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(pickup_digest(token),now,expires,oid,session['uid']))
     if cur.rowcount!=1: db().rollback(); abort(400)
     db().commit()
     return render_student({oid:{'code':token,'qr':pickup_qr_data(token),'expires':expires}})
@@ -505,7 +808,7 @@ def pickup_confirm():
     o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
     if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
         db().rollback(); abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
-    cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND pickup_token_hash=? AND status='Ready' AND payment='Verified' AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],pickup_digest(token)))
+    cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND pickup_token_hash=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],pickup_digest(token)))
     if cur.rowcount!=1: db().rollback(); abort(400)
     notify_student(o['id'],f'order-collected:{o["id"]}','Order collected',f'Order #{o["id"]} was collected.')
     db().commit()
@@ -525,6 +828,61 @@ def configure_cash_limit():
         flash('Pending cash order limit updated.')
     return redirect(url_for('shop'))
 
+@app.post('/shop/settings/pricing')
+@auth('shop')
+def configure_pricing():
+    def parse_decimal(field,low,high,scale=100):
+        try:
+            val=Decimal(request.form.get(field,'').strip())
+            if not val.is_finite() or val.as_tuple().exponent < -2: raise InvalidOperation
+            scaled=int(val*scale)
+        except (InvalidOperation,ValueError,AttributeError):
+            return None
+        return scaled if low<=scaled<=high else None
+
+    bw=parse_decimal('bw_page_price',1,50000)
+    color=parse_decimal('color_page_price',1,100000)
+    a4_raw=request.form.get('a4_surcharge','0').strip() or '0'
+    try:
+        a4_dec=Decimal(a4_raw)
+        if not a4_dec.is_finite() or a4_dec.as_tuple().exponent < -2: raise InvalidOperation
+        a4_surcharge=int(a4_dec*100)
+        if not 0<=a4_surcharge<=50000: a4_surcharge=None
+    except (InvalidOperation,ValueError,AttributeError):
+        a4_surcharge=None
+    a3_bps=parse_decimal('a3_multiplier',100,1000)
+    spiral=parse_decimal('spiral_binding_price',0,200000)
+    if None in (bw,color,a4_surcharge,a3_bps,spiral):
+        flash('Enter valid positive prices and an A3 multiplier between 1.00 and 10.00.')
+    else:
+        for name,value in [
+            ('bw_page_price_paise',bw),('color_page_price_paise',color),
+            ('a4_surcharge_paise',a4_surcharge),('a3_multiplier_bps',a3_bps),
+            ('spiral_binding_price_paise',spiral),
+        ]:
+            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+        db().commit(); flash('Pricing updated for new orders. Existing orders keep their original prices.')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/settings/hours')
+@auth('shop')
+def configure_hours():
+    time_re=re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
+    open_time=request.form.get('open_time','00:00').strip()
+    close_time=request.form.get('close_time','23:59').strip()
+    temporarily_closed='1' if request.form.get('temporarily_closed') in ('1','on','true') else '0'
+    closure_reason=request.form.get('closure_reason','').strip()
+    if not time_re.fullmatch(open_time) or not time_re.fullmatch(close_time) or open_time==close_time or len(closure_reason)>200:
+        flash('Enter valid opening and closing times (HH:MM) and keep any closure note within 200 characters.')
+    else:
+        for name,value in [
+            ('shop_open_time',open_time),('shop_close_time',close_time),
+            ('shop_temporarily_closed',temporarily_closed),('shop_closure_reason',closure_reason),
+        ]:
+            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,value))
+        db().commit(); flash('Shop hours and availability updated.')
+    return redirect(url_for('shop'))
+
 @app.post('/shop/queue-settings')
 @auth('shop')
 def configure_queue():
@@ -534,11 +892,14 @@ def configure_queue():
         binding=int(request.form.get('binding_minutes',''))
         downtime=int(request.form.get('downtime_minutes',''))
     except (TypeError,ValueError): bw=color=binding=downtime=-1
-    if not 1<=bw<=120 or not 1<=color<=120 or not 0<=binding<=240 or not 0<=downtime<=10080:
-        flash('Use speeds from 1–120 pages/min, binding from 0–240 minutes, and downtime from 0–10080 minutes.')
+    available_raw=request.form.get('printer_available','1')
+    printer_available='1' if available_raw in ('1','on','true') else '0'
+    printer_note=request.form.get('printer_note','').strip()
+    if not 1<=bw<=120 or not 1<=color<=120 or not 0<=binding<=240 or not 0<=downtime<=10080 or len(printer_note)>160:
+        flash('Use speeds from 1–120 pages/min, binding from 0–240 minutes, downtime from 0–10080 minutes, and keep printer notes within 160 characters.')
     else:
         paused_until=int(time.time())+downtime*60 if downtime else 0
-        for name,value in [('printer_bw_ppm',bw),('printer_color_ppm',color),('binding_minutes',binding),('printer_paused_until',paused_until)]:
+        for name,value in [('printer_bw_ppm',bw),('printer_color_ppm',color),('binding_minutes',binding),('printer_paused_until',paused_until),('printer_available',printer_available),('printer_note',printer_note)]:
             db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
         db().commit(); flash('Queue settings updated.')
     return redirect(url_for('shop'))
@@ -576,6 +937,41 @@ def delay_order(oid):
         notify_student(oid,f'order-delayed:{oid}:{available_at}','Order delayed',f'Order #{oid} has been delayed; its pickup estimate will be recalculated.')
     db().commit(); return redirect(url_for('shop'))
 
+@app.post('/shop/<int:oid>/refund')
+@auth('shop')
+def refund_order(oid):
+    o=order(oid)
+    if o['payment'] not in ('Verified','Partially refunded'): abort(400)
+    gross,already_refunded,remaining=order_financials(o)
+    if remaining<=0: abort(400)
+    raw_amount=request.form.get('refund_amount','').strip()
+    if not raw_amount:
+        refund_add=remaining
+    else:
+        try:
+            dec=Decimal(raw_amount)
+            if not dec.is_finite() or dec<=0 or dec.as_tuple().exponent < -2: raise InvalidOperation
+            refund_add=int(dec*100)
+        except (InvalidOperation,ValueError,AttributeError):
+            abort(400)
+        if not 1<=refund_add<=remaining: abort(400)
+    reason=request.form.get('refund_reason','').strip() or 'Confirmed refund'
+    if len(reason)>250: abort(400)
+    new_refund=already_refunded+refund_add
+    new_payment='Refunded' if new_refund>=gross else 'Partially refunded'
+    new_status='Cancelled' if (new_payment=='Refunded' and o['status']!='Collected') else o['status']
+    cur=db().execute(
+        '''UPDATE orders SET payment=?,refund_paise=?,refunded_at=CURRENT_TIMESTAMP,refunded_by=?,refund_reason=?,status=?,
+           pickup_token_hash=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_token_hash END,
+           pickup_token_expires_at=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_token_expires_at END
+           WHERE id=? AND payment=? AND COALESCE(refund_paise,0)=?''',
+        (new_payment,new_refund,session['uid'],reason,new_status,new_payment,new_payment,oid,o['payment'],int(o['refund_paise'] or 0))
+    )
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    notify_student(oid,f'payment-refunded:{oid}:{new_refund}','Payment refunded',f'A refund of ₹{money(refund_add)} was confirmed for order #{oid}.')
+    db().commit(); flash(f'Confirmed refund of ₹{money(refund_add)} for order #{oid}.')
+    return redirect(url_for('shop'))
+
 @app.post('/shop/<int:oid>/<action>')
 @auth('shop')
 def update(oid,action):
@@ -608,13 +1004,21 @@ def update(oid,action):
         if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'cash-payment-confirmed:{oid}','Cash payment confirmed',f'Cash payment for order #{oid} has been confirmed.')
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
-    elif action=='next' and o['payment_method']=='UPI' and o['payment']=='Verified' and o['status'] in STATES[:-2]:
+    elif action=='next' and o['payment_method']=='UPI' and o['payment'] in ('Verified','Partially refunded') and o['status'] in STATES[:-2]:
         if o['status']=='Queued': ensure_print_can_start(oid)
-        cur=db().execute('UPDATE orders SET status=? WHERE id=? AND status=? AND payment=\'Verified\'',(STATES[STATES.index(o['status'])+1],oid,o['status']))
+        next_status=STATES[STATES.index(o['status'])+1]
+        cur=db().execute('''UPDATE orders SET status=?,
+            printing_started_at=CASE WHEN ?='Printing' THEN COALESCE(printing_started_at,CURRENT_TIMESTAMP) ELSE printing_started_at END,
+            ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
+            WHERE id=? AND status=? AND payment=?''',(next_status,next_status,next_status,oid,o['status'],o['payment']))
     elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-2]:
         if o['payment']!='Unpaid': abort(400)
         if o['status']=='Queued': ensure_print_can_start(oid)
-        cur=db().execute("UPDATE orders SET status=? WHERE id=? AND status=? AND payment=? AND cash_accepted=1",(STATES[STATES.index(o['status'])+1],oid,o['status'],o['payment']))
+        next_status=STATES[STATES.index(o['status'])+1]
+        cur=db().execute('''UPDATE orders SET status=?,
+            printing_started_at=CASE WHEN ?='Printing' THEN COALESCE(printing_started_at,CURRENT_TIMESTAMP) ELSE printing_started_at END,
+            ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
+            WHERE id=? AND status=? AND payment=? AND cash_accepted=1''',(next_status,next_status,next_status,oid,o['status'],o['payment']))
     else: abort(400)
     if cur.rowcount!=1: db().rollback(); abort(400)
     if action=='next':
@@ -627,19 +1031,25 @@ def update(oid,action):
 @auth('shop')
 def pdf(oid):
     o=order(oid)
-    if not (o['payment']=='Verified' or (o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES)): abort(403)
+    if not can_download_order_pdf(o): abort(403)
     docs=documents_for([oid]).get(oid,[])
     selected=docs[0] if docs else {'stored':o['stored'],'filename':o['filename']}
-    return send_from_directory(UPLOAD,selected['stored'],as_attachment=True,download_name=selected['filename'],mimetype='application/pdf')
+    response=send_from_directory(UPLOAD,selected['stored'],as_attachment=True,download_name=selected['filename'],mimetype='application/pdf')
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Cache-Control']='private, no-store'
+    return response
 
 @app.get('/shop/<int:oid>/documents/<int:document_id>/pdf')
 @auth('shop')
 def pdf_document(oid,document_id):
     o=order(oid)
-    if not (o['payment']=='Verified' or (o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES)): abort(403)
+    if not can_download_order_pdf(o): abort(403)
     doc=db().execute('SELECT * FROM order_documents WHERE id=? AND order_id=?',(document_id,oid)).fetchone()
     if not doc: abort(404)
-    return send_from_directory(UPLOAD,doc['stored'],as_attachment=True,download_name=doc['filename'],mimetype='application/pdf')
+    response=send_from_directory(UPLOAD,doc['stored'],as_attachment=True,download_name=doc['filename'],mimetype='application/pdf')
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Cache-Control']='private, no-store'
+    return response
 
 with app.app_context(): init()
 if __name__=='__main__': app.run()
