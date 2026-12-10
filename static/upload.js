@@ -145,10 +145,10 @@
       if (response.status === 413) throw new Error('The combined PDF upload is too large. Keep the total below 20 MB.');
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not calculate the order price.');
-      const rate = result.mode === 'bw' ? 2 : 8;
-      const paperFactor = result.paper_size === 'A3' ? 2 : 1;
-      const pageCharge = result.selected_pages * result.copies * rate * paperFactor;
-      const bindingCharge = result.binding === 'spiral' ? 30 * result.copies : 0;
+      const formatRupees = (paise) => (paise / 100).toLocaleString('en-IN', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
       quotePanel.replaceChildren();
       const heading = document.createElement('h3');
       heading.textContent = 'Price breakdown';
@@ -159,10 +159,10 @@
         documentList.append(line);
       });
       const breakdown = document.createElement('p');
-      breakdown.textContent = `${result.selected_pages} selected pages × ${result.copies} copies × ₹${rate} × ${paperFactor} (${result.paper_size}) = ₹${pageCharge}; spiral binding = ₹${bindingCharge}. ${result.sidedness === 'double' ? 'Double-sided printing.' : 'Single-sided printing.'}`;
+      breakdown.textContent = `${result.selected_pages} selected pages × ${result.copies} copies (${result.mode}, ${result.paper_size}) = ₹${formatRupees(result.page_charge_paise)}; spiral binding = ₹${formatRupees(result.binding_charge_paise)}. ${result.sidedness === 'double' ? 'Double-sided printing.' : 'Single-sided printing.'}`;
       const total = document.createElement('strong');
       total.className = 'quote-total';
-      total.textContent = `Total: ₹${result.total}`;
+      total.textContent = `Total: ₹${formatRupees(result.total_paise)}`;
       quotePanel.append(heading, documentList, breakdown, total);
       delete quotePanel.dataset.stale;
       quotePanel.hidden = false;

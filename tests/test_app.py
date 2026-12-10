@@ -209,13 +209,14 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertEqual((migrated["filename"], migrated["stored"], migrated["pages"], migrated["total"], migrated["payment"]),
                              ("old.pdf", "stored.pdf", 5, 20, "Verified"))
             self.assertEqual((migrated["paper_size"], migrated["sidedness"], migrated["selected_pages"]), ("A4", "single", 5))
+            self.assertEqual(migrated["total_paise"], 2000)
             self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM order_documents").fetchone()[0], 0)
 
     def test_price_uses_selected_pages_copies_size_mode_and_binding(self):
-        self.assertEqual(campusprint.price(12, 2, "bw", "none", "A4"), 48)
-        self.assertEqual(campusprint.price(12, 2, "color", "none", "A4"), 192)
-        self.assertEqual(campusprint.price(12, 2, "bw", "none", "A3"), 96)
-        self.assertEqual(campusprint.price(12, 2, "color", "spiral", "A3"), 444)
+        self.assertEqual(campusprint.price(12, 2, "bw", "none", "A4"), 4800)
+        self.assertEqual(campusprint.price(12, 2, "color", "none", "A4"), 19200)
+        self.assertEqual(campusprint.price(12, 2, "bw", "none", "A3"), 9600)
+        self.assertEqual(campusprint.price(12, 2, "color", "spiral", "A3"), 44400)
 
     def test_multi_pdf_quote_and_order_store_selected_pages_and_options(self):
         self.login("other@example.test", "other-password")
@@ -228,6 +229,7 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(quote.status_code, 200)
         self.assertEqual(quote.json["selected_pages"], 4)
         self.assertEqual(quote.json["total"], 188)
+        self.assertEqual((quote.json["page_charge_paise"], quote.json["binding_charge_paise"], quote.json["total_paise"]), (12800, 6000, 18800))
         self.assertEqual([doc["pages"] for doc in quote.json["documents"]], [4, 3])
 
         created = self.post(
@@ -240,7 +242,7 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         with campusprint.app.app_context():
             order = campusprint.db().execute("SELECT * FROM orders").fetchone()
             docs = campusprint.db().execute("SELECT * FROM order_documents ORDER BY id").fetchall()
-            self.assertEqual((order["pages"], order["selected_pages"], order["total"]), (7, 4, 188))
+            self.assertEqual((order["pages"], order["selected_pages"], order["total"], order["total_paise"]), (7, 4, 188, 18800))
             self.assertEqual((order["paper_size"], order["sidedness"], order["instructions"]), ("A3", "double", "Staple separately"))
             self.assertEqual([doc["page_range"] for doc in docs], ["2-3", "1,3"])
             self.assertTrue(all((self.upload_dir / doc["stored"]).is_file() for doc in docs))

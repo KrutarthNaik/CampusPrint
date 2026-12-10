@@ -13,6 +13,10 @@ MAX_DOCUMENTS=10
 MAX_PDF_BYTES=20*1024*1024
 MAX_PDF_PAGES=500
 MAX_INSTRUCTIONS_LENGTH=500
+BW_PAGE_PRICE_PAISE=200
+COLOR_PAGE_PRICE_PAISE=800
+A3_PRICE_MULTIPLIER=2
+SPIRAL_BINDING_PRICE_PAISE=3000
 ROOT=Path(app.instance_path); ROOT.mkdir(exist_ok=True)
 UPLOAD=ROOT/'uploads'; UPLOAD.mkdir(exist_ok=True)
 UPI=os.getenv('SHOP_UPI_ID','')
@@ -32,9 +36,10 @@ def init():
     db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student');
     CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);''')
     columns={row['name'] for row in db().execute('PRAGMA table_info(orders)')}
-    for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0')]:
+    for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
+    db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
     db().execute('''CREATE TABLE IF NOT EXISTS order_documents(
         id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
         filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,selected_pages INTEGER NOT NULL,
@@ -93,8 +98,14 @@ def login():
 def logout():
     session.clear(); return redirect(url_for('home'))
 
+def price_breakdown(pages,copies,mode,binding,paper_size='A4'):
+    page_rate=BW_PAGE_PRICE_PAISE if mode=='bw' else COLOR_PAGE_PRICE_PAISE
+    page_charge=pages*copies*page_rate*(A3_PRICE_MULTIPLIER if paper_size=='A3' else 1)
+    binding_charge=SPIRAL_BINDING_PRICE_PAISE*copies if binding=='spiral' else 0
+    return page_charge,binding_charge
+
 def price(pages,copies,mode,binding,paper_size='A4'):
-    return pages*copies*(2 if mode=='bw' else 8)*(2 if paper_size=='A3' else 1)+(30*copies if binding=='spiral' else 0)
+    return sum(price_breakdown(pages,copies,mode,binding,paper_size))
 
 def selected_page_count(page_range,pages):
     page_range=page_range.strip()
@@ -151,8 +162,9 @@ def validate_documents(files,ranges):
 def quote_order(form,files,ranges):
     options=order_options(form); documents=validate_documents(files,ranges)
     selected=sum(doc['selected_pages'] for doc in documents)
-    total=price(selected,options['copies'],options['mode'],options['binding'],options['paper_size'])
-    return options,documents,selected,total
+    page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'])
+    total_paise=page_charge+binding_charge
+    return options,documents,selected,page_charge,binding_charge,total_paise
 
 def documents_for(order_ids):
     if not order_ids: return {}
@@ -172,11 +184,12 @@ def student():
 @auth('student')
 def order_quote():
     try:
-        _,documents,selected,total=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
+        _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
         options=order_options(request.form)
         return {'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
                 'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],'paper_size':options['paper_size'],
-                'sidedness':options['sidedness'],'binding':options['binding'],'total':total},200
+                'sidedness':options['sidedness'],'binding':options['binding'],'page_charge_paise':page_charge,
+                'binding_charge_paise':binding_charge,'total_paise':total_paise,'total':total_paise//100},200
     except ValueError as exc: return {'error':str(exc)},400
 
 @app.post('/orders')
@@ -184,15 +197,16 @@ def order_quote():
 def create_order():
     created=[]
     try:
-        options,documents,selected,total=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
+        options,documents,selected,_,_,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
+        total=total_paise//100
         stored_documents=[]
         for doc in documents:
             stored=uuid.uuid4().hex+'.pdf'; path=UPLOAD/stored; path.write_bytes(doc['data']); created.append(path)
             stored_documents.append((doc,stored))
         total_pages=sum(doc['pages'] for doc in documents)
         display_name=documents[0]['filename'] if len(documents)==1 else f"{documents[0]['filename']} + {len(documents)-1} more"
-        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected))
+        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise))
         for doc,stored in stored_documents:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
