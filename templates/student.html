@@ -6,6 +6,9 @@
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data">
     <h2>New print order</h2>
+    {% if reorder_prefill %}
+      <p class="notice">Reordering #{{ reorder_prefill.id }} ({{ reorder_prefill.filename }}) — preferences are pre-filled below. Upload a fresh PDF to calculate price at current rates.</p>
+    {% endif %}
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label class="drop-zone" id="drop-zone" for="pdfs">
       <strong>Drop PDF files here or browse</strong>
@@ -14,14 +17,14 @@
     </label>
     <div id="document-list" class="document-list" aria-live="polite"></div>
     <div class="settings-grid">
-      <label>Copies<input type="number" name="copies" min="1" max="50" value="1" required></label>
-      <label>Print type<select name="mode"><option value="bw">Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option><option value="color">Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option></select></label>
-      <label>Paper size<select name="paper_size"><option value="A4">A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option><option value="A3">A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option></select></label>
-      <label>Printing sides<select name="sidedness"><option value="single">Single-sided</option><option value="double">Double-sided</option></select></label>
-      <label>Binding<select name="binding"><option value="none">No binding</option><option value="spiral">Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
+      <label>Copies<input type="number" name="copies" min="1" max="50" value="{{ reorder_prefill.copies if reorder_prefill else 1 }}" required></label>
+      <label>Print type<select name="mode"><option value="bw" {% if reorder_prefill and reorder_prefill.mode=='bw' %}selected{% endif %}>Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option><option value="color" {% if reorder_prefill and reorder_prefill.mode=='color' %}selected{% endif %}>Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option></select></label>
+      <label>Paper size<select name="paper_size"><option value="A4" {% if reorder_prefill and reorder_prefill.paper_size=='A4' %}selected{% endif %}>A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option><option value="A3" {% if reorder_prefill and reorder_prefill.paper_size=='A3' %}selected{% endif %}>A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option></select></label>
+      <label>Printing sides<select name="sidedness"><option value="single" {% if reorder_prefill and reorder_prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option><option value="double" {% if reorder_prefill and reorder_prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option></select></label>
+      <label>Binding<select name="binding"><option value="none" {% if reorder_prefill and reorder_prefill.binding=='none' %}selected{% endif %}>No binding</option><option value="spiral" {% if reorder_prefill and reorder_prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
     </div>
-    <label>Payment method<select name="payment_method"><option value="UPI">UPI · verify transaction manually</option><option value="Cash">Cash at Pickup</option></select></label>
-    <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately"></textarea></label>
+    <label>Payment method<select name="payment_method"><option value="UPI" {% if reorder_prefill and reorder_prefill.payment_method=='UPI' %}selected{% endif %}>UPI · verify transaction manually</option><option value="Cash" {% if reorder_prefill and reorder_prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
+    <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ reorder_prefill.instructions if reorder_prefill else '' }}</textarea></label>
     <button id="quote-button" type="button">Update price breakdown</button>
     <div id="quote" class="quote panel" aria-live="polite" hidden></div>
     <p id="quote-error" class="notice" role="alert" hidden></p>
@@ -31,10 +34,40 @@
   <section class="panel">
     <h2>My orders</h2>
     <p class="notice">Your completed orders have saved {{ paper_saved }} sheets through double-sided printing.</p>
-    <p class="muted">Refresh to see the latest shop updates.</p>
+    <form method="get" action="{{ url_for('student') }}" class="filter-grid">
+      <label>Search orders<input type="text" name="q" value="{{ filters.q }}" placeholder="Order #id, filename, or reference"></label>
+      <label>Status
+        <select name="status">
+          <option value="">All statuses</option>
+          <option value="Awaiting payment" {% if filters.status=='Awaiting payment' %}selected{% endif %}>Awaiting payment</option>
+          <option value="Awaiting acceptance" {% if filters.status=='Awaiting acceptance' %}selected{% endif %}>Awaiting acceptance</option>
+          <option value="Queued" {% if filters.status=='Queued' %}selected{% endif %}>Queued</option>
+          <option value="Cancellation requested" {% if filters.status=='Cancellation requested' %}selected{% endif %}>Cancellation requested</option>
+          <option value="Printing" {% if filters.status=='Printing' %}selected{% endif %}>Printing</option>
+          <option value="Ready" {% if filters.status=='Ready' %}selected{% endif %}>Ready</option>
+          <option value="Collected" {% if filters.status=='Collected' %}selected{% endif %}>Collected</option>
+          <option value="Cancelled" {% if filters.status=='Cancelled' %}selected{% endif %}>Cancelled</option>
+          <option value="Rejected" {% if filters.status=='Rejected' %}selected{% endif %}>Rejected</option>
+        </select>
+      </label>
+      <label>Payment method
+        <select name="payment_method">
+          <option value="">All methods</option>
+          <option value="UPI" {% if filters.payment_method=='UPI' %}selected{% endif %}>UPI</option>
+          <option value="Cash" {% if filters.payment_method=='Cash' %}selected{% endif %}>Cash</option>
+        </select>
+      </label>
+      <div class="nav">
+        <button type="submit">Filter</button>
+        {% if has_filters %}<a class="button secondary" href="{{ url_for('student') }}">Reset</a>{% endif %}
+      </div>
+    </form>
+    <p class="muted">Showing {{ orders|length }} of {{ all_orders_count }} orders. Refresh to see the latest shop updates.</p>
     {% for o in orders %}
+      {% set rstatus = refund_status(o) %}
       <article class="order" id="order-{{ o.id }}" data-order-id="{{ o.id }}">
         <div class="split"><strong>#{{ o.id }} · {{ o.filename }}</strong><span class="tag">{{ o.status }}</span></div>
+        {% if o.reordered_from_id %}<p class="muted">Reordered from #{{ o.reordered_from_id }}</p>{% endif %}
         <div class="order-progress"><p>Order progress: <strong data-progress-label>{{ o.status }}</strong></p><progress data-order-progress max="{{ states|length }}" value="{{ states.index(o.status)+1 if o.status in states else 0 }}" aria-label="Order {{ o.id }} progress"></progress></div>
         {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue position {{ eta.position }} · Estimated wait before printing {{ eta.wait_minutes }} min · Estimated pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% elif o.status=='Ready' %}<p class="notice" data-queue-estimate>Ready for pickup</p>{% elif o.status=='Awaiting acceptance' %}<p class="muted" data-queue-estimate>Waiting for shopkeeper acceptance</p>{% endif %}
         {% for doc in order_documents[o.id] %}
@@ -45,16 +78,38 @@
         <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
         {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
         <div class="split"><strong>₹{{ o.total if o.total_paise % 100 == 0 else money(o.total_paise) }}</strong><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span></div>
-        {% if o.payment in ['Unpaid','Pending verification'] %}<a href="/orders/{{ o.id }}/payment">View payment details</a>{% endif %}
-        {% if o.payment=='Verified' %}<a href="/orders/{{ o.id }}/receipt">View receipt</a> · <a href="/orders/{{ o.id }}/receipt?download=1">Download receipt</a>{% endif %}
-        {% if o.payment=='Unpaid' and o.status in ['Awaiting payment','Awaiting acceptance','Queued'] %}<form method="post" action="{{ url_for('cancel_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Cancel order</button></form>{% endif %}
+        {% if o.cancel_status == 'Pending approval' %}
+          <p class="notice">Cancellation requested — awaiting shopkeeper approval. Reason: {{ o.cancel_reason }}</p>
+        {% elif o.cancel_status == 'Rejected' %}
+          <p class="muted">Cancellation request declined{% if o.cancel_decision_note %}: {{ o.cancel_decision_note }}{% endif %} (requested reason: {{ o.cancel_reason }}).</p>
+        {% elif o.cancel_reason %}
+          <p class="muted">Cancellation reason: {{ o.cancel_reason }}</p>
+        {% endif %}
+        {% if rstatus %}
+          <p class="notice">Refund status: {{ rstatus }}</p>
+        {% endif %}
+        <div class="nav">
+          {% if o.payment in ['Unpaid','Pending verification'] and o.status in ['Awaiting payment','Awaiting acceptance'] %}<a href="/orders/{{ o.id }}/payment">View payment details</a>{% endif %}
+          {% if o.payment in ['Verified','Partially refunded','Refunded'] and o.payment_verified_at %}<a href="/orders/{{ o.id }}/receipt">View / print receipt</a> · <a href="/orders/{{ o.id }}/receipt?download=1">Download receipt</a>{% endif %}
+          <form method="post" action="{{ url_for('reorder_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Reorder at current rates</button></form>
+        </div>
+        {% if o.status in ['Awaiting payment','Awaiting acceptance','Queued'] and o.cancel_status != 'Pending approval' %}
+          <details class="refund-box">
+            <summary>{{ 'Request cancellation' if o.payment in ['Pending verification','Verified','Partially refunded'] else 'Cancel order' }}</summary>
+            <form method="post" action="{{ url_for('cancel_order',oid=o.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <label>Cancellation reason<input type="text" name="reason" minlength="3" maxlength="250" required placeholder="For example: Uploaded wrong file"></label>
+              <button class="secondary">{{ 'Submit cancellation request' if o.payment in ['Pending verification','Verified','Partially refunded'] else 'Confirm cancellation' }}</button>
+            </form>
+          </details>
+        {% endif %}
         {% if o.status=='Ready' %}<p class="notice">Your prints are ready for collection!</p>{% endif %}
-        {% if o.status=='Ready' and o.payment=='Verified' %}
+        {% if o.status=='Ready' and o.payment in ['Verified','Partially refunded'] %}
           {% if pickup_data.get(o.id) %}<section class="pickup-code"><h3>Pickup QR code</h3><img alt="Single-use pickup QR code for order {{ o.id }}" width="220" height="220" src="{{ pickup_data[o.id].qr }}"><p>Manual pickup code: <code>{{ pickup_data[o.id].code }}</code></p><p class="muted">Code expires in 15 minutes. Generating another code invalidates this one.</p></section>{% endif %}
           <form method="post" action="{{ url_for('regenerate_pickup_token',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>{{ 'Regenerate pickup QR/code' if pickup_data.get(o.id) else 'Generate pickup QR/code' }}</button></form>
         {% endif %}
       </article>
-    {% else %}<p>No orders yet.</p>{% endfor %}
+    {% else %}<p>No matching orders.</p>{% endfor %}
   </section>
 </div>
 {% endblock %}

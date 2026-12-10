@@ -871,6 +871,181 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.login("other@example.test", "other-password")
         self.assertEqual(self.client.get("/shop/export.csv").status_code, 403)
 
+    def test_student_order_history_search_filter_and_digital_receipts(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(pdfs=[(make_pdf(2), "syllabus.pdf")], copies="1", mode="bw", binding="none")
+        self.create_order(pdfs=[(make_pdf(3), "lab-report.pdf")], copies="2", mode="color", binding="spiral", payment_method="Cash")
+        with campusprint.app.app_context():
+            ids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        upi_oid, cash_oid = ids
+        self.post(f"/orders/{upi_oid}/payment", reference="RCPT-UPI-1")
+
+        # Unverified receipt is blocked
+        self.assertEqual(self.client.get(f"/orders/{upi_oid}/receipt").status_code, 403)
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{upi_oid}/verify")
+
+        self.login("other@example.test", "other-password")
+        by_query = self.client.get("/student?q=syllabus").data.decode("utf-8")
+        self.assertIn("syllabus.pdf", by_query)
+        self.assertNotIn("lab-report.pdf", by_query)
+
+        by_method = self.client.get("/student?payment_method=Cash").data.decode("utf-8")
+        self.assertIn("lab-report.pdf", by_method)
+        self.assertNotIn("syllabus.pdf", by_method)
+
+        by_status = self.client.get("/student?status=Queued").data.decode("utf-8")
+        self.assertIn("syllabus.pdf", by_status)
+        self.assertNotIn("lab-report.pdf", by_status)
+
+        receipt_page = self.client.get(f"/orders/{upi_oid}/receipt")
+        self.assertEqual(receipt_page.status_code, 200)
+        self.assertIn(b"Print receipt", receipt_page.data)
+        self.assertIn(b"syllabus.pdf", receipt_page.data)
+        self.assertIn(b"Other Student", receipt_page.data)
+        download = self.client.get(f"/orders/{upi_oid}/receipt?download=1")
+        self.assertEqual(download.status_code, 200)
+        self.assertIn("attachment", download.headers["Content-Disposition"])
+
+    def test_one_click_reorder_recalculates_current_rates_and_handles_missing_pdf(self):
+        self.login("other@example.test", "other-password")
+        self.post(
+            "/orders",
+            pdfs=[(make_pdf(4), "unit-1.pdf"), (make_pdf(2), "unit-2.pdf")],
+            page_ranges=["1-2", "1"],
+            copies="2",
+            mode="bw",
+            paper_size="A4",
+            sidedness="double",
+            binding="spiral",
+            instructions="Staple corners",
+            payment_method="UPI",
+        )
+        with campusprint.app.app_context():
+            orig_oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+            orig = campusprint.db().execute("SELECT total_paise FROM orders WHERE id=?", (orig_oid,)).fetchone()
+            # (3 pages * 2 copies * 200) + (2 * 3000) = 1200 + 6000 = 7200 paise
+            self.assertEqual(orig["total_paise"], 7200)
+
+        self.login("shop@example.test", "shop-password")
+        self.post(
+            "/shop/settings/pricing",
+            bw_page_price="4.00",
+            color_page_price="8.00",
+            a4_surcharge="1.00",
+            a3_multiplier="2.00",
+            spiral_binding_price="50.00",
+        )
+
+        self.login("other@example.test", "other-password")
+        reordered = self.post(f"/orders/{orig_oid}/reorder")
+        self.assertEqual(reordered.status_code, 200)
+        with campusprint.app.app_context():
+            rows = campusprint.db().execute("SELECT * FROM orders ORDER BY id").fetchall()
+            self.assertEqual(len(rows), 2)
+            # Original price preserved, reorder recalculated at current rates:
+            # 3 pages * 2 copies * (400 + 100) + 2 * 5000 = 3000 + 10000 = 13000 paise
+            self.assertEqual(rows[0]["total_paise"], 7200)
+            self.assertEqual((rows[1]["total_paise"], rows[1]["reordered_from_id"], rows[1]["sidedness"], rows[1]["instructions"]), (13000, orig_oid, "double", "Staple corners"))
+            new_docs = campusprint.documents_for([rows[1]["id"]])[rows[1]["id"]]
+            self.assertEqual([d["page_range"] for d in new_docs], ["1-2", "1"])
+            self.assertTrue(all((self.upload_dir / d["stored"]).is_file() for d in new_docs))
+            # Delete source PDF of original order to verify fallback prompt
+            for d in campusprint.documents_for([orig_oid])[orig_oid]:
+                (self.upload_dir / d["stored"]).unlink()
+
+        missing = self.post(f"/orders/{orig_oid}/reorder")
+        self.assertIn(b"Previous PDF files", missing.data)
+        self.assertIn(b"Staple corners", missing.data)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM orders").fetchone()[0], 2)
+
+    def test_cancellation_approval_refund_status_and_printing_guards(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            ids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        unpaid_oid, paid_cancel_oid, active_oid = ids
+
+        # Unpaid cancellation records reason and cancels immediately
+        self.post(f"/orders/{unpaid_oid}/cancel", reason="Wrong document uploaded")
+        with campusprint.app.app_context():
+            u = campusprint.db().execute("SELECT status, cancel_status, cancel_reason FROM orders WHERE id=?", (unpaid_oid,)).fetchone()
+            self.assertEqual(tuple(u), ("Cancelled", "Approved", "Wrong document uploaded"))
+
+        # Prepaid orders require shopkeeper approval
+        self.post(f"/orders/{paid_cancel_oid}/payment", reference="CANCEL-PREPAID-1")
+        self.post(f"/orders/{active_oid}/payment", reference="CANCEL-ACTIVE-1")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{paid_cancel_oid}/verify")
+        self.post(f"/shop/{active_oid}/verify")
+
+        self.login("other@example.test", "other-password")
+        req = self.post(f"/orders/{paid_cancel_oid}/cancel", reason="No longer need printout")
+        self.assertIn(b"awaiting shopkeeper approval", req.data)
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT status, payment, cancel_status, cancel_reason FROM orders WHERE id=?", (paid_cancel_oid,)).fetchone()
+            self.assertEqual(tuple(row), ("Queued", "Verified", "Pending approval", "No longer need printout"))
+
+        # Shopkeeper cannot start printing while cancellation approval is pending
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post(f"/shop/{paid_cancel_oid}/next").status_code, 400)
+
+        # Approving cancellation cancels order & removes from queue, but preserves Verified payment until refund is confirmed
+        self.post(f"/shop/{paid_cancel_oid}/approve-cancel", decision_note="Approved before print")
+        with campusprint.app.app_context():
+            approved = campusprint.db().execute("SELECT status, payment, refund_paise, cancel_status FROM orders WHERE id=?", (paid_cancel_oid,)).fetchone()
+            self.assertEqual(tuple(approved), ("Cancelled", "Verified", 0, "Approved"))
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (paid_cancel_oid,)).fetchone()[0], 0)
+
+        self.login("other@example.test", "other-password")
+        student_view = self.client.get("/student").data.decode("utf-8")
+        self.assertIn("Refund pending confirmation (₹8.00)", student_view)
+
+        # Shopkeeper confirms refund explicitly
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{paid_cancel_oid}/refund", refund_reason="Cancelled before print")
+        self.login("other@example.test", "other-password")
+        after_refund = self.client.get("/student").data.decode("utf-8")
+        self.assertIn("Refund completed (₹8.00)", after_refund)
+
+        # Cannot cancel after printing begins or after collection
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{active_oid}/next")  # Printing
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.post(f"/orders/{active_oid}/cancel", reason="Too late to cancel").status_code, 400)
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{active_oid}/next")  # Ready
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.post(f"/orders/{active_oid}/cancel", reason="Ready cannot cancel").status_code, 400)
+        token = "pickup-cancel-guard-12345678"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            self.post(f"/orders/{active_oid}/pickup-token")
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/pickup/confirm", code=token)
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.post(f"/orders/{active_oid}/cancel", reason="Already collected").status_code, 400)
+
+    def test_unauthorized_student_and_shop_order_modifications_are_blocked(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post(f"/orders/{oid}/payment", reference="AUTH-GUARD-1")
+
+        # Another student cannot cancel, reorder, view receipt, or approve cancellation
+        self.post("/register", name="Intruder", email="intruder@example.test", password="intruder-password")
+        self.login("intruder@example.test", "intruder-password")
+        self.assertEqual(self.post(f"/orders/{oid}/cancel", reason="Unauthorized").status_code, 403)
+        self.assertEqual(self.post(f"/orders/{oid}/reorder").status_code, 403)
+        self.assertEqual(self.client.get(f"/orders/{oid}/receipt").status_code, 403)
+        self.assertEqual(self.post(f"/shop/{oid}/approve-cancel").status_code, 403)
+        self.assertEqual(self.post(f"/shop/{oid}/reject-cancel").status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

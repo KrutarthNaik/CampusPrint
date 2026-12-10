@@ -44,6 +44,8 @@ def init():
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     for name, definition in [('page_charge_paise','INTEGER'), ('binding_charge_paise','INTEGER'), ('printing_started_at','TEXT'), ('ready_at','TEXT'), ('refund_paise','INTEGER NOT NULL DEFAULT 0'), ('refunded_at','TEXT'), ('refunded_by','INTEGER REFERENCES users(id)'), ('refund_reason','TEXT')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
+    for name, definition in [('cancel_status',"TEXT NOT NULL DEFAULT ''"), ('cancel_reason',"TEXT NOT NULL DEFAULT ''"), ('cancel_requested_at','TEXT'), ('cancel_decided_at','TEXT'), ('cancel_decided_by','INTEGER REFERENCES users(id)'), ('cancel_decision_note',"TEXT NOT NULL DEFAULT ''"), ('reordered_from_id','INTEGER REFERENCES orders(id)')]:
+        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
@@ -83,7 +85,7 @@ def protect():
 @app.context_processor
 def context():
     if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
-    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label)
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status)
 
 def auth(role):
     def decorate(fn):
@@ -275,6 +277,7 @@ def ensure_print_can_start(oid,now=None):
     now=int(time.time() if now is None else now)
     config=queue_config()
     if not config['printer_available']: abort(400)
+    if order(oid)['cancel_status']=='Pending approval': abort(400)
     first=db().execute("SELECT q.order_id,q.available_at FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' ORDER BY q.priority DESC,q.id LIMIT 1").fetchone()
     if not first or int(first['order_id'])!=oid: abort(400)
     entry=first
@@ -356,16 +359,47 @@ def documents_for(order_ids):
     for row in rows: result[row['order_id']].append(row)
     return result
 
+def filter_student_orders(user_id,args):
+    q_raw=(args.get('q') or '').strip()
+    status_raw=(args.get('status') or '').strip()
+    payment_method_raw=(args.get('payment_method') or '').strip()
+    payment_raw=(args.get('payment') or '').strip()
+    clauses=['orders.user_id=?']; params=[user_id]
+    if q_raw:
+        like=f'%{q_raw.lower()}%'
+        if q_raw.lstrip('#').isdigit():
+            clauses.append('(orders.id=? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ? OR LOWER(COALESCE(orders.instructions,"")) LIKE ? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND LOWER(d.filename) LIKE ?))')
+            params.extend([int(q_raw.lstrip('#')),like,like,like,like])
+        else:
+            clauses.append('(LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ? OR LOWER(COALESCE(orders.instructions,"")) LIKE ? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND LOWER(d.filename) LIKE ?))')
+            params.extend([like,like,like,like])
+    if status_raw:
+        if status_raw=='Cancellation requested':
+            clauses.append("orders.cancel_status='Pending approval'")
+        elif status_raw in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready','Collected','Cancelled','Rejected'):
+            clauses.append('orders.status=?'); params.append(status_raw)
+    if payment_method_raw in ('UPI','Cash'):
+        clauses.append('orders.payment_method=?'); params.append(payment_method_raw)
+    if payment_raw in ('Unpaid','Pending verification','Verified','Partially refunded','Refunded'):
+        clauses.append('orders.payment=?'); params.append(payment_raw)
+    where='WHERE '+' AND '.join(clauses)
+    rows=db().execute(f'SELECT * FROM orders {where} ORDER BY orders.id DESC',params).fetchall()
+    filters={'q':q_raw,'status':status_raw,'payment_method':payment_method_raw,'payment':payment_raw}
+    return rows,filters,any(filters.values())
+
 @app.route('/student')
 @auth('student')
 def student():
     return render_student()
 
 def render_student(pickup_data=None):
-    orders=db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC',(session['uid'],)).fetchall()
-    order_documents=documents_for([o['id'] for o in orders])
+    all_orders=db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC',(session['uid'],)).fetchall()
+    all_documents=documents_for([o['id'] for o in all_orders])
+    orders,filters,has_filters=filter_student_orders(session['uid'],request.args)
+    reorder_raw=(request.args.get('reorder') or '').strip()
+    reorder_prefill=db().execute('SELECT * FROM orders WHERE id=? AND user_id=?',(int(reorder_raw),session['uid'])).fetchone() if reorder_raw.isdigit() else None
     availability,estimates,statuses=queue_snapshot(session['uid'])
-    return render_template('student.html',orders=orders,order_documents=order_documents,paper_saved=completed_paper_savings(orders,order_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
 
 @app.get('/queue/status')
 def queue_status():
@@ -489,15 +523,87 @@ def payment(oid):
     link='upi://pay?'+urlencode(dict(pa=UPI,pn='CampusPrint',am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if UPI and o['payment_method']=='UPI' else None
     return render_template('payment.html',o=o,documents=documents,link=link)
 
+@app.post('/orders/<int:oid>/reorder')
+@auth('student')
+def reorder_order(oid):
+    o=order(oid)
+    if o['user_id']!=session['uid']: abort(403)
+    is_open,hours_note=shop_open_state()
+    if not is_open:
+        flash(f'The shop is currently not accepting new orders ({hours_note}).')
+        return redirect(url_for('student'))
+    docs=documents_for([oid]).get(oid,[])
+    source_docs=docs if docs else [{'filename':o['filename'],'stored':o['stored'],'pages':o['pages'],'selected_pages':o['selected_pages'] or o['pages'],'page_range':''}]
+    resolved_docs=[]
+    for doc in source_docs:
+        stored_name=Path(doc['stored'] or '').name
+        src_path=UPLOAD/stored_name if stored_name and stored_name==doc['stored'] else None
+        if not src_path or not src_path.is_file():
+            flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
+            return redirect(url_for('student',reorder=oid))
+        resolved_docs.append((doc,src_path))
+    selected=sum(int(doc['selected_pages'] or doc['pages']) for doc,_ in resolved_docs)
+    page_charge,binding_charge=price_breakdown(selected,int(o['copies']),o['mode'],o['binding'],o['paper_size'])
+    total_paise=page_charge+binding_charge
+    total=total_paise//100
+    created=[]
+    try:
+        stored_copies=[]
+        for doc,src_path in resolved_docs:
+            new_stored=uuid.uuid4().hex+'.pdf'; dst=UPLOAD/new_stored
+            dst.write_bytes(src_path.read_bytes()); created.append(dst)
+            stored_copies.append((doc,new_stored))
+        db().execute('BEGIN IMMEDIATE')
+        if o['payment_method']=='Cash':
+            try: pending_limit=int(setting('pending_cash_order_limit','3'))
+            except (TypeError,ValueError): pending_limit=3
+            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Cancelled','Collected')",(session['uid'],)).fetchone()[0]
+            if pending>=pending_limit: raise ValueError('You have reached the limit for pending Cash at Pickup orders.')
+        total_pages=sum(int(doc['pages']) for doc,_ in resolved_docs)
+        initial_status='Awaiting acceptance' if o['payment_method']=='Cash' else 'Awaiting payment'
+        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status,reordered_from_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],o['filename'],stored_copies[0][1],total_pages,o['copies'],o['mode'],o['binding'],total,o['paper_size'],o['sidedness'],o['instructions'],selected,total_paise,page_charge,binding_charge,o['payment_method'],initial_status,oid))
+        for doc,new_stored in stored_copies:
+            db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
+                (cur.lastrowid,doc['filename'],new_stored,doc['pages'],doc['selected_pages'] or doc['pages'],doc['page_range'] or ''))
+        db().commit()
+    except ValueError as exc:
+        db().rollback()
+        for path in created: path.unlink(missing_ok=True)
+        flash(str(exc)); return redirect(url_for('student'))
+    except Exception:
+        db().rollback()
+        for path in created: path.unlink(missing_ok=True)
+        flash('Could not reorder this job. Please try again.'); return redirect(url_for('student'))
+    flash(f'Reordered from order #{oid} using current rates (₹{money(total_paise)}).')
+    return redirect(url_for('payment',oid=cur.lastrowid))
+
 @app.post('/orders/<int:oid>/cancel')
 @auth('student')
 def cancel_order(oid):
     o=order(oid)
-    if o['user_id']!=session['uid']: abort(404)
-    cur=db().execute("UPDATE orders SET status='Cancelled',reference=NULL WHERE id=? AND user_id=? AND payment='Unpaid' AND status IN ('Awaiting payment','Awaiting acceptance','Queued')",(oid,session['uid']))
-    if cur.rowcount!=1: abort(400)
-    notify_student(oid,f'order-cancelled:{oid}','Order cancelled',f'Order #{oid} was cancelled.')
-    db().commit(); return redirect(url_for('student'))
+    if o['user_id']!=session['uid']: abort(403)
+    if o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued') or o['cancel_status']=='Pending approval': abort(400)
+    if 'reason' in request.form:
+        reason=request.form.get('reason','').strip()
+        if not 3<=len(reason)<=250: abort(400)
+    else:
+        if o['payment']!='Unpaid': abort(400)
+        reason='Cancelled by student'
+    if o['payment']=='Unpaid':
+        cur=db().execute("UPDATE orders SET status='Cancelled',reference=NULL,cancel_status='Approved',cancel_reason=?,cancel_requested_at=CURRENT_TIMESTAMP,cancel_decided_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND payment='Unpaid' AND status IN ('Awaiting payment','Awaiting acceptance','Queued') AND cancel_status<>'Pending approval'",(reason,oid,session['uid']))
+        if cur.rowcount!=1: db().rollback(); abort(400)
+        db().execute('DELETE FROM print_queue WHERE order_id=?',(oid,))
+        notify_student(oid,f'order-cancelled:{oid}','Order cancelled',f'Order #{oid} was cancelled.')
+        db().commit(); flash(f'Order #{oid} cancelled.')
+        return redirect(url_for('student'))
+    if o['payment'] in ('Pending verification','Verified','Partially refunded'):
+        cur=db().execute("UPDATE orders SET cancel_status='Pending approval',cancel_reason=?,cancel_requested_at=CURRENT_TIMESTAMP,cancel_decided_at=NULL,cancel_decided_by=NULL,cancel_decision_note='' WHERE id=? AND user_id=? AND payment IN ('Pending verification','Verified','Partially refunded') AND status IN ('Awaiting payment','Awaiting acceptance','Queued') AND cancel_status<>'Pending approval'",(reason,oid,session['uid']))
+        if cur.rowcount!=1: db().rollback(); abort(400)
+        notify_student(oid,f'cancel-requested:{oid}:{int(time.time())}','Cancellation requested',f'Cancellation request for order #{oid} was submitted for shopkeeper approval.')
+        db().commit(); flash(f'Cancellation request for order #{oid} sent for shopkeeper approval.')
+        return redirect(url_for('student'))
+    abort(400)
 
 @app.get('/orders/<int:oid>/receipt')
 @auth('student')
@@ -507,8 +613,10 @@ def receipt(oid):
     if o['payment'] not in ('Verified','Partially refunded','Refunded') or not o['payment_verified_at']: abort(403)
     verifier=db().execute('SELECT name FROM users WHERE id=?',(o['payment_verified_by'],)).fetchone() if o['payment_verified_by'] else None
     collector=db().execute('SELECT name FROM users WHERE id=?',(o['collected_by'],)).fetchone() if o['collected_by'] else None
+    student_user=db().execute('SELECT name,email FROM users WHERE id=?',(o['user_id'],)).fetchone()
+    documents=documents_for([oid]).get(oid,[])
     gross,refunded,net=order_financials(o)
-    response=app.make_response(render_template('receipt.html',o=o,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None))
+    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None))
     if request.args.get('download')=='1':
         response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
     return response
@@ -537,6 +645,27 @@ def order_financials(o):
         refunded=gross if (state=='Refunded' and raw_refund==0) else min(gross,raw_refund)
         return gross,refunded,max(0,gross-refunded)
     return 0,0,0
+
+def order_refund_status(o):
+    gross,refunded,net=order_financials(o)
+    state=o['payment']
+    if state=='Refunded':
+        return f'Refund completed (₹{money(refunded)})'
+    if state=='Partially refunded':
+        if o['status']=='Cancelled' and net>0:
+            return f'Partially refunded (₹{money(refunded)}) · ₹{money(net)} pending confirmation'
+        return f'Partially refunded (₹{money(refunded)})'
+    if state=='Verified':
+        if o['status']=='Cancelled' and net>0:
+            return f'Refund pending confirmation (₹{money(net)})'
+        if o['cancel_status']=='Pending approval':
+            return f'Awaiting cancellation approval (prepaid ₹{money(net)})'
+    if state=='Pending verification':
+        if o['status']=='Cancelled':
+            return 'Unverified payment cancelled · no confirmed refund recorded'
+        if o['cancel_status']=='Pending approval':
+            return 'Awaiting shopkeeper check of submitted payment reference'
+    return None
 
 def can_download_order_pdf(o):
     return o['status'] in STATES and (o['payment'] in ('Verified','Partially refunded') or (o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid'))
@@ -570,6 +699,8 @@ def filter_shop_orders(args):
             clauses.append("orders.status IN ('Awaiting payment','Awaiting acceptance')")
         elif status_raw=='Completed':
             clauses.append("orders.status='Collected'")
+        elif status_raw=='Cancellation requested':
+            clauses.append("orders.cancel_status='Pending approval'")
         elif status_raw in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready','Collected','Rejected','Cancelled'):
             clauses.append('orders.status=?'); params.append(status_raw)
     if payment_method_raw in ('UPI','Cash'):
@@ -814,7 +945,10 @@ def pickup_confirm():
     db().commit()
     final=order(o['id']); verifier=db().execute('SELECT name FROM users WHERE id=?',(final['payment_verified_by'],)).fetchone() if final['payment_verified_by'] else None
     collector=db().execute('SELECT name FROM users WHERE id=?',(session['uid'],)).fetchone()['name']
-    return render_template('receipt.html',o=final,amount=money(final['payment_amount_paise'] or final['total_paise']),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector,pickup_confirmed=True)
+    student_user=db().execute('SELECT name,email FROM users WHERE id=?',(final['user_id'],)).fetchone()
+    documents=documents_for([final['id']]).get(final['id'],[])
+    gross,refunded,net=order_financials(final)
+    return render_template('receipt.html',o=final,documents=documents,student_user=student_user,amount=money(gross or final['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(final),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector,pickup_confirmed=True)
 
 @app.post('/shop/settings/cash-limit')
 @auth('shop')
@@ -936,6 +1070,41 @@ def delay_order(oid):
     if delay and int(entry['available_at'])!=available_at:
         notify_student(oid,f'order-delayed:{oid}:{available_at}','Order delayed',f'Order #{oid} has been delayed; its pickup estimate will be recalculated.')
     db().commit(); return redirect(url_for('shop'))
+
+@app.post('/shop/<int:oid>/approve-cancel')
+@auth('shop')
+def approve_cancel(oid):
+    o=order(oid)
+    if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'): abort(400)
+    note=request.form.get('decision_note','').strip()
+    if len(note)>250: abort(400)
+    cur=db().execute('''UPDATE orders SET status='Cancelled',cancel_status='Approved',cancel_decided_at=CURRENT_TIMESTAMP,
+        cancel_decided_by=?,cancel_decision_note=?,pickup_token_hash=NULL,pickup_token_expires_at=NULL
+        WHERE id=? AND cancel_status='Pending approval' AND status IN ('Awaiting payment','Awaiting acceptance','Queued')''',
+        (session['uid'],note,oid))
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    db().execute('DELETE FROM print_queue WHERE order_id=?',(oid,))
+    _,_,net=order_financials(o)
+    msg=f'Order #{oid} cancellation was approved. Refund of ₹{money(net)} is pending confirmation.' if net>0 else f'Order #{oid} cancellation was approved.'
+    notify_student(oid,f'order-cancelled:{oid}','Order cancelled',msg)
+    db().commit(); flash(f'Approved cancellation for order #{oid}.')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/<int:oid>/reject-cancel')
+@auth('shop')
+def reject_cancel(oid):
+    o=order(oid)
+    if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'): abort(400)
+    note=request.form.get('decision_note','').strip()
+    if len(note)>250: abort(400)
+    cur=db().execute('''UPDATE orders SET cancel_status='Rejected',cancel_decided_at=CURRENT_TIMESTAMP,
+        cancel_decided_by=?,cancel_decision_note=? WHERE id=? AND cancel_status='Pending approval' ''',
+        (session['uid'],note,oid))
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    msg=f'Cancellation request for order #{oid} was declined ({note}).' if note else f'Cancellation request for order #{oid} was declined.'
+    notify_student(oid,f'cancel-declined:{oid}:{int(time.time())}','Cancellation declined',msg)
+    db().commit(); flash(f'Declined cancellation request for order #{oid}.')
+    return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/refund')
 @auth('shop')

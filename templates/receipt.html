@@ -1,18 +1,43 @@
 {% extends 'base.html' %}
 {% block content %}
+<style>
+  @media print {
+    header, footer, .no-print { display: none !important; }
+    body, main, .panel { background: #fff !important; box-shadow: none !important; border-color: #ccc !important; margin: 0 !important; }
+  }
+</style>
 <section class="panel narrow">
   <p class="eyebrow">PAYMENT RECEIPT</p>
   <h1>Receipt for order #{{ o.id }}</h1>
+  {% if student_user %}<p>Student: {{ student_user.name }} ({{ student_user.email }})</p>{% endif %}
+  <p>Order placed: {{ o.created }}</p>
+  <p>Order status: {{ o.status }}</p>
+  <p>Print specification: {{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+  {% if documents %}
+    <ul>
+      {% for doc in documents %}
+        <li>{{ doc.filename }} — {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p>Document: {{ o.filename }} ({{ o.selected_pages or o.pages }} pages)</p>
+  {% endif %}
   <p>Payment method: {{ o.payment_method }}</p>
   <p>Payment status: {{ o.payment }}</p>
   <p>Amount paid: ₹{{ amount }}</p>
   {% if refunded_paise %}<p>Refund confirmed: ₹{{ money(refunded_paise) }}{% if o.refund_reason %} ({{ o.refund_reason }}){% endif %}</p><p>Net paid: ₹{{ net_amount }}</p>{% endif %}
+  {% if refund_state %}<p class="notice">Refund status: {{ refund_state }}</p>{% endif %}
+  {% if o.cancel_reason %}<p>Cancellation reason: {{ o.cancel_reason }}</p>{% endif %}
   <p>Confirmed at: {{ o.payment_verified_at }}</p>
   <p>Confirmed by shopkeeper: {{ verifier }}</p>
   {% if o.reference %}<p>UPI transaction reference: {{ o.reference }}</p>{% endif %}
   {% if o.payment_method=='Cash' %}<p>Cash received: ₹{{ money(o.cash_received_paise or 0) }}</p><p>Change returned: ₹{{ money(o.cash_change_paise or 0) }}</p>{% endif %}
   {% if o.status=='Collected' %}<p>Collection confirmed: {{ o.collected_at }}{% if collector %} · {{ collector }}{% endif %}</p>{% endif %}
   {% if pickup_confirmed %}<p class="notice" role="status">Pickup complete. Final payment receipt</p>{% endif %}
-  <a href="{{ url_for('shop' if pickup_confirmed else 'student') }}">Back to orders</a>
+  <div class="nav no-print">
+    <button type="button" onclick="window.print()">Print receipt</button>
+    <a class="button secondary" href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
+    <a href="{{ url_for('shop' if pickup_confirmed else 'student') }}">Back to orders</a>
+  </div>
 </section>
 {% endblock %}

@@ -125,6 +125,7 @@
         <option value="Awaiting payment" {% if filters.status=='Awaiting payment' %}selected{% endif %}>Awaiting payment</option>
         <option value="Awaiting acceptance" {% if filters.status=='Awaiting acceptance' %}selected{% endif %}>Awaiting acceptance</option>
         <option value="Queued" {% if filters.status=='Queued' %}selected{% endif %}>Queued</option>
+        <option value="Cancellation requested" {% if filters.status=='Cancellation requested' %}selected{% endif %}>Cancellation requested</option>
         <option value="Printing" {% if filters.status=='Printing' %}selected{% endif %}>Printing</option>
         <option value="Ready" {% if filters.status=='Ready' %}selected{% endif %}>Ready</option>
         <option value="Completed" {% if filters.status=='Completed' %}selected{% endif %}>Completed (Collected)</option>
@@ -161,9 +162,14 @@
                   {% for doc in order_documents[o.id] %}<br>{% if can_download_pdf(o) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">Download {{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
                 </td>
                 <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
-                <td><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span>{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}{% if fin[1] > 0 %}<br>Refunded: ₹{{ money(fin[1]) }} · Net: ₹{{ money(fin[2]) }}{% endif %}</td>
-                <td><span class="tag">{{ o.status }}</span></td>
+                <td><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span>{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}{% if fin[1] > 0 %}<br>Refunded: ₹{{ money(fin[1]) }} · Net: ₹{{ money(fin[2]) }}{% endif %}{% if refund_status(o) %}<br>{{ refund_status(o) }}{% endif %}</td>
+                <td><span class="tag">{{ o.status }}</span>{% if o.cancel_status == 'Pending approval' %}<br><span class="muted">Cancel requested: {{ o.cancel_reason }}</span>{% elif o.cancel_reason %}<br><span class="muted">Cancel note: {{ o.cancel_reason }}</span>{% endif %}</td>
                 <td>
+                  {% if o.cancel_status == 'Pending approval' %}
+                    <p class="notice">Cancellation requested: {{ o.cancel_reason }}</p>
+                    <form method="post" action="{{ url_for('approve_cancel',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Decision note (optional)<input type="text" name="decision_note" maxlength="250"></label><button class="secondary">Approve cancellation</button></form>
+                    <form method="post" action="{{ url_for('reject_cancel',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Decline reason (optional)<input type="text" name="decision_note" maxlength="250"></label><button class="secondary">Decline cancellation</button></form>
+                  {% endif %}
                   {% if o.payment_method=='UPI' and o.payment=='Pending verification' %}
                     {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ action|capitalize }}</button></form>{% endfor %}
                   {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.status=='Awaiting acceptance' %}
