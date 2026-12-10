@@ -35,9 +35,10 @@
   {% if o.status=='Collected' %}<p>Collection confirmed: {{ o.collected_at }}{% if collector %} · {{ collector }}{% endif %}</p>{% endif %}
   {% if pickup_confirmed %}<p class="notice" role="status">Pickup complete. Final payment receipt</p>{% endif %}
   <div class="nav no-print">
-    <button type="button" onclick="window.print()">Print receipt</button>
+    <button id="print-receipt-button" type="button">Print receipt</button>
     <a class="button secondary" href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
     <a href="{{ url_for('shop' if pickup_confirmed else 'student') }}">Back to orders</a>
   </div>
 </section>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='receipt.js') }}" defer></script>{% endblock %}

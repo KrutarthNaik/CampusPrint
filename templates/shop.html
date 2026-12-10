@@ -113,6 +113,21 @@
   </section>
 </div>
 
+<section class="panel config-grid">
+  <h2>Document privacy &amp; PDF retention</h2>
+  <form method="post" action="{{ url_for('configure_retention') }}" class="settings-grid">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Completed/cancelled PDF retention (hours, 0 = delete immediately)<input type="number" name="pdf_retention_hours" min="0" max="720" value="{{ retention.pdf_retention_hours }}" required></label>
+    <label>Abandoned unpaid PDF retention (hours)<input type="number" name="abandoned_pdf_retention_hours" min="1" max="2160" value="{{ retention.abandoned_pdf_retention_hours }}" required></label>
+    <div><button>Save retention policy</button></div>
+  </form>
+  <form method="post" action="{{ url_for('run_pdf_cleanup') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="secondary">Run PDF cleanup now</button>
+    <span class="muted">Deletes expired PDFs while preserving order metadata, receipts, and financial records.</span>
+  </form>
+</section>
+
 <section class="panel">
   <h2>Order management</h2>
   <form method="get" action="{{ url_for('shop') }}" class="filter-grid">
@@ -158,7 +173,7 @@
               {% for o in items %}
               {% set fin = order_financials(o) %}
               <tr data-order-id="{{ o.id }}">
-                <td>#{{ o.id }} · {{ o.name }}<br><span class="muted">{{ o.email }}</span><br>{{ o.filename }}
+                <td>#{{ o.id }} · {{ o.name }}<br><span class="muted">{{ o.email }}</span><br>{{ o.filename }}{% if o.files_deleted_at %} <span class="muted">(PDF purged)</span>{% endif %}
                   {% for doc in order_documents[o.id] %}<br>{% if can_download_pdf(o) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">Download {{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
                 </td>
                 <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
@@ -216,6 +231,7 @@
   {% endif %}
 </section>
 
+<section class="panel"><h2>Payment &amp; order status audit log</h2>{% for log in order_audits %}<p class="order">#{{ log.order_id }} · {{ log.event_type }}{% if log.old_status != log.new_status %} · status: {{ log.old_status or 'None' }} → {{ log.new_status }}{% endif %}{% if log.old_payment != log.new_payment %} · payment: {{ log.old_payment or 'None' }} → {{ log.new_payment }}{% endif %}{% if log.amount_paise is not none %} · ₹{{ money(log.amount_paise) }}{% endif %} · {{ log.actor_name or log.actor_role }} ({{ log.actor_role }}){% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No payment or status audit events recorded yet.</p>{% endfor %}</section>
 <section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<p class="muted">No priority changes recorded.</p>{% endfor %}</section>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

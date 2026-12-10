@@ -1,16 +1,35 @@
-import csv, io, os, re, sqlite3, secrets, uuid, time, hashlib, base64
+import csv, io, json, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from functools import wraps
 from urllib.parse import urlencode
-from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g, has_app_context
+import click
+from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g, has_app_context, has_request_context, make_response
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader
 
 app = Flask(__name__)
-app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), MAX_CONTENT_LENGTH=20*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
+IS_PRODUCTION = os.getenv('CAMPUSPRINT_ENV','').lower()=='production' or os.getenv('FLASK_ENV','').lower()=='production'
+_env_secret = os.getenv('SECRET_KEY','')
+if IS_PRODUCTION and len(_env_secret) < 32:
+    raise RuntimeError('SECRET_KEY environment variable of at least 32 characters is required in production.')
+app.config.update(
+    SECRET_KEY=_env_secret or secrets.token_hex(32),
+    MAX_CONTENT_LENGTH=20*1024*1024,
+    SESSION_COOKIE_NAME='campusprint_session',
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=IS_PRODUCTION or os.getenv('SESSION_COOKIE_SECURE','0')=='1',
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=max(1,int(os.getenv('SESSION_LIFETIME_HOURS','8')))),
+    LOGIN_RATE_LIMIT=int(os.getenv('LOGIN_RATE_LIMIT','5')),
+    LOGIN_RATE_WINDOW=int(os.getenv('LOGIN_RATE_WINDOW','300')),
+    UPLOAD_RATE_LIMIT=int(os.getenv('UPLOAD_RATE_LIMIT','20')),
+    UPLOAD_RATE_WINDOW=int(os.getenv('UPLOAD_RATE_WINDOW','60')),
+    PICKUP_RATE_LIMIT=int(os.getenv('PICKUP_RATE_LIMIT','10')),
+    PICKUP_RATE_WINDOW=int(os.getenv('PICKUP_RATE_WINDOW','300')),
+)
 MAX_DOCUMENTS=10
 MAX_PDF_BYTES=20*1024*1024
 MAX_PDF_PAGES=500
@@ -19,10 +38,11 @@ BW_PAGE_PRICE_PAISE=200
 COLOR_PAGE_PRICE_PAISE=800
 A3_PRICE_MULTIPLIER=2
 SPIRAL_BINDING_PRICE_PAISE=3000
-ROOT=Path(app.instance_path); ROOT.mkdir(exist_ok=True)
-UPLOAD=ROOT/'uploads'; UPLOAD.mkdir(exist_ok=True)
+ROOT=Path(app.instance_path); ROOT.mkdir(mode=0o700,exist_ok=True)
+UPLOAD=ROOT/'uploads'; UPLOAD.mkdir(mode=0o700,exist_ok=True)
 UPI=os.getenv('SHOP_UPI_ID','')
 STATES=['Queued','Printing','Ready','Collected']
+DUMMY_PASSWORD_HASH=generate_password_hash('campusprint-dummy-password-check')
 
 def db():
     if 'db' not in g:
@@ -44,7 +64,7 @@ def init():
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     for name, definition in [('page_charge_paise','INTEGER'), ('binding_charge_paise','INTEGER'), ('printing_started_at','TEXT'), ('ready_at','TEXT'), ('refund_paise','INTEGER NOT NULL DEFAULT 0'), ('refunded_at','TEXT'), ('refunded_by','INTEGER REFERENCES users(id)'), ('refund_reason','TEXT')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('cancel_status',"TEXT NOT NULL DEFAULT ''"), ('cancel_reason',"TEXT NOT NULL DEFAULT ''"), ('cancel_requested_at','TEXT'), ('cancel_decided_at','TEXT'), ('cancel_decided_by','INTEGER REFERENCES users(id)'), ('cancel_decision_note',"TEXT NOT NULL DEFAULT ''"), ('reordered_from_id','INTEGER REFERENCES orders(id)')]:
+    for name, definition in [('cancel_status',"TEXT NOT NULL DEFAULT ''"), ('cancel_reason',"TEXT NOT NULL DEFAULT ''"), ('cancel_requested_at','TEXT'), ('cancel_decided_at','TEXT'), ('cancel_decided_by','INTEGER REFERENCES users(id)'), ('cancel_decision_note',"TEXT NOT NULL DEFAULT ''"), ('reordered_from_id','INTEGER REFERENCES orders(id)'), ('files_deleted_at','TEXT')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
@@ -68,7 +88,16 @@ def init():
         UNIQUE(user_id,event_key))''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id,id)')
     db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id,read_at)')
-    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note','')]:
+    db().execute('''CREATE TABLE IF NOT EXISTS order_audit_logs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        actor_id INTEGER REFERENCES users(id),actor_role TEXT NOT NULL,event_type TEXT NOT NULL,
+        old_status TEXT,new_status TEXT,old_payment TEXT,new_payment TEXT,amount_paise INTEGER,
+        details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_order_audit_order_id ON order_audit_logs(order_id,id)')
+    db().execute('''CREATE TABLE IF NOT EXISTS rate_limits(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,actor TEXT NOT NULL,ts INTEGER NOT NULL)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup ON rate_limits(scope,actor,ts)')
+    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
         SELECT id FROM orders WHERE status IN ('Queued','Printing')
@@ -80,19 +109,64 @@ def init():
 
 @app.before_request
 def protect():
-    if request.method=='POST' and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))): abort(400)
+    if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))): abort(400)
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options','nosniff')
+    response.headers.setdefault('X-Frame-Options','SAMEORIGIN')
+    response.headers.setdefault('Referrer-Policy','strict-origin-when-cross-origin')
+    response.headers.setdefault('Permissions-Policy','geolocation=(), microphone=(), camera=(self)')
+    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
+    if session.get('uid'):
+        response.headers.setdefault('Cache-Control','private, no-store')
+    return response
 
 @app.context_processor
 def context():
     if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
     return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status)
 
+def client_actor():
+    return request.remote_addr or 'local'
+
+def is_rate_limited(scope,actor,limit,window,now=None):
+    now=int(time.time() if now is None else now)
+    cutoff=now-window
+    count=db().execute('SELECT COUNT(*) FROM rate_limits WHERE scope=? AND actor=? AND ts>?',(scope,actor,cutoff)).fetchone()[0]
+    return count>=limit
+
+def record_rate_event(scope,actor,window,now=None):
+    now=int(time.time() if now is None else now)
+    db().execute('DELETE FROM rate_limits WHERE scope=? AND ts<=?',(scope,now-window))
+    db().execute('INSERT INTO rate_limits(scope,actor,ts) VALUES(?,?,?)',(scope,actor,now))
+
+def abort_rate_limited(retry_after,message='Too many requests. Please wait before trying again.'):
+    wants_json=request.path=='/orders/quote' or request.accept_mimetypes.best=='application/json'
+    resp=make_response({'error':message} if wants_json else message,429)
+    resp.headers['Retry-After']=str(max(1,int(retry_after)))
+    return resp
+
+def log_order_audit(order_id,event_type,old_status=None,new_status=None,old_payment=None,new_payment=None,amount_paise=None,details='',actor_id=None,actor_role=None):
+    if actor_id is None and has_request_context():
+        actor_id=session.get('uid')
+    if actor_role is None:
+        actor_role=(session.get('role') if has_request_context() else None) or 'system'
+    db().execute('''INSERT INTO order_audit_logs(order_id,actor_id,actor_role,event_type,old_status,new_status,old_payment,new_payment,amount_paise,details)
+        VALUES(?,?,?,?,?,?,?,?,?,?)''',(order_id,actor_id,actor_role,event_type,old_status,new_status,old_payment,new_payment,amount_paise,(details or '')[:250]))
+
 def auth(role):
     def decorate(fn):
         @wraps(fn)
         def wrapped(*a,**kw):
-            if not session.get('uid'): return redirect(url_for('login'))
-            if session.get('role')!=role: abort(403)
+            uid=session.get('uid')
+            if not uid: return redirect(url_for('login'))
+            u=db().execute('SELECT id,name,role FROM users WHERE id=?',(uid,)).fetchone()
+            if not u:
+                session.clear()
+                return redirect(url_for('login'))
+            session['name']=u['name']
+            if u['role']!=role: abort(403)
             return fn(*a,**kw)
         return wrapped
     return decorate
@@ -106,7 +180,10 @@ def home():
 def register():
     if request.method=='POST':
         name=request.form.get('name','').strip(); email=request.form.get('email','').strip().lower(); password=request.form.get('password','')
-        if not name or '@' not in email or len(password)<8: flash('Enter a name, valid email and password of at least 8 characters.')
+        valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
+        valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
+        valid_pw=8<=len(password)<=128
+        if not valid_name or not valid_email or not valid_pw: flash('Enter a name (max 100 chars), valid email and password of 8–128 characters.')
         else:
             try:
                 db().execute('INSERT INTO users(name,email,password) VALUES(?,?,?)',(name,email,generate_password_hash(password))); db().commit()
@@ -117,9 +194,23 @@ def register():
 @app.route('/login',methods=['GET','POST'])
 def login():
     if request.method=='POST':
-        u=db().execute('SELECT * FROM users WHERE email=?',(request.form.get('email','').strip().lower(),)).fetchone()
-        if u and check_password_hash(u['password'],request.form.get('password','')):
-            session.clear(); session.update(uid=u['id'],role=u['role'],name=u['name']); return redirect(url_for('home'))
+        email=request.form.get('email','').strip().lower()
+        password=request.form.get('password','')
+        ip=client_actor()
+        limit=max(1,int(app.config.get('LOGIN_RATE_LIMIT',5)))
+        window=max(1,int(app.config.get('LOGIN_RATE_WINDOW',300)))
+        if is_rate_limited('login_fail',ip,limit*2,window) or (email and is_rate_limited('login_fail',f'{ip}:{email}',limit,window)):
+            return abort_rate_limited(window,'Too many failed login attempts. Please try again later.')
+        u=db().execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+        if len(password)<=128 and u and check_password_hash(u['password'],password):
+            session.clear(); session.permanent=True
+            session.update(uid=u['id'],role=u['role'],name=u['name'],csrf=secrets.token_hex(24),issued_at=int(time.time()))
+            return redirect(url_for('home'))
+        if not u:
+            check_password_hash(DUMMY_PASSWORD_HASH,password[:128])
+        record_rate_event('login_fail',ip,window)
+        if email: record_rate_event('login_fail',f'{ip}:{email}',window)
+        db().commit()
         flash('Invalid credentials.')
     return render_template('auth.html',register=False)
 
@@ -325,6 +416,7 @@ def validate_documents(files,ranges):
     if len(files)>MAX_DOCUMENTS: raise ValueError(f'Choose no more than {MAX_DOCUMENTS} PDF documents per order.')
     if ranges and len(ranges)!=len(files): raise ValueError('A page range is required for each document.')
     documents=[]
+    total_bytes=0
     for index,f in enumerate(files):
         original=Path(f.filename).name
         if not original.lower().endswith('.pdf'): raise ValueError('Every document must be a PDF file.')
@@ -332,12 +424,17 @@ def validate_documents(files,ranges):
         if not filename.lower().endswith('.pdf'): filename='document.pdf'
         data=f.read(MAX_PDF_BYTES+1)
         if not data or len(data)>MAX_PDF_BYTES: raise ValueError('Each PDF must be smaller than 20 MB.')
+        total_bytes+=len(data)
+        if total_bytes>MAX_PDF_BYTES: raise ValueError('Combined PDF upload must be 20 MB or smaller.')
+        if not data.startswith(b'%PDF-'): raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.')
+        if re.search(rb'/(?:JavaScript|JS|Launch)\b',data):
+            raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
         try:
             reader=PdfReader(io.BytesIO(data))
             if reader.is_encrypted: raise ValueError('Encrypted PDFs are not supported.')
             pages=len(reader.pages)
         except Exception as exc:
-            if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges')): raise
+            if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges','PDF documents')): raise
             raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.') from exc
         if not 1<=pages<=MAX_PDF_PAGES: raise ValueError(f'Each PDF must contain 1–{MAX_PDF_PAGES} pages.')
         chosen,normalized=selected_page_count(ranges[index] if ranges else '',pages)
@@ -448,9 +545,21 @@ def mark_all_notifications_read():
     db().execute('UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE user_id=? AND read_at IS NULL',(session['uid'],))
     db().commit(); return redirect(url_for('notification_history'))
 
+def enforce_upload_rate_limit():
+    actor=f"user:{session['uid']}"
+    limit=max(1,int(app.config.get('UPLOAD_RATE_LIMIT',20)))
+    window=max(1,int(app.config.get('UPLOAD_RATE_WINDOW',60)))
+    if is_rate_limited('upload',actor,limit,window):
+        return abort_rate_limited(window,'Upload rate limit reached. Please wait a minute before submitting again.')
+    record_rate_event('upload',actor,window)
+    db().commit()
+    return None
+
 @app.post('/orders/quote')
 @auth('student')
 def order_quote():
+    limited=enforce_upload_rate_limit()
+    if limited: return limited
     try:
         _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
         options=order_options(request.form)
@@ -465,6 +574,8 @@ def order_quote():
 @app.post('/orders')
 @auth('student')
 def create_order():
+    limited=enforce_upload_rate_limit()
+    if limited: return limited
     created=[]
     try:
         is_open,hours_note=shop_open_state()
@@ -489,6 +600,7 @@ def create_order():
         for doc,stored in stored_documents:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
+        log_order_audit(cur.lastrowid,'order_created',old_status=None,new_status=initial_status,old_payment=None,new_payment='Unpaid',amount_paise=total_paise,details=f'{options["payment_method"]} · {len(stored_documents)} PDF(s)')
         db().commit()
     except ValueError as exc:
         db().rollback()
@@ -513,11 +625,13 @@ def payment(oid):
     documents=documents_for([oid]).get(oid,[])
     if request.method=='POST' and o['payment_method']=='UPI' and o['payment']=='Unpaid' and o['status']=='Awaiting payment':
         ref=request.form.get('reference','').strip()
-        if not 6<=len(ref)<=80: flash('Enter a valid transaction reference.')
+        if not re.fullmatch(r'^[\x21-\x7E ]{6,80}$',ref): flash('Enter a valid transaction reference.')
         else:
             try:
-                cur=db().execute("UPDATE orders SET payment='Pending verification',reference=? WHERE id=? AND payment='Unpaid' AND payment_method='UPI' AND status='Awaiting payment'",(ref,oid))
+                db().execute('BEGIN IMMEDIATE')
+                cur=db().execute("UPDATE orders SET payment='Pending verification',reference=? WHERE id=? AND payment='Unpaid' AND payment_method='UPI' AND status='Awaiting payment' AND cancel_status<>'Pending approval'",(ref,oid))
                 if cur.rowcount!=1: db().rollback(); abort(400)
+                log_order_audit(oid,'payment_reference_submitted',old_status=o['status'],new_status=o['status'],old_payment='Unpaid',new_payment='Pending verification',amount_paise=o['total_paise'],details=f'Reference {ref}')
                 db().commit(); return redirect(url_for('student'))
             except sqlite3.IntegrityError: db().rollback(); flash('Reference already used.')
     link='upi://pay?'+urlencode(dict(pa=UPI,pn='CampusPrint',am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if UPI and o['payment_method']=='UPI' else None
@@ -528,17 +642,21 @@ def payment(oid):
 def reorder_order(oid):
     o=order(oid)
     if o['user_id']!=session['uid']: abort(403)
+    limited=enforce_upload_rate_limit()
+    if limited: return limited
     is_open,hours_note=shop_open_state()
     if not is_open:
         flash(f'The shop is currently not accepting new orders ({hours_note}).')
         return redirect(url_for('student'))
+    if o['files_deleted_at']:
+        flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
+        return redirect(url_for('student',reorder=oid))
     docs=documents_for([oid]).get(oid,[])
     source_docs=docs if docs else [{'filename':o['filename'],'stored':o['stored'],'pages':o['pages'],'selected_pages':o['selected_pages'] or o['pages'],'page_range':''}]
     resolved_docs=[]
     for doc in source_docs:
-        stored_name=Path(doc['stored'] or '').name
-        src_path=UPLOAD/stored_name if stored_name and stored_name==doc['stored'] else None
-        if not src_path or not src_path.is_file():
+        src_path=resolve_private_pdf(doc['stored'])
+        if not src_path:
             flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
             return redirect(url_for('student',reorder=oid))
         resolved_docs.append((doc,src_path))
@@ -566,6 +684,7 @@ def reorder_order(oid):
         for doc,new_stored in stored_copies:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],new_stored,doc['pages'],doc['selected_pages'] or doc['pages'],doc['page_range'] or ''))
+        log_order_audit(cur.lastrowid,'order_created',old_status=None,new_status=initial_status,old_payment=None,new_payment='Unpaid',amount_paise=total_paise,details=f'Reordered from #{oid}')
         db().commit()
     except ValueError as exc:
         db().rollback()
@@ -591,16 +710,22 @@ def cancel_order(oid):
         if o['payment']!='Unpaid': abort(400)
         reason='Cancelled by student'
     if o['payment']=='Unpaid':
+        db().execute('BEGIN IMMEDIATE')
         cur=db().execute("UPDATE orders SET status='Cancelled',reference=NULL,cancel_status='Approved',cancel_reason=?,cancel_requested_at=CURRENT_TIMESTAMP,cancel_decided_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND payment='Unpaid' AND status IN ('Awaiting payment','Awaiting acceptance','Queued') AND cancel_status<>'Pending approval'",(reason,oid,session['uid']))
         if cur.rowcount!=1: db().rollback(); abort(400)
         db().execute('DELETE FROM print_queue WHERE order_id=?',(oid,))
         notify_student(oid,f'order-cancelled:{oid}','Order cancelled',f'Order #{oid} was cancelled.')
-        db().commit(); flash(f'Order #{oid} cancelled.')
+        log_order_audit(oid,'order_cancelled',old_status=o['status'],new_status='Cancelled',old_payment=o['payment'],new_payment='Unpaid',details=reason)
+        db().commit()
+        purge_order_if_immediate(oid,'Cancelled unpaid order')
+        flash(f'Order #{oid} cancelled.')
         return redirect(url_for('student'))
     if o['payment'] in ('Pending verification','Verified','Partially refunded'):
+        db().execute('BEGIN IMMEDIATE')
         cur=db().execute("UPDATE orders SET cancel_status='Pending approval',cancel_reason=?,cancel_requested_at=CURRENT_TIMESTAMP,cancel_decided_at=NULL,cancel_decided_by=NULL,cancel_decision_note='' WHERE id=? AND user_id=? AND payment IN ('Pending verification','Verified','Partially refunded') AND status IN ('Awaiting payment','Awaiting acceptance','Queued') AND cancel_status<>'Pending approval'",(reason,oid,session['uid']))
         if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'cancel-requested:{oid}:{int(time.time())}','Cancellation requested',f'Cancellation request for order #{oid} was submitted for shopkeeper approval.')
+        log_order_audit(oid,'cancellation_requested',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=reason)
         db().commit(); flash(f'Cancellation request for order #{oid} sent for shopkeeper approval.')
         return redirect(url_for('student'))
     abort(400)
@@ -667,8 +792,105 @@ def order_refund_status(o):
             return 'Awaiting shopkeeper check of submitted payment reference'
     return None
 
+def resolve_private_pdf(stored_name):
+    if not stored_name or not isinstance(stored_name,str): return None
+    clean=Path(stored_name).name
+    if clean!=stored_name or '/' in stored_name or '\\' in stored_name or '..' in stored_name or not clean.lower().endswith('.pdf'):
+        return None
+    upload_root=UPLOAD.resolve()
+    candidate=upload_root/clean
+    try:
+        if candidate.is_symlink(): return None
+        resolved=candidate.resolve()
+    except OSError:
+        return None
+    if resolved.parent!=upload_root or not resolved.is_file():
+        return None
+    return resolved
+
+def retention_config():
+    defaults={'pdf_retention_hours':0,'abandoned_pdf_retention_hours':168}
+    if not has_app_context(): return dict(defaults)
+    config={}
+    for name,default in defaults.items():
+        try: config[name]=int(setting(name,str(default)))
+        except (TypeError,ValueError): config[name]=default
+    config['pdf_retention_hours']=min(720,max(0,config['pdf_retention_hours']))
+    config['abandoned_pdf_retention_hours']=min(2160,max(1,config['abandoned_pdf_retention_hours']))
+    return config
+
+def purge_order_pdfs(oid,reason='Retention policy',actor_id=None,actor_role='system'):
+    o=db().execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+    if not o: return 0
+    docs=documents_for([oid]).get(oid,[])
+    candidates={o['stored']} | {d['stored'] for d in docs}
+    already_marked=bool(o['files_deleted_at'])
+    db().execute('UPDATE orders SET files_deleted_at=COALESCE(files_deleted_at,CURRENT_TIMESTAMP) WHERE id=?',(oid,))
+    deleted=0
+    for stored_name in candidates:
+        if not stored_name: continue
+        still_used=db().execute('''SELECT 1 FROM orders WHERE id<>? AND files_deleted_at IS NULL AND (stored=? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND d.stored=?)) LIMIT 1''',(oid,stored_name,stored_name)).fetchone()
+        if still_used: continue
+        path=resolve_private_pdf(stored_name)
+        if path:
+            path.unlink(missing_ok=True)
+            deleted+=1
+    if not already_marked:
+        log_order_audit(oid,'documents_purged',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=f'{reason} ({deleted} file(s) deleted)',actor_id=actor_id,actor_role=actor_role)
+    return deleted
+
+def purge_order_if_immediate(oid,reason):
+    o=db().execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
+    if not o or o['status'] not in ('Collected','Cancelled','Rejected') or o['files_deleted_at']: return 0
+    if retention_config()['pdf_retention_hours']!=0: return 0
+    deleted=purge_order_pdfs(oid,reason=reason)
+    db().commit()
+    return deleted
+
+def cleanup_expired_pdfs(now=None,dry_run=False):
+    now_ts=int(time.time() if now is None else now)
+    now_dt=datetime.fromtimestamp(now_ts,timezone.utc)
+    ret=retention_config()
+    terminal_cutoff=now_dt-timedelta(hours=ret['pdf_retention_hours'])
+    abandoned_cutoff=now_dt-timedelta(hours=ret['abandoned_pdf_retention_hours'])
+    orders_purged=0; files_deleted=0; orphan_files_deleted=0
+    active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL').fetchall()
+    for o in active_rows:
+        if o['status'] in ('Collected','Cancelled','Rejected'):
+            closed_dt=parse_ts(o['collected_at']) or parse_ts(o['cancel_decided_at']) or parse_ts(o['refunded_at']) or parse_ts(o['created'])
+            if closed_dt and closed_dt<=terminal_cutoff:
+                orders_purged+=1
+                if not dry_run:
+                    files_deleted+=purge_order_pdfs(o['id'],reason='Scheduled retention cleanup')
+        elif o['status']=='Awaiting payment' and o['payment']=='Unpaid' and o['cancel_status']!='Pending approval':
+            created_dt=parse_ts(o['created'])
+            if created_dt and created_dt<=abandoned_cutoff:
+                orders_purged+=1
+                if not dry_run:
+                    db().execute("UPDATE orders SET status='Cancelled',cancel_status='Approved',cancel_reason='Expired unpaid order cleanup',cancel_decided_at=CURRENT_TIMESTAMP WHERE id=? AND status='Awaiting payment' AND payment='Unpaid'",(o['id'],))
+                    files_deleted+=purge_order_pdfs(o['id'],reason='Expired unpaid retention cleanup')
+    if not dry_run:
+        db().commit()
+    referenced=set()
+    for row in db().execute('SELECT stored FROM orders WHERE files_deleted_at IS NULL').fetchall():
+        if row['stored']: referenced.add(row['stored'])
+    for row in db().execute('SELECT d.stored FROM order_documents d JOIN orders o ON o.id=d.order_id WHERE o.files_deleted_at IS NULL').fetchall():
+        if row['stored']: referenced.add(row['stored'])
+    upload_root=UPLOAD.resolve()
+    if upload_root.is_dir():
+        for entry in upload_root.iterdir():
+            if entry.is_symlink() or not entry.is_file() or not entry.name.lower().endswith('.pdf'): continue
+            if entry.name in referenced: continue
+            try:
+                if entry.stat().st_mtime<=now_ts-900:
+                    orphan_files_deleted+=1
+                    if not dry_run: entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {'orders_purged':orders_purged,'files_deleted':files_deleted,'orphan_files_deleted':orphan_files_deleted,'dry_run':dry_run}
+
 def can_download_order_pdf(o):
-    return o['status'] in STATES and (o['payment'] in ('Verified','Partially refunded') or (o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid'))
+    return o['status'] in ('Queued','Printing','Ready') and not o['files_deleted_at'] and (o['payment'] in ('Verified','Partially refunded') or (o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid'))
 
 def filter_shop_orders(args):
     order_id_raw=(args.get('order_id') or '').strip().lstrip('#')
@@ -835,6 +1057,7 @@ def shop():
     config=queue_config()
     downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
     audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
+    order_audits=db().execute('''SELECT l.*,u.name AS actor_name FROM order_audit_logs l LEFT JOIN users u ON u.id=l.actor_id ORDER BY l.id DESC LIMIT 30''').fetchall()
     return render_template(
         'shop.html',
         orders=all_orders,
@@ -854,8 +1077,10 @@ def shop():
         availability=availability,
         queue_config=config,
         shop_hours=shop_hours_config(),
+        retention=retention_config(),
         downtime_minutes=downtime_minutes,
         audits=audits,
+        order_audits=order_audits,
         can_download_pdf=can_download_order_pdf,
         order_financials=order_financials,
     )
@@ -924,25 +1149,45 @@ def pickup_page():
 @app.post('/shop/pickup/lookup')
 @auth('shop')
 def pickup_lookup():
+    actor=f"shop:{session['uid']}:{client_actor()}"
+    limit=max(1,int(app.config.get('PICKUP_RATE_LIMIT',10)))
+    window=max(1,int(app.config.get('PICKUP_RATE_WINDOW',300)))
+    if is_rate_limited('pickup_fail',actor,limit,window):
+        return abort_rate_limited(window,'Too many invalid pickup code attempts. Please wait before trying again.')
     token=request.form.get('code','').strip()
-    if not 20<=len(token)<=100: abort(400)
+    if not 20<=len(token)<=100:
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400)
     o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
-    if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o): abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
+    if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
     return render_template('pickup.html',review=o,code=token)
 
 @app.post('/shop/pickup/confirm')
 @auth('shop')
 def pickup_confirm():
+    actor=f"shop:{session['uid']}:{client_actor()}"
+    limit=max(1,int(app.config.get('PICKUP_RATE_LIMIT',10)))
+    window=max(1,int(app.config.get('PICKUP_RATE_WINDOW',300)))
+    if is_rate_limited('pickup_fail',actor,limit,window):
+        return abort_rate_limited(window,'Too many invalid pickup code attempts. Please wait before trying again.')
     token=request.form.get('code','').strip()
-    if not 20<=len(token)<=100: abort(400)
+    if not 20<=len(token)<=100:
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400)
     db().execute('BEGIN IMMEDIATE')
     o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
     if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
-        db().rollback(); abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
+        db().rollback()
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
     cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND pickup_token_hash=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],pickup_digest(token)))
     if cur.rowcount!=1: db().rollback(); abort(400)
     notify_student(o['id'],f'order-collected:{o["id"]}','Order collected',f'Order #{o["id"]} was collected.')
+    log_order_audit(o['id'],'order_collected',old_status=o['status'],new_status='Collected',old_payment=o['payment'],new_payment=o['payment'],amount_paise=o['total_paise'],details='QR/pickup code redeemed')
     db().commit()
+    purge_order_if_immediate(o['id'],'Collected order')
     final=order(o['id']); verifier=db().execute('SELECT name FROM users WHERE id=?',(final['payment_verified_by'],)).fetchone() if final['payment_verified_by'] else None
     collector=db().execute('SELECT name FROM users WHERE id=?',(session['uid'],)).fetchone()['name']
     student_user=db().execute('SELECT name,email FROM users WHERE id=?',(final['user_id'],)).fetchone()
@@ -1071,13 +1316,38 @@ def delay_order(oid):
         notify_student(oid,f'order-delayed:{oid}:{available_at}','Order delayed',f'Order #{oid} has been delayed; its pickup estimate will be recalculated.')
     db().commit(); return redirect(url_for('shop'))
 
+@app.post('/shop/settings/retention')
+@auth('shop')
+def configure_retention():
+    try:
+        completed_hours=int(request.form.get('pdf_retention_hours',''))
+        abandoned_hours=int(request.form.get('abandoned_pdf_retention_hours',''))
+    except (TypeError,ValueError):
+        completed_hours=abandoned_hours=-1
+    if not 0<=completed_hours<=720 or not 1<=abandoned_hours<=2160:
+        flash('Set completed/cancelled retention to 0–720 hours and unpaid abandoned retention to 1–2160 hours.')
+    else:
+        for name,value in [('pdf_retention_hours',completed_hours),('abandoned_pdf_retention_hours',abandoned_hours)]:
+            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+        db().commit(); flash('PDF retention settings updated.')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/cleanup-pdfs')
+@auth('shop')
+def run_pdf_cleanup():
+    result=cleanup_expired_pdfs()
+    flash(f"Cleanup complete: {result['orders_purged']} order(s) purged, {result['files_deleted']} order file(s) and {result['orphan_files_deleted']} orphan file(s) deleted.")
+    return redirect(url_for('shop'))
+
 @app.post('/shop/<int:oid>/approve-cancel')
 @auth('shop')
 def approve_cancel(oid):
+    db().execute('BEGIN IMMEDIATE')
     o=order(oid)
-    if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'): abort(400)
+    if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'):
+        db().rollback(); abort(400)
     note=request.form.get('decision_note','').strip()
-    if len(note)>250: abort(400)
+    if len(note)>250: db().rollback(); abort(400)
     cur=db().execute('''UPDATE orders SET status='Cancelled',cancel_status='Approved',cancel_decided_at=CURRENT_TIMESTAMP,
         cancel_decided_by=?,cancel_decision_note=?,pickup_token_hash=NULL,pickup_token_expires_at=NULL
         WHERE id=? AND cancel_status='Pending approval' AND status IN ('Awaiting payment','Awaiting acceptance','Queued')''',
@@ -1087,32 +1357,39 @@ def approve_cancel(oid):
     _,_,net=order_financials(o)
     msg=f'Order #{oid} cancellation was approved. Refund of ₹{money(net)} is pending confirmation.' if net>0 else f'Order #{oid} cancellation was approved.'
     notify_student(oid,f'order-cancelled:{oid}','Order cancelled',msg)
-    db().commit(); flash(f'Approved cancellation for order #{oid}.')
+    log_order_audit(oid,'cancellation_approved',old_status=o['status'],new_status='Cancelled',old_payment=o['payment'],new_payment=o['payment'],amount_paise=net,details=note or o['cancel_reason'])
+    db().commit()
+    purge_order_if_immediate(oid,'Cancelled order approved')
+    flash(f'Approved cancellation for order #{oid}.')
     return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/reject-cancel')
 @auth('shop')
 def reject_cancel(oid):
+    db().execute('BEGIN IMMEDIATE')
     o=order(oid)
-    if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'): abort(400)
+    if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'):
+        db().rollback(); abort(400)
     note=request.form.get('decision_note','').strip()
-    if len(note)>250: abort(400)
+    if len(note)>250: db().rollback(); abort(400)
     cur=db().execute('''UPDATE orders SET cancel_status='Rejected',cancel_decided_at=CURRENT_TIMESTAMP,
         cancel_decided_by=?,cancel_decision_note=? WHERE id=? AND cancel_status='Pending approval' ''',
         (session['uid'],note,oid))
     if cur.rowcount!=1: db().rollback(); abort(400)
     msg=f'Cancellation request for order #{oid} was declined ({note}).' if note else f'Cancellation request for order #{oid} was declined.'
     notify_student(oid,f'cancel-declined:{oid}:{int(time.time())}','Cancellation declined',msg)
+    log_order_audit(oid,'cancellation_declined',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=note or o['cancel_reason'])
     db().commit(); flash(f'Declined cancellation request for order #{oid}.')
     return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/refund')
 @auth('shop')
 def refund_order(oid):
+    db().execute('BEGIN IMMEDIATE')
     o=order(oid)
-    if o['payment'] not in ('Verified','Partially refunded'): abort(400)
+    if o['payment'] not in ('Verified','Partially refunded'): db().rollback(); abort(400)
     gross,already_refunded,remaining=order_financials(o)
-    if remaining<=0: abort(400)
+    if remaining<=0: db().rollback(); abort(400)
     raw_amount=request.form.get('refund_amount','').strip()
     if not raw_amount:
         refund_add=remaining
@@ -1122,10 +1399,10 @@ def refund_order(oid):
             if not dec.is_finite() or dec<=0 or dec.as_tuple().exponent < -2: raise InvalidOperation
             refund_add=int(dec*100)
         except (InvalidOperation,ValueError,AttributeError):
-            abort(400)
-        if not 1<=refund_add<=remaining: abort(400)
+            db().rollback(); abort(400)
+        if not 1<=refund_add<=remaining: db().rollback(); abort(400)
     reason=request.form.get('refund_reason','').strip() or 'Confirmed refund'
-    if len(reason)>250: abort(400)
+    if len(reason)>250: db().rollback(); abort(400)
     new_refund=already_refunded+refund_add
     new_payment='Refunded' if new_refund>=gross else 'Partially refunded'
     new_status='Cancelled' if (new_payment=='Refunded' and o['status']!='Collected') else o['status']
@@ -1138,40 +1415,56 @@ def refund_order(oid):
     )
     if cur.rowcount!=1: db().rollback(); abort(400)
     notify_student(oid,f'payment-refunded:{oid}:{new_refund}','Payment refunded',f'A refund of ₹{money(refund_add)} was confirmed for order #{oid}.')
-    db().commit(); flash(f'Confirmed refund of ₹{money(refund_add)} for order #{oid}.')
+    log_order_audit(oid,'payment_refunded',old_status=o['status'],new_status=new_status,old_payment=o['payment'],new_payment=new_payment,amount_paise=refund_add,details=reason)
+    db().commit()
+    if new_status=='Cancelled':
+        purge_order_if_immediate(oid,'Refunded and cancelled order')
+    flash(f'Confirmed refund of ₹{money(refund_add)} for order #{oid}.')
     return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/<action>')
 @auth('shop')
 def update(oid,action):
+    db().execute('BEGIN IMMEDIATE')
     o=order(oid)
-    if action=='verify' and o['payment_method']=='UPI' and o['payment']=='Pending verification':
-        cur=db().execute("UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=? WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(session['uid'],oid))
+    if action=='verify' and o['payment_method']=='UPI' and o['payment']=='Pending verification' and o['status']=='Awaiting payment' and o['payment_verified_at'] is None:
+        cur=db().execute("UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=? WHERE id=? AND payment='Pending verification' AND payment_method='UPI' AND status='Awaiting payment' AND payment_verified_at IS NULL",(session['uid'],oid))
+        if cur.rowcount!=1: db().rollback(); abort(400)
         db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
         notify_student(oid,f'payment-verified:{oid}','Payment verified',f'Payment for order #{oid} has been confirmed.')
         notify_student(oid,f'order-accepted:{oid}','Order accepted',f'Order #{oid} has been accepted and added to the print queue.')
-    elif action=='reject' and o['payment_method']=='UPI' and o['payment']=='Pending verification':
-        cur=db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(oid,))
+        log_order_audit(oid,'payment_verified',old_status=o['status'],new_status='Queued',old_payment='Pending verification',new_payment='Verified',amount_paise=o['total_paise'],details=f'Reference {o["reference"] or ""}')
+    elif action=='reject' and o['payment_method']=='UPI' and o['payment']=='Pending verification' and o['status']=='Awaiting payment':
+        cur=db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification' AND payment_method='UPI' AND status='Awaiting payment'",(oid,))
+        if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'payment-rejected:{oid}:{o["reference"] or "unknown"}','Payment not verified',f'Payment for order #{oid} could not be verified. You can submit a corrected reference.')
+        log_order_audit(oid,'payment_rejected',old_status=o['status'],new_status=o['status'],old_payment='Pending verification',new_payment='Unpaid',amount_paise=o['total_paise'],details=f'Reference {o["reference"] or ""}')
     elif action=='accept-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
         cur=db().execute("UPDATE orders SET cash_accepted=1,status='Queued' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
+        if cur.rowcount!=1: db().rollback(); abort(400)
         db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
         notify_student(oid,f'order-accepted:{oid}','Order accepted',f'Cash at Pickup order #{oid} has been accepted and added to the print queue.')
+        log_order_audit(oid,'cash_order_accepted',old_status=o['status'],new_status='Queued',old_payment='Unpaid',new_payment='Unpaid',amount_paise=o['total_paise'])
     elif action=='reject-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
         cur=db().execute("UPDATE orders SET status='Rejected' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
+        if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'order-rejected:{oid}','Order rejected',f'Cash at Pickup order #{oid} was rejected by the shop.')
-    elif action=='settle-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['cash_accepted'] and o['status']=='Ready':
+        log_order_audit(oid,'cash_order_rejected',old_status=o['status'],new_status='Rejected',old_payment='Unpaid',new_payment='Unpaid',amount_paise=o['total_paise'])
+    elif action=='settle-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['cash_accepted'] and o['status']=='Ready' and o['cash_received_paise'] is None and o['payment_verified_at'] is None:
         try:
             tendered=Decimal(request.form.get('cash_received','').strip())
             if not tendered.is_finite() or tendered<0 or tendered.as_tuple().exponent < -2: raise InvalidOperation
             if tendered>Decimal('92233720368547758.07'): raise InvalidOperation
             received_paise=int(tendered*100)
-        except (InvalidOperation,ValueError,AttributeError): abort(400)
+        except (InvalidOperation,ValueError,AttributeError):
+            db().rollback(); abort(400)
         if received_paise<o['total_paise']:
+            db().rollback()
             flash(f"Insufficient cash. Amount due: ₹{money(o['total_paise'])}."); return redirect(url_for('shop'))
-        cur=db().execute("UPDATE orders SET payment='Verified',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=?,cash_received_paise=?,cash_change_paise=? WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND cash_accepted=1 AND status='Ready' AND cash_received_paise IS NULL",(session['uid'],received_paise,received_paise-o['total_paise'],oid))
+        cur=db().execute("UPDATE orders SET payment='Verified',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=?,cash_received_paise=?,cash_change_paise=? WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND cash_accepted=1 AND status='Ready' AND cash_received_paise IS NULL AND payment_verified_at IS NULL",(session['uid'],received_paise,received_paise-o['total_paise'],oid))
         if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'cash-payment-confirmed:{oid}','Cash payment confirmed',f'Cash payment for order #{oid} has been confirmed.')
+        log_order_audit(oid,'cash_payment_settled',old_status=o['status'],new_status=o['status'],old_payment='Unpaid',new_payment='Verified',amount_paise=o['total_paise'],details=f'Tendered ₹{money(received_paise)}, change ₹{money(received_paise-o["total_paise"])}')
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
     elif action=='next' and o['payment_method']=='UPI' and o['payment'] in ('Verified','Partially refunded') and o['status'] in STATES[:-2]:
         if o['status']=='Queued': ensure_print_can_start(oid)
@@ -1180,21 +1473,28 @@ def update(oid,action):
             printing_started_at=CASE WHEN ?='Printing' THEN COALESCE(printing_started_at,CURRENT_TIMESTAMP) ELSE printing_started_at END,
             ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
             WHERE id=? AND status=? AND payment=?''',(next_status,next_status,next_status,oid,o['status'],o['payment']))
+        if cur.rowcount!=1: db().rollback(); abort(400)
+        log_order_audit(oid,'status_advanced',old_status=o['status'],new_status=next_status,old_payment=o['payment'],new_payment=o['payment'])
     elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-2]:
-        if o['payment']!='Unpaid': abort(400)
+        if o['payment']!='Unpaid': db().rollback(); abort(400)
         if o['status']=='Queued': ensure_print_can_start(oid)
         next_status=STATES[STATES.index(o['status'])+1]
         cur=db().execute('''UPDATE orders SET status=?,
             printing_started_at=CASE WHEN ?='Printing' THEN COALESCE(printing_started_at,CURRENT_TIMESTAMP) ELSE printing_started_at END,
             ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
             WHERE id=? AND status=? AND payment=? AND cash_accepted=1''',(next_status,next_status,next_status,oid,o['status'],o['payment']))
-    else: abort(400)
-    if cur.rowcount!=1: db().rollback(); abort(400)
+        if cur.rowcount!=1: db().rollback(); abort(400)
+        log_order_audit(oid,'status_advanced',old_status=o['status'],new_status=next_status,old_payment=o['payment'],new_payment=o['payment'])
+    else:
+        db().rollback(); abort(400)
     if action=='next':
         next_status=STATES[STATES.index(o['status'])+1]
         if next_status=='Printing': notify_student(oid,f'printing-started:{oid}','Printing started',f'Printing has started for order #{oid}.')
         elif next_status=='Ready': notify_student(oid,f'documents-ready:{oid}','Documents ready',f'Order #{oid} is ready for pickup.')
-    db().commit(); return redirect(url_for('shop'))
+    db().commit()
+    if action=='reject-cash':
+        purge_order_if_immediate(oid,'Rejected cash order')
+    return redirect(url_for('shop'))
 
 @app.get('/shop/<int:oid>/pdf')
 @auth('shop')
@@ -1203,7 +1503,9 @@ def pdf(oid):
     if not can_download_order_pdf(o): abort(403)
     docs=documents_for([oid]).get(oid,[])
     selected=docs[0] if docs else {'stored':o['stored'],'filename':o['filename']}
-    response=send_from_directory(UPLOAD,selected['stored'],as_attachment=True,download_name=selected['filename'],mimetype='application/pdf')
+    path=resolve_private_pdf(selected['stored'])
+    if not path: abort(404)
+    response=send_from_directory(UPLOAD.resolve(),path.name,as_attachment=True,download_name=selected['filename'],mimetype='application/pdf')
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Cache-Control']='private, no-store'
     return response
@@ -1215,10 +1517,24 @@ def pdf_document(oid,document_id):
     if not can_download_order_pdf(o): abort(403)
     doc=db().execute('SELECT * FROM order_documents WHERE id=? AND order_id=?',(document_id,oid)).fetchone()
     if not doc: abort(404)
-    response=send_from_directory(UPLOAD,doc['stored'],as_attachment=True,download_name=doc['filename'],mimetype='application/pdf')
+    path=resolve_private_pdf(doc['stored'])
+    if not path: abort(404)
+    response=send_from_directory(UPLOAD.resolve(),path.name,as_attachment=True,download_name=doc['filename'],mimetype='application/pdf')
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Cache-Control']='private, no-store'
     return response
 
+@app.cli.command('cleanup-pdfs')
+@click.option('--dry-run',is_flag=True,help='Report eligible PDFs without deleting files.')
+def cleanup_pdfs_command(dry_run):
+    result=cleanup_expired_pdfs(dry_run=dry_run)
+    click.echo(json.dumps(result))
+
 with app.app_context(): init()
-if __name__=='__main__': app.run()
+if __name__=='__main__':
+    if len(sys.argv)>1 and sys.argv[1]=='cleanup-pdfs':
+        dry='--dry-run' in sys.argv[2:]
+        with app.app_context():
+            print(json.dumps(cleanup_expired_pdfs(dry_run=dry)))
+    else:
+        app.run()

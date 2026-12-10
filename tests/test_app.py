@@ -1,5 +1,7 @@
 import csv
 import io
+import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -1045,6 +1047,181 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/orders/{oid}/receipt").status_code, 403)
         self.assertEqual(self.post(f"/shop/{oid}/approve-cancel").status_code, 403)
         self.assertEqual(self.post(f"/shop/{oid}/reject-cancel").status_code, 403)
+
+    def test_login_upload_and_pickup_rate_limiting_and_security_headers(self):
+        # Security headers and cookie configuration
+        resp = self.client.get("/login")
+        self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(resp.headers.get("X-Frame-Options"), "SAMEORIGIN")
+        self.assertIn("script-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+        self.assertTrue(campusprint.app.config["SESSION_COOKIE_HTTPONLY"])
+        self.assertEqual(campusprint.app.config["SESSION_COOKIE_SAMESITE"], "Lax")
+
+        # Password hashing & max length enforcement
+        with campusprint.app.app_context():
+            pw_hash = campusprint.db().execute("SELECT password FROM users WHERE email='other@example.test'").fetchone()[0]
+        self.assertNotEqual(pw_hash, "other-password")
+        self.assertIn(":", pw_hash)
+        long_pw = self.post("/register", name="Long", email="long@example.test", password="x" * 129)
+        self.assertIn(b"8\xe2\x80\x93128 characters", long_pw.data)
+
+        # Login brute-force rate limit (5 failures -> 429)
+        for _ in range(5):
+            failed = self.login("other@example.test", "wrong-password")
+            self.assertEqual(failed.status_code, 200)
+        locked = self.login("other@example.test", "wrong-password")
+        self.assertEqual(locked.status_code, 429)
+        self.assertTrue(locked.headers.get("Retry-After"))
+
+        # Upload rate limit (using patched limit=2 for fast deterministic check)
+        self.post("/register", name="Uploader", email="uploader@example.test", password="uploader-password")
+        self.login("uploader@example.test", "uploader-password")
+        with patch.dict(campusprint.app.config, {"UPLOAD_RATE_LIMIT": 2, "UPLOAD_RATE_WINDOW": 60}):
+            self.assertEqual(self.post("/orders/quote", pdfs=[(make_pdf(), "a.pdf")], copies="1", mode="bw", binding="none").status_code, 200)
+            self.assertEqual(self.post("/orders/quote", pdfs=[(make_pdf(), "b.pdf")], copies="1", mode="bw", binding="none").status_code, 200)
+            rate_limited = self.post("/orders/quote", pdfs=[(make_pdf(), "c.pdf")], copies="1", mode="bw", binding="none")
+            self.assertEqual(rate_limited.status_code, 429)
+
+        # Pickup lookup rate limit
+        self.login("shop@example.test", "shop-password")
+        with patch.dict(campusprint.app.config, {"PICKUP_RATE_LIMIT": 2, "PICKUP_RATE_WINDOW": 300}):
+            self.assertEqual(self.post("/shop/pickup/lookup", code="invalid-pickup-code-123456").status_code, 400)
+            self.assertEqual(self.post("/shop/pickup/lookup", code="invalid-pickup-code-654321").status_code, 400)
+            self.assertEqual(self.post("/shop/pickup/lookup", code="invalid-pickup-code-999999").status_code, 429)
+
+    def test_pdf_security_validation_path_traversal_and_no_public_static_exposure(self):
+        self.login("other@example.test", "other-password")
+        bad_header = self.post("/orders/quote", pdfs=[(io.BytesIO(b"not-pdf-bytes"), "fake.pdf")], copies="1", mode="bw", binding="none")
+        self.assertEqual(bad_header.status_code, 400)
+        js_pdf = self.post("/orders/quote", pdfs=[(io.BytesIO(b"%PDF-1.4\n1 0 obj\n<< /JavaScript (app.alert(1)) >>\nendobj\n%%EOF"), "xss.pdf")], copies="1", mode="bw", binding="none")
+        self.assertEqual(js_pdf.status_code, 400)
+        self.assertIn(b"embedded scripts", js_pdf.data)
+
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT id, stored FROM orders").fetchone()
+            oid, stored_name = row["id"], row["stored"]
+        self.assertRegex(stored_name, r"^[0-9a-f]{32}\.pdf$")
+        # Stored PDFs must not be served under /static/
+        self.assertEqual(self.client.get(f"/static/{stored_name}").status_code, 404)
+        self.assertEqual(self.client.get(f"/static/uploads/{stored_name}").status_code, 404)
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/accept-cash")
+        # Tamper DB stored path with path traversal to verify resolve_private_pdf blocks it
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET stored='../app.py' WHERE id=?", (oid,))
+            campusprint.db().execute("UPDATE order_documents SET stored='..\\campus.db' WHERE order_id=?", (oid,))
+            campusprint.db().commit()
+        self.assertEqual(self.client.get(f"/shop/{oid}/pdf").status_code, 404)
+
+    def test_atomic_duplicate_payment_guard_and_payment_status_audit_logs(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post(f"/orders/{oid}/payment", reference="ATOMIC-DUP-1")
+
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 200)
+        # Duplicate verification must fail cleanly
+        self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 400)
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 200)
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 200)
+        # Over-refund blocked
+        self.assertEqual(self.post(f"/shop/{oid}/refund", refund_amount="999.00").status_code, 400)
+        self.assertEqual(self.post(f"/shop/{oid}/refund", refund_amount="3.00", refund_reason="Partial adjustment").status_code, 200)
+
+        with campusprint.app.app_context():
+            logs = campusprint.db().execute("SELECT event_type, old_payment, new_payment FROM order_audit_logs WHERE order_id=? ORDER BY id", (oid,)).fetchall()
+            events = [row["event_type"] for row in logs]
+        self.assertEqual(events, [
+            "order_created",
+            "payment_reference_submitted",
+            "payment_verified",
+            "status_advanced",
+            "status_advanced",
+            "payment_refunded",
+        ])
+
+    def test_automatic_pdf_deletion_retention_policy_and_scheduled_cleanup_command(self):
+        # 1. Default retention=0: immediate purge on collection & cancellation while preserving receipts & financials
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            ids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        collect_oid, cancel_oid = ids
+        self.post(f"/orders/{collect_oid}/payment", reference="PURGE-COLLECT-1")
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{collect_oid}/verify")
+        self.post(f"/shop/{collect_oid}/next")
+        self.post(f"/shop/{collect_oid}/next")
+
+        token = "pickup-purge-token-1234567890"
+        self.login("other@example.test", "other-password")
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            self.post(f"/orders/{collect_oid}/pickup-token")
+        self.post(f"/orders/{cancel_oid}/cancel", reason="No longer needed")
+
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/pickup/confirm", code=token)
+
+        with campusprint.app.app_context():
+            c_row = campusprint.db().execute("SELECT status, total_paise, files_deleted_at, stored FROM orders WHERE id=?", (collect_oid,)).fetchone()
+            x_row = campusprint.db().execute("SELECT status, files_deleted_at, stored FROM orders WHERE id=?", (cancel_oid,)).fetchone()
+            self.assertEqual((c_row["status"], c_row["total_paise"]), ("Collected", 800))
+            self.assertIsNotNone(c_row["files_deleted_at"])
+            self.assertIsNotNone(x_row["files_deleted_at"])
+            self.assertFalse((self.upload_dir / c_row["stored"]).exists())
+            self.assertFalse((self.upload_dir / x_row["stored"]).exists())
+
+        # Shop download is blocked once purged, but student digital receipt remains intact
+        self.assertEqual(self.client.get(f"/shop/{collect_oid}/pdf").status_code, 403)
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.client.get(f"/orders/{collect_oid}/receipt").status_code, 200)
+
+        # 2. Retention > 0 keeps completed files until CLI cleanup runs past cutoff
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/settings/retention", pdf_retention_hours="24", abandoned_pdf_retention_hours="48")
+
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            new_ids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 2").fetchall()]
+        active_cash_oid, retained_cancel_oid = new_ids[0], new_ids[1]
+        self.post(f"/orders/{retained_cancel_oid}/cancel", reason="Testing delayed retention")
+
+        orphan_path = self.upload_dir / "deadbeefdeadbeefdeadbeefdeadbeef.pdf"
+        orphan_path.write_bytes(b"%PDF-1.4\n%%EOF")
+        old_time = time.time() - 3600
+        os.utime(orphan_path, (old_time, old_time))
+
+        with campusprint.app.app_context():
+            ret_row = campusprint.db().execute("SELECT stored FROM orders WHERE id=?", (retained_cancel_oid,)).fetchone()
+            self.assertTrue((self.upload_dir / ret_row["stored"]).is_file())
+            # Backdate cancel_decided_at beyond 24h retention window
+            campusprint.db().execute("UPDATE orders SET cancel_decided_at=datetime('now','-30 hours') WHERE id=?", (retained_cancel_oid,))
+            campusprint.db().commit()
+
+        runner = campusprint.app.test_cli_runner()
+        dry = runner.invoke(args=["cleanup-pdfs", "--dry-run"])
+        self.assertEqual(dry.exit_code, 0)
+        dry_summary = json.loads(dry.output)
+        self.assertEqual((dry_summary["orders_purged"], dry_summary["orphan_files_deleted"]), (1, 1))
+        self.assertTrue(orphan_path.is_file())
+
+        live = runner.invoke(args=["cleanup-pdfs"])
+        self.assertEqual(live.exit_code, 0)
+        live_summary = json.loads(live.output)
+        self.assertEqual((live_summary["orders_purged"], live_summary["files_deleted"], live_summary["orphan_files_deleted"]), (1, 1, 1))
+        self.assertFalse(orphan_path.exists())
+        with campusprint.app.app_context():
+            active_row = campusprint.db().execute("SELECT files_deleted_at, stored FROM orders WHERE id=?", (active_cash_oid,)).fetchone()
+            self.assertIsNone(active_row["files_deleted_at"])
+            self.assertTrue((self.upload_dir / active_row["stored"]).is_file())
 
 
 if __name__ == "__main__":
