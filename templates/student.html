@@ -19,6 +19,7 @@
       <label>Printing sides<select name="sidedness"><option value="single">Single-sided</option><option value="double">Double-sided</option></select></label>
       <label>Binding<select name="binding"><option value="none">No binding</option><option value="spiral">Spiral · ₹30/copy</option></select></label>
     </div>
+    <label>Payment method<select name="payment_method"><option value="UPI">UPI · verify transaction manually</option><option value="Cash">Cash at Pickup</option></select></label>
     <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately"></textarea></label>
     <button id="quote-button" type="button">Update price breakdown</button>
     <div id="quote" class="quote panel" aria-live="polite" hidden></div>
@@ -39,8 +40,9 @@
         {% endfor %}
         <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
         {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
-        <div class="split"><strong>₹{{ o.total }}</strong><span>{{ o.payment }}</span></div>
-        {% if o.payment=='Unpaid' %}<a href="/orders/{{ o.id }}/payment">View price &amp; pay</a>{% endif %}
+        <div class="split"><strong>₹{{ o.total }}</strong><span>{{ o.payment_method }} · {{ o.payment }}</span></div>
+        {% if o.payment in ['Unpaid','Pending verification'] %}<a href="/orders/{{ o.id }}/payment">View payment details</a>{% endif %}
+        {% if o.payment=='Verified' %}<a href="/orders/{{ o.id }}/receipt">View receipt</a> · <a href="/orders/{{ o.id }}/receipt?download=1">Download receipt</a>{% endif %}
         {% if o.status=='Ready' %}<p class="notice">Your prints are ready for collection!</p>{% endif %}
       </article>
     {% else %}<p>No orders yet.</p>{% endfor %}

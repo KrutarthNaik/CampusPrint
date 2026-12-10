@@ -130,8 +130,75 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             response = self.post(f"/shop/{oid}/next")
             self.assertIn(expected.encode(), response.data)
         with campusprint.app.app_context():
-            row = campusprint.db().execute("SELECT payment,status,reference FROM orders WHERE id=?", (oid,)).fetchone()
-            self.assertEqual(tuple(row), ("Verified", "Collected", "TXN-123456"))
+            row = campusprint.db().execute("SELECT payment,status,reference,payment_amount_paise,payment_verified_at,payment_verified_by FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row[:4]), ("Verified", "Collected", "TXN-123456", 800))
+            self.assertTrue(row["payment_verified_at"])
+            shop_id = campusprint.db().execute("SELECT id FROM users WHERE email='shop@example.test'").fetchone()[0]
+            self.assertEqual(row["payment_verified_by"], shop_id)
+        self.login("other@example.test", "other-password")
+        receipt_page = self.client.get(f"/orders/{oid}/receipt")
+        self.assertEqual(receipt_page.status_code, 200)
+        self.assertIn(b"Confirmed by shopkeeper: Shopkeeper", receipt_page.data)
+        receipt = self.client.get(f"/orders/{oid}/receipt?download=1")
+        self.assertIn("attachment", receipt.headers["Content-Disposition"])
+
+    def test_cash_acceptance_settlement_change_and_unpaid_collection_guard(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+            row = campusprint.db().execute("SELECT payment,payment_method,status,cash_accepted FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row), ("Unpaid", "Cash", "Awaiting acceptance", 0))
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/accept-cash")
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT payment,status,cash_accepted FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row), ("Unpaid", "Queued", 1))
+        download = self.client.get(f"/shop/{oid}/pdf")
+        self.assertEqual(download.status_code, 200)
+        download.close()
+        self.post(f"/shop/{oid}/next")
+        self.post(f"/shop/{oid}/next")
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0], "Ready")
+
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 400)
+        insufficient = self.post(f"/shop/{oid}/settle-cash", cash_received="7.99")
+        self.assertIn(b"Insufficient cash", insufficient.data)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT payment FROM orders WHERE id=?", (oid,)).fetchone()[0], "Unpaid")
+
+        self.post(f"/shop/{oid}/settle-cash", cash_received="10.00")
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT payment,status,payment_amount_paise,cash_received_paise,cash_change_paise,payment_verified_by FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row[:5]), ("Verified", "Ready", 800, 1000, 200))
+            self.assertEqual(row["payment_verified_by"], campusprint.db().execute("SELECT id FROM users WHERE email='shop@example.test'").fetchone()[0])
+        self.assertEqual(self.post(f"/shop/{oid}/settle-cash", cash_received="10.00").status_code, 400)
+        self.post(f"/shop/{oid}/next")
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0], "Collected")
+
+        self.post("/logout")
+        self.login("other@example.test", "other-password")
+        receipt = self.client.get(f"/orders/{oid}/receipt")
+        self.assertIn("Change returned: ₹2.00".encode(), receipt.data)
+
+    def test_cash_order_limit_and_rejection(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            first_id = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/settings/cash-limit", pending_cash_limit="1")
+        self.login("other@example.test", "other-password")
+        blocked = self.create_order(payment_method="Cash")
+        self.assertIn(b"reached the limit", blocked.data)
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{first_id}/reject-cash")
+        with campusprint.app.app_context():
+            rejected = campusprint.db().execute("SELECT status,payment FROM orders WHERE id=?", (first_id,)).fetchone()
+            self.assertEqual(tuple(rejected), ("Rejected", "Unpaid"))
 
     def test_student_cannot_view_or_pay_for_another_students_order(self):
         self.login("other@example.test", "other-password")
@@ -210,6 +277,7 @@ class CampusPrintWorkflowTests(unittest.TestCase):
                              ("old.pdf", "stored.pdf", 5, 20, "Verified"))
             self.assertEqual((migrated["paper_size"], migrated["sidedness"], migrated["selected_pages"]), ("A4", "single", 5))
             self.assertEqual(migrated["total_paise"], 2000)
+            self.assertEqual((migrated["payment_method"], migrated["payment"], migrated["payment_verified_at"]), ("UPI", "Verified", None))
             self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM order_documents").fetchone()[0], 0)
 
     def test_price_uses_selected_pages_copies_size_mode_and_binding(self):

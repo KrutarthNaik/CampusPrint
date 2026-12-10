@@ -2,15 +2,20 @@
 {% block content %}
 <section class="panel narrow">
   <p class="eyebrow">ORDER #{{ o.id }}</p>
-  <h1>₹{{ o.total }}</h1>
+  <h1>₹{{ money(o.total_paise) }}</h1>
   {% for doc in documents %}<p>{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>{% else %}<p>{{ o.filename }} · {{ o.selected_pages }} selected pages</p>{% endfor %}
   <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
   {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
-  <p>Payment: {{ o.payment }}</p>
-  {% if o.payment=='Unpaid' %}
+  <p>Payment method: {{ o.payment_method }} · Payment status: {{ o.payment }} · Order status: {{ o.status }}</p>
+  {% if o.payment_method=='UPI' and o.payment=='Unpaid' %}
     {% if link %}<a class="button" href="{{ link }}">Open UPI app</a>{% else %}<p class="notice">Demo mode: no UPI ID configured. Use a test reference only; no money is transferred.</p>{% endif %}
     <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Transaction reference<input name="reference" required minlength="6" maxlength="80"></label><button>Submit for shop verification</button></form>
     <p class="muted">Submitting a reference does not confirm payment. The shop must check its actual payment receipt.</p>
+  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' %}
+    {% if o.status=='Awaiting acceptance' %}<p class="notice">Your Cash at Pickup request is waiting for shopkeeper acceptance.</p>
+    {% elif o.cash_accepted %}<p class="notice">Accepted. Pay ₹{{ money(o.total_paise) }} in cash at pickup. Printing can begin before payment.</p>{% endif %}
+  {% elif o.payment=='Pending verification' %}<p class="notice">Your UPI transaction reference is waiting for shopkeeper verification.</p>
+  {% elif o.payment=='Verified' %}<p class="notice">Payment confirmed at {{ o.payment_verified_at }}.</p><a href="{{ url_for('receipt',oid=o.id) }}">View receipt</a> · <a href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
   {% endif %}
   <a href="/student">Back to orders</a>
 </section>

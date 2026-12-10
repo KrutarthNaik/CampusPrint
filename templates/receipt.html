@@ -1,0 +1,15 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="panel narrow">
+  <p class="eyebrow">PAYMENT RECEIPT</p>
+  <h1>Receipt for order #{{ o.id }}</h1>
+  <p>Payment method: {{ o.payment_method }}</p>
+  <p>Payment status: {{ o.payment }}</p>
+  <p>Amount paid: ₹{{ amount }}</p>
+  <p>Confirmed at: {{ o.payment_verified_at }}</p>
+  <p>Confirmed by shopkeeper: {{ verifier }}</p>
+  {% if o.reference %}<p>UPI transaction reference: {{ o.reference }}</p>{% endif %}
+  {% if o.payment_method=='Cash' %}<p>Cash received: ₹{{ money(o.cash_received_paise or 0) }}</p><p>Change returned: ₹{{ money(o.cash_change_paise or 0) }}</p>{% endif %}
+  <a href="{{ url_for('student') }}">Back to orders</a>
+</section>
+{% endblock %}

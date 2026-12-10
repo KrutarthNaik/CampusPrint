@@ -1,21 +1,27 @@
 {% extends 'base.html' %}
 {% block content %}
 <p class="eyebrow">SHOP OPERATIONS</p><h1>Print queue</h1>
-<div class="metrics"><div class="panel">Total orders<strong>{{ orders|length }}</strong></div><div class="panel">Verified revenue<strong>₹{{ revenue }}</strong></div><div class="panel">Ready for pickup<strong>{{ orders|selectattr('status','equalto','Ready')|list|length }}</strong></div></div>
+<div class="metrics"><div class="panel">Total orders<strong>{{ orders|length }}</strong></div><div class="panel">Verified revenue<strong>₹{{ revenue }}</strong></div><div class="panel">Ready for pickup<strong>{{ orders|selectattr('status','equalto','Ready')|list|length }}</strong></div><div class="panel">Outstanding cash<strong>₹{{ money(cash_outstanding) }}</strong></div></div>
+<section class="panel narrow"><h2>Pending cash order limit</h2><form method="post" action="{{ url_for('configure_cash_limit') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Maximum open unpaid cash orders per student<input type="number" name="pending_cash_limit" min="0" max="50" value="{{ pending_cash_limit }}" required></label><button>Save limit</button><p class="muted">Set to 0 to disable new Cash at Pickup orders.</p></form></section>
 <section class="panel"><h2>Order management</h2><div class="tablewrap"><table><thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody>
 {% for o in orders %}
 <tr>
   <td>#{{ o.id }} · {{ o.name }}<br>{{ o.filename }}
-    {% for doc in order_documents[o.id] %}<br>{% if o.payment=='Verified' %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
+    {% for doc in order_documents[o.id] %}<br>{% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
   </td>
-  <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ o.total }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
-  <td>{{ o.payment }}<br>{{ o.reference or '' }}</td><td><span class="tag">{{ o.status }}</span></td>
+  <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
+  <td>{{ o.payment_method }} · {{ o.payment }}{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}</td><td><span class="tag">{{ o.status }}</span></td>
   <td>
-    {% if o.payment=='Pending verification' %}
+    {% if o.payment_method=='UPI' and o.payment=='Pending verification' %}
       {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ action|capitalize }}</button></form>{% endfor %}
-    {% elif o.payment=='Verified' %}
-      {% if not order_documents[o.id] %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
-      {% if o.status in states[:-1] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
+    {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.status=='Awaiting acceptance' %}
+      {% for action in ['accept-cash','reject-cash'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ 'Accept cash order' if action=='accept-cash' else 'Reject cash order' }}</button></form>{% endfor %}
+    {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.cash_accepted and o.status=='Ready' %}
+      <form method="post" action="/shop/{{ o.id }}/settle-cash"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Cash received (₹)<input type="number" name="cash_received" min="0" step="0.01" required></label><button>Confirm cash &amp; calculate change</button></form>
+    {% endif %}
+    {% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}
+      {% if not order_documents[o.id] and (o.payment=='Verified' or o.status in states) %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
+      {% if o.status in states[:-1] and (o.status!='Ready' or o.payment=='Verified') %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
     {% endif %}
   </td>
 </tr>

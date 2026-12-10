@@ -1,4 +1,5 @@
 import io, os, re, sqlite3, secrets, uuid
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from functools import wraps
 from urllib.parse import urlencode
@@ -36,7 +37,7 @@ def init():
     db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student');
     CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);''')
     columns={row['name'] for row in db().execute('PRAGMA table_info(orders)')}
-    for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0')]:
+    for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0'), ('payment_method', "TEXT NOT NULL DEFAULT 'UPI'"), ('cash_accepted', 'INTEGER NOT NULL DEFAULT 0'), ('payment_verified_at', 'TEXT'), ('payment_amount_paise', 'INTEGER'), ('payment_verified_by', 'INTEGER REFERENCES users(id)'), ('cash_received_paise', 'INTEGER'), ('cash_change_paise', 'INTEGER')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
@@ -44,6 +45,8 @@ def init():
         id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
         filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,selected_pages INTEGER NOT NULL,
         page_range TEXT NOT NULL DEFAULT '')''')
+    db().execute('CREATE TABLE IF NOT EXISTS app_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL)')
+    db().execute("INSERT OR IGNORE INTO app_settings(name,value) VALUES('pending_cash_order_limit','3')")
     password=os.getenv('SHOP_PASSWORD')
     if password:
         db().execute('INSERT OR IGNORE INTO users(name,email,password,role) VALUES(?,?,?,?)',('Print Shop',os.getenv('SHOP_EMAIL','shop@campus.local').lower(),generate_password_hash(password),'shop'))
@@ -56,7 +59,7 @@ def protect():
 @app.context_processor
 def context():
     if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
-    return dict(csrf=session['csrf'], states=STATES)
+    return dict(csrf=session['csrf'], states=STATES, money=money)
 
 def auth(role):
     def decorate(fn):
@@ -107,6 +110,13 @@ def price_breakdown(pages,copies,mode,binding,paper_size='A4'):
 def price(pages,copies,mode,binding,paper_size='A4'):
     return sum(price_breakdown(pages,copies,mode,binding,paper_size))
 
+def setting(name,default=None):
+    row=db().execute('SELECT value FROM app_settings WHERE name=?',(name,)).fetchone()
+    return row['value'] if row else default
+
+def money(paise):
+    return f'{paise//100}.{paise%100:02d}'
+
 def selected_page_count(page_range,pages):
     page_range=page_range.strip()
     if not page_range or page_range.lower()=='all': return pages, ''
@@ -123,6 +133,7 @@ def selected_page_count(page_range,pages):
 
 def order_options(form):
     mode=form.get('mode'); binding=form.get('binding'); paper_size=form.get('paper_size','A4'); sidedness=form.get('sidedness','single')
+    payment_method=form.get('payment_method','UPI')
     try: copies=int(form.get('copies','0'))
     except (TypeError,ValueError): copies=0
     instructions=form.get('instructions','').strip()
@@ -131,8 +142,9 @@ def order_options(form):
     if paper_size not in ('A4','A3'): raise ValueError('Choose A4 or A3 paper.')
     if sidedness not in ('single','double'): raise ValueError('Choose single-sided or double-sided printing.')
     if binding not in ('none','spiral'): raise ValueError('Choose valid binding options.')
+    if payment_method not in ('UPI','Cash'): raise ValueError('Choose UPI or Cash at Pickup.')
     if len(instructions)>MAX_INSTRUCTIONS_LENGTH: raise ValueError(f'Printing instructions must be {MAX_INSTRUCTIONS_LENGTH} characters or fewer.')
-    return {'copies':copies,'mode':mode,'paper_size':paper_size,'sidedness':sidedness,'binding':binding,'instructions':instructions}
+    return {'copies':copies,'mode':mode,'paper_size':paper_size,'sidedness':sidedness,'binding':binding,'instructions':instructions,'payment_method':payment_method}
 
 def validate_documents(files,ranges):
     files=[f for f in files if f and f.filename]
@@ -203,10 +215,17 @@ def create_order():
         for doc in documents:
             stored=uuid.uuid4().hex+'.pdf'; path=UPLOAD/stored; path.write_bytes(doc['data']); created.append(path)
             stored_documents.append((doc,stored))
+        db().execute('BEGIN IMMEDIATE')
+        if options['payment_method']=='Cash':
+            try: pending_limit=int(setting('pending_cash_order_limit','3'))
+            except (TypeError,ValueError): pending_limit=3
+            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Collected')",(session['uid'],)).fetchone()[0]
+            if pending>=pending_limit: raise ValueError('You have reached the limit for pending Cash at Pickup orders.')
         total_pages=sum(doc['pages'] for doc in documents)
         display_name=documents[0]['filename'] if len(documents)==1 else f"{documents[0]['filename']} + {len(documents)-1} more"
-        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise))
+        initial_status='Awaiting acceptance' if options['payment_method']=='Cash' else 'Awaiting payment'
+        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,payment_method,status)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,options['payment_method'],initial_status))
         for doc,stored in stored_documents:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
@@ -232,37 +251,89 @@ def payment(oid):
     o=order(oid)
     if o['user_id']!=session['uid']: abort(403)
     documents=documents_for([oid]).get(oid,[])
-    if request.method=='POST' and o['payment']=='Unpaid':
+    if request.method=='POST' and o['payment_method']=='UPI' and o['payment']=='Unpaid' and o['status']=='Awaiting payment':
         ref=request.form.get('reference','').strip()
         if not 6<=len(ref)<=80: flash('Enter a valid transaction reference.')
         else:
             try:
-                db().execute("UPDATE orders SET payment='Pending verification',reference=? WHERE id=? AND payment='Unpaid'",(ref,oid)); db().commit(); return redirect(url_for('student'))
+                cur=db().execute("UPDATE orders SET payment='Pending verification',reference=? WHERE id=? AND payment='Unpaid' AND payment_method='UPI' AND status='Awaiting payment'",(ref,oid))
+                if cur.rowcount!=1: db().rollback(); abort(400)
+                db().commit(); return redirect(url_for('student'))
             except sqlite3.IntegrityError: db().rollback(); flash('Reference already used.')
-    link='upi://pay?'+urlencode(dict(pa=UPI,pn='CampusPrint',am=o['total'],cu='INR',tn=f'Order {oid}')) if UPI else None
+    link='upi://pay?'+urlencode(dict(pa=UPI,pn='CampusPrint',am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if UPI and o['payment_method']=='UPI' else None
     return render_template('payment.html',o=o,documents=documents,link=link)
+
+@app.get('/orders/<int:oid>/receipt')
+@auth('student')
+def receipt(oid):
+    o=order(oid)
+    if o['user_id']!=session['uid']: abort(403)
+    if o['payment']!='Verified' or not o['payment_verified_at']: abort(403)
+    verifier=db().execute('SELECT name FROM users WHERE id=?',(o['payment_verified_by'],)).fetchone() if o['payment_verified_by'] else None
+    response=app.make_response(render_template('receipt.html',o=o,amount=money(o['payment_amount_paise'] or o['total_paise']),verifier=verifier['name'] if verifier else 'Shopkeeper'))
+    if request.args.get('download')=='1':
+        response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
+    return response
 
 @app.get('/shop')
 @auth('shop')
 def shop():
     orders=db().execute('SELECT orders.*,users.name FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id').fetchall()
-    return render_template('shop.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'))
+    cash_outstanding=db().execute("SELECT COALESCE(SUM(total_paise),0) FROM orders WHERE payment_method='Cash' AND cash_accepted=1 AND payment='Unpaid'").fetchone()[0]
+    try: pending_cash_limit=int(setting('pending_cash_order_limit','3'))
+    except (TypeError,ValueError): pending_cash_limit=3
+    return render_template('shop.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money)
+
+@app.post('/shop/settings/cash-limit')
+@auth('shop')
+def configure_cash_limit():
+    try: limit=int(request.form.get('pending_cash_limit',''))
+    except (TypeError,ValueError): limit=-1
+    if not 0<=limit<=50:
+        flash('Set the pending cash order limit between 0 and 50.')
+    else:
+        db().execute("INSERT INTO app_settings(name,value) VALUES('pending_cash_order_limit',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",(str(limit),)); db().commit()
+        flash('Pending cash order limit updated.')
+    return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/<action>')
 @auth('shop')
 def update(oid,action):
     o=order(oid)
-    if action=='verify' and o['payment']=='Pending verification': db().execute("UPDATE orders SET payment='Verified',status='Queued' WHERE id=? AND payment='Pending verification'",(oid,))
-    elif action=='reject' and o['payment']=='Pending verification': db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification'",(oid,))
-    elif action=='next' and o['payment']=='Verified' and o['status'] in STATES[:-1]: db().execute('UPDATE orders SET status=? WHERE id=? AND status=?',(STATES[STATES.index(o['status'])+1],oid,o['status']))
+    if action=='verify' and o['payment_method']=='UPI' and o['payment']=='Pending verification':
+        cur=db().execute("UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=? WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(session['uid'],oid))
+    elif action=='reject' and o['payment_method']=='UPI' and o['payment']=='Pending verification': cur=db().execute("UPDATE orders SET payment='Unpaid',reference=NULL WHERE id=? AND payment='Pending verification' AND payment_method='UPI'",(oid,))
+    elif action=='accept-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
+        cur=db().execute("UPDATE orders SET cash_accepted=1,status='Queued' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
+    elif action=='reject-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['status']=='Awaiting acceptance':
+        cur=db().execute("UPDATE orders SET status='Rejected' WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND status='Awaiting acceptance'",(oid,))
+    elif action=='settle-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['cash_accepted'] and o['status']=='Ready':
+        try:
+            tendered=Decimal(request.form.get('cash_received','').strip())
+            if not tendered.is_finite() or tendered<0 or tendered.as_tuple().exponent < -2: raise InvalidOperation
+            if tendered>Decimal('92233720368547758.07'): raise InvalidOperation
+            received_paise=int(tendered*100)
+        except (InvalidOperation,ValueError,AttributeError): abort(400)
+        if received_paise<o['total_paise']:
+            flash(f"Insufficient cash. Amount due: ₹{money(o['total_paise'])}."); return redirect(url_for('shop'))
+        cur=db().execute("UPDATE orders SET payment='Verified',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=?,cash_received_paise=?,cash_change_paise=? WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND cash_accepted=1 AND status='Ready' AND cash_received_paise IS NULL",(session['uid'],received_paise,received_paise-o['total_paise'],oid))
+        if cur.rowcount!=1: db().rollback(); abort(400)
+        flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
+    elif action=='next' and o['payment_method']=='UPI' and o['payment']=='Verified' and o['status'] in STATES[:-1]:
+        cur=db().execute('UPDATE orders SET status=? WHERE id=? AND status=? AND payment=\'Verified\'',(STATES[STATES.index(o['status'])+1],oid,o['status']))
+    elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-1]:
+        if o['status']=='Ready' and o['payment']!='Verified': abort(400)
+        if o['status']!='Ready' and o['payment']!='Unpaid': abort(400)
+        cur=db().execute("UPDATE orders SET status=? WHERE id=? AND status=? AND payment=? AND cash_accepted=1",(STATES[STATES.index(o['status'])+1],oid,o['status'],o['payment']))
     else: abort(400)
+    if cur.rowcount!=1: db().rollback(); abort(400)
     db().commit(); return redirect(url_for('shop'))
 
 @app.get('/shop/<int:oid>/pdf')
 @auth('shop')
 def pdf(oid):
     o=order(oid)
-    if o['payment']!='Verified': abort(403)
+    if not (o['payment']=='Verified' or (o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES)): abort(403)
     docs=documents_for([oid]).get(oid,[])
     selected=docs[0] if docs else {'stored':o['stored'],'filename':o['filename']}
     return send_from_directory(UPLOAD,selected['stored'],as_attachment=True,download_name=selected['filename'],mimetype='application/pdf')
@@ -271,7 +342,7 @@ def pdf(oid):
 @auth('shop')
 def pdf_document(oid,document_id):
     o=order(oid)
-    if o['payment']!='Verified': abort(403)
+    if not (o['payment']=='Verified' or (o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES)): abort(403)
     doc=db().execute('SELECT * FROM order_documents WHERE id=? AND order_id=?',(document_id,oid)).fetchone()
     if not doc: abort(404)
     return send_from_directory(UPLOAD,doc['stored'],as_attachment=True,download_name=doc['filename'],mimetype='application/pdf')
