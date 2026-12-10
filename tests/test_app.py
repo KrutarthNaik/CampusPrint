@@ -1564,6 +1564,237 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/orders/{upi_oid}/receipt").status_code, 200)
         self.assertEqual(self.client.get(f"/orders/{cash_oid}/receipt").status_code, 200)
 
+    def test_backward_compatible_users_migration_preserves_accounts_and_passwords(self):
+        legacy_dir = tempfile.TemporaryDirectory()
+        try:
+            legacy_root = Path(legacy_dir.name)
+            (legacy_root / "uploads").mkdir()
+            conn = sqlite3.connect(legacy_root / "campus.db")
+            conn.executescript(
+                """
+                CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student');
+                CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), filename TEXT NOT NULL, stored TEXT NOT NULL, pages INTEGER NOT NULL, copies INTEGER NOT NULL, mode TEXT NOT NULL, binding TEXT NOT NULL, total INTEGER NOT NULL, payment TEXT NOT NULL DEFAULT 'Unpaid', reference TEXT UNIQUE, status TEXT NOT NULL DEFAULT 'Awaiting payment', created TEXT DEFAULT CURRENT_TIMESTAMP);
+                """
+            )
+            conn.executemany(
+                "INSERT INTO users(name,email,password,role) VALUES(?,?,?,?)",
+                [
+                    ("Legacy Student", "legacy.student@example.test", generate_password_hash("legacy-student-pw"), "student"),
+                    ("Legacy Shop", "legacy.shop@example.test", generate_password_hash("legacy-shop-pw"), "shop"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(campusprint, "ROOT", legacy_root), patch.object(campusprint, "UPLOAD", legacy_root / "uploads"):
+                with campusprint.app.app_context():
+                    campusprint.init()
+                    rows = campusprint.db().execute("SELECT email,role,status,created FROM users ORDER BY id").fetchall()
+                self.assertEqual([(r["email"], r["role"], r["status"]) for r in rows], [
+                    ("legacy.student@example.test", "student", "active"),
+                    ("legacy.shop@example.test", "shop", "active"),
+                ])
+                self.assertTrue(all(r["created"] for r in rows))
+                legacy_client = campusprint.app.test_client()
+                legacy_client.get("/login")
+                with legacy_client.session_transaction() as sess:
+                    csrf = sess["csrf"]
+                resp = legacy_client.post("/login", data={"email": "legacy.student@example.test", "password": "legacy-student-pw", "csrf": csrf}, follow_redirects=False)
+                self.assertEqual(resp.status_code, 302)
+                self.assertTrue(resp.headers["Location"].endswith("/student"))
+        finally:
+            legacy_dir.cleanup()
+
+    def test_bootstrap_admin_and_no_public_admin_registration(self):
+        # Missing admin credentials must fail cleanly rather than falling back to hardcoded defaults
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "", "ADMIN_PASSWORD": ""}, clear=False):
+            missing = runner.invoke(args=["bootstrap-admin"])
+            self.assertNotEqual(missing.exit_code, 0)
+
+        # Public registration is strictly student-only and rejects escalation attempts
+        resp = self.post("/register", name="Escalator", email="esc@example.test", password="password-1234", role="admin")
+        self.assertEqual(resp.status_code, 403)
+        resp = self.post("/register", name="Escalator Shop", email="esc2@example.test", password="password-1234", role="shop")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(self.client.get("/register/admin").status_code, 403)
+        self.assertEqual(self.post("/register/admin", name="Admin", email="bad@example.test", password="password-1234").status_code, 403)
+
+        # Bootstrap admin via environment variables
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1", "ADMIN_NAME": "Root Admin"}, clear=False):
+            created = runner.invoke(args=["bootstrap-admin"])
+            self.assertEqual(created.exit_code, 0, created.output)
+            self.assertEqual(json.loads(created.output)["action"], "created")
+        # Idempotent re-run preserves existing password when --reset-password is not set
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "DifferentPassword2"}, clear=False):
+            preserved = runner.invoke(args=["bootstrap-admin"])
+            self.assertEqual(preserved.exit_code, 0, preserved.output)
+            self.assertEqual(json.loads(preserved.output)["action"], "preserved")
+
+        # Cannot overwrite/escalate existing student email to admin
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "other@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            conflict = runner.invoke(args=["bootstrap-admin"])
+            self.assertNotEqual(conflict.exit_code, 0)
+
+        # Original password still logs in and redirects to /admin
+        self.client.get("/login")
+        with self.client.session_transaction() as sess:
+            csrf = sess["csrf"]
+        login_resp = self.client.post("/login", data={"email": "admin@example.test", "password": "AdminStrongPassword1", "csrf": csrf}, follow_redirects=False)
+        self.assertEqual(login_resp.status_code, 302)
+        self.assertTrue(login_resp.headers["Location"].endswith("/admin"))
+        home_redirect = self.client.get("/", follow_redirects=False)
+        self.assertEqual(home_redirect.status_code, 302)
+        self.assertTrue(home_redirect.headers["Location"].endswith("/admin"))
+        self.assertIn(b"Account &amp; Role Control", self.client.get("/admin").data)
+
+    def test_role_aware_login_and_strict_three_role_isolation(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        # Wrong explicit role selector / endpoint must be rejected without logging in
+        self.assertEqual(self.post("/login/admin", email="other@example.test", password="other-password").status_code, 403)
+        self.assertEqual(self.post("/login", email="shop@example.test", password="shop-password", role="student").status_code, 403)
+
+        # Anonymous access blocked across all protected dashboards
+        for path in ("/student", "/shop", "/admin", "/queue/status"):
+            r = self.client.get(path, follow_redirects=False)
+            self.assertEqual(r.status_code, 302)
+            self.assertTrue(r.headers["Location"].endswith("/login"))
+
+        # Student submits an order so we can verify admin cannot access student/shop print documents
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.client.get("/", follow_redirects=False).headers["Location"].endswith("/student"), True)
+        self.create_order()
+        self.assertEqual(self.client.get("/shop").status_code, 403)
+        self.assertEqual(self.client.get("/admin").status_code, 403)
+        self.assertEqual(self.post("/admin/shopkeepers", name="Blocked", email="x@example.test", password="password-123").status_code, 403)
+
+        # Shopkeeper cannot access student or admin routes
+        self.login("shop@example.test", "shop-password")
+        self.assertTrue(self.client.get("/", follow_redirects=False).headers["Location"].endswith("/shop"))
+        self.assertEqual(self.client.get("/student").status_code, 403)
+        self.assertEqual(self.client.get("/admin").status_code, 403)
+        self.assertEqual(self.post("/admin/users/1/approve").status_code, 403)
+
+        # Admin cannot access student print desk, shop dashboard, queue status, or shop PDF downloads
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.assertEqual(self.client.get("/student").status_code, 403)
+        self.assertEqual(self.client.get("/shop").status_code, 403)
+        self.assertEqual(self.client.get("/queue/status").status_code, 403)
+        self.assertEqual(self.client.get("/shop/1/pdf").status_code, 403)
+
+        # Logout requires valid CSRF and clears session
+        self.assertEqual(self.client.post("/logout", data={"csrf": "bad-token"}).status_code, 400)
+        self.post("/logout")
+        self.assertEqual(self.client.get("/admin", follow_redirects=False).status_code, 302)
+
+    def test_admin_creates_and_approves_shopkeepers(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        # Pending shopkeeper application cannot log in until approved by admin
+        req_resp = self.post("/register/shopkeeper", name="North Gate Print", email="north.shop@example.test", password="ShopPassword123")
+        self.assertIn(b"administrator must approve", req_resp.data)
+        blocked_login = self.post("/login", email="north.shop@example.test", password="ShopPassword123")
+        self.assertEqual(blocked_login.status_code, 403)
+        self.assertIn(b"pending administrator approval", blocked_login.data)
+
+        # Admin logs in, creates a direct active shopkeeper, and approves the pending request
+        self.login("admin@example.test", "AdminStrongPassword1")
+        created_resp = self.post("/admin/shopkeepers", name="South Wing Print", email="south.shop@example.test", password="SouthPassword123")
+        self.assertIn(b"Shopkeeper account created", created_resp.data)
+
+        with campusprint.app.app_context():
+            pending_id = campusprint.db().execute("SELECT id FROM users WHERE email='north.shop@example.test'").fetchone()["id"]
+        approved_resp = self.post(f"/admin/users/{pending_id}/approve")
+        self.assertIn(b"Approved shopkeeper account", approved_resp.data)
+
+        # Both shopkeepers can now sign in to /shop
+        self.assertIn(b"Print queue", self.login("south.shop@example.test", "SouthPassword123").data)
+        self.assertIn(b"Print queue", self.login("north.shop@example.test", "ShopPassword123").data)
+
+    def test_suspended_account_rejects_login_and_invalidates_active_session(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        # Student logs in using an isolated client session
+        student_client = campusprint.app.test_client()
+        student_client.get("/login")
+        with student_client.session_transaction() as sess:
+            s_csrf = sess["csrf"]
+        student_client.post("/login", data={"email": "other@example.test", "password": "other-password", "csrf": s_csrf}, follow_redirects=False)
+        self.assertEqual(student_client.get("/student").status_code, 200)
+
+        with campusprint.app.app_context():
+            student_uid = campusprint.db().execute("SELECT id FROM users WHERE email='other@example.test'").fetchone()["id"]
+            admin_uid = campusprint.db().execute("SELECT id FROM users WHERE email='admin@example.test'").fetchone()["id"]
+
+        # Admin suspends the student; admin cannot suspend themselves
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.assertEqual(self.post(f"/admin/users/{admin_uid}/status", action="suspend", reason="self").status_code, 400)
+        suspend_resp = self.post(f"/admin/users/{student_uid}/status", action="suspend", reason="Policy violation")
+        self.assertIn(b"Suspended account other@example.test", suspend_resp.data)
+
+        # Student's previously active session is invalidated on the very next request
+        next_get = student_client.get("/student", follow_redirects=False)
+        self.assertEqual(next_get.status_code, 302)
+        self.assertTrue(next_get.headers["Location"].endswith("/login"))
+        with student_client.session_transaction() as sess:
+            self.assertNotIn("uid", sess)
+
+        # Suspended user cannot log back in until reactivated
+        rejected = self.post("/login", email="other@example.test", password="other-password")
+        self.assertEqual(rejected.status_code, 403)
+        self.assertIn(b"suspended", rejected.data)
+
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.post(f"/admin/users/{student_uid}/status", action="activate")
+        self.assertIn(b"Your print desk", self.login("other@example.test", "other-password").data)
+
+    def test_idempotent_demo_account_setup_command(self):
+        runner = campusprint.app.test_cli_runner()
+        env = {
+            "DEMO_STUDENT_EMAIL": "demo.student@example.test",
+            "DEMO_STUDENT_PASSWORD": "",
+            "DEMO_SHOP_EMAIL": "shop@example.test",
+            "DEMO_SHOP_PASSWORD": "",
+            "DEMO_ADMIN_EMAIL": "demo.admin@example.test",
+            "DEMO_ADMIN_PASSWORD": "",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            first = runner.invoke(args=["setup-demo-accounts"])
+            self.assertEqual(first.exit_code, 0, first.output)
+            data1 = json.loads(first.output)
+            by_role = {item["role"]: item for item in data1["accounts"]}
+            self.assertTrue(by_role["STUDENT"]["created"])
+            self.assertEqual(by_role["STUDENT"]["password_source"], "generated_temporary")
+            self.assertTrue(by_role["ADMIN"]["created"])
+            self.assertEqual(by_role["ADMIN"]["password_source"], "generated_temporary")
+            # Pre-existing shop@example.test password from setUp must be preserved
+            self.assertFalse(by_role["SHOPKEEPER"]["created"])
+            self.assertEqual(by_role["SHOPKEEPER"]["password_source"], "existing_preserved")
+
+            # Re-run must be strictly idempotent without regenerating passwords
+            second = runner.invoke(args=["setup-demo-accounts"])
+            self.assertEqual(second.exit_code, 0, second.output)
+            data2 = json.loads(second.output)
+            self.assertTrue(all(not item["created"] for item in data2["accounts"]))
+            self.assertTrue(all(item["password_source"] == "existing_preserved" for item in data2["accounts"]))
+
+        # Verify generated temporary passwords and preserved shop password all sign into their respective dashboards
+        self.assertIn(b"Your print desk", self.login("demo.student@example.test", by_role["STUDENT"]["temporary_password"]).data)
+        self.assertIn(b"Print queue", self.login("shop@example.test", "shop-password").data)
+        self.assertIn(b"Account &amp; Role Control", self.login("demo.admin@example.test", by_role["ADMIN"]["temporary_password"]).data)
+
+        # Disabled in production
+        with patch.object(campusprint, "IS_PRODUCTION", True):
+            prod = runner.invoke(args=["setup-demo-accounts"])
+            self.assertNotEqual(prod.exit_code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

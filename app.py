@@ -58,8 +58,13 @@ def close(_):
     if 'db' in g: g.db.close()
 
 def init():
-    db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student');
+    db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student',status TEXT NOT NULL DEFAULT 'active',created TEXT DEFAULT CURRENT_TIMESTAMP,approved_by INTEGER REFERENCES users(id),approved_at TEXT,suspended_reason TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);''')
+    user_columns={row['name'] for row in db().execute('PRAGMA table_info(users)')}
+    for name, definition in [('status',"TEXT NOT NULL DEFAULT 'active'"), ('created',"TEXT NOT NULL DEFAULT ''"), ('approved_by','INTEGER REFERENCES users(id)'), ('approved_at','TEXT'), ('suspended_reason',"TEXT NOT NULL DEFAULT ''")]:
+        if name not in user_columns: db().execute(f'ALTER TABLE users ADD COLUMN {name} {definition}')
+    db().execute("UPDATE users SET status='active' WHERE status IS NULL OR status=''")
+    db().execute("UPDATE users SET created=CURRENT_TIMESTAMP WHERE created IS NULL OR created=''")
     columns={row['name'] for row in db().execute('PRAGMA table_info(orders)')}
     for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0'), ('payment_method', "TEXT NOT NULL DEFAULT 'UPI'"), ('cash_accepted', 'INTEGER NOT NULL DEFAULT 0'), ('payment_verified_at', 'TEXT'), ('payment_amount_paise', 'INTEGER'), ('payment_verified_by', 'INTEGER REFERENCES users(id)'), ('cash_received_paise', 'INTEGER'), ('cash_change_paise', 'INTEGER')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
@@ -99,6 +104,11 @@ def init():
         old_status TEXT,new_status TEXT,old_payment TEXT,new_payment TEXT,amount_paise INTEGER,
         details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_order_audit_order_id ON order_audit_logs(order_id,id)')
+    db().execute('''CREATE TABLE IF NOT EXISTS account_audit_logs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,actor_role TEXT NOT NULL,action TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_account_audit_created ON account_audit_logs(id DESC)')
     db().execute('''CREATE TABLE IF NOT EXISTS rate_limits(
         id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,actor TEXT NOT NULL,ts INTEGER NOT NULL)''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup ON rate_limits(scope,actor,ts)')
@@ -123,10 +133,45 @@ def init():
         db().execute('INSERT OR IGNORE INTO users(name,email,password,role) VALUES(?,?,?,?)',('Print Shop',os.getenv('SHOP_EMAIL','shop@campus.local').lower(),generate_password_hash(password),'shop'))
     db().commit()
 
+def normalize_role(raw):
+    value=(raw or '').strip().lower()
+    return {'student':'student','shop':'shop','shopkeeper':'shop','admin':'admin','administrator':'admin'}.get(value)
+
+def role_label(role):
+    return {'student':'STUDENT','shop':'SHOPKEEPER','admin':'ADMIN'}.get(role,(role or 'UNKNOWN').upper())
+
+def dashboard_endpoint(role):
+    if role=='admin': return 'admin_dashboard'
+    if role=='shop': return 'shop'
+    return 'student'
+
+def valid_user_fields(name,email,password):
+    valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
+    valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
+    valid_pw=8<=len(password)<=128
+    return valid_name and valid_email and valid_pw
+
+def log_account_audit(target_user_id,action,details='',actor_id=None,actor_role=None):
+    if actor_id is None and has_request_context():
+        actor_id=session.get('uid')
+    if actor_role is None:
+        actor_role=(session.get('role') if has_request_context() else None) or 'system'
+    db().execute('INSERT INTO account_audit_logs(target_user_id,actor_id,actor_role,action,details) VALUES(?,?,?,?,?)',(target_user_id,actor_id,actor_role,action,(details or '')[:250]))
+
 @app.before_request
 def protect():
     if request.endpoint=='razorpay_webhook': return
     if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))): abort(400)
+    if session.get('uid') and request.endpoint not in ('static','health','healthz'):
+        u=db().execute('SELECT id,name,role,status FROM users WHERE id=?',(session['uid'],)).fetchone()
+        if not u or u['status']!='active':
+            status=u['status'] if u else 'missing'
+            session.clear()
+            if status=='suspended': flash('Your account has been suspended. Contact an administrator.')
+            elif status=='pending_approval': flash('Your shopkeeper account is awaiting administrator approval.')
+            return redirect(url_for('login'))
+        session['name']=u['name']
+        session['role']=u['role']
 
 @app.after_request
 def security_headers(response):
@@ -142,7 +187,7 @@ def security_headers(response):
 @app.context_processor
 def context():
     if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
-    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status)
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label)
 
 def client_actor():
     return request.remote_addr or 'local'
@@ -172,45 +217,78 @@ def log_order_audit(order_id,event_type,old_status=None,new_status=None,old_paym
     db().execute('''INSERT INTO order_audit_logs(order_id,actor_id,actor_role,event_type,old_status,new_status,old_payment,new_payment,amount_paise,details)
         VALUES(?,?,?,?,?,?,?,?,?,?)''',(order_id,actor_id,actor_role,event_type,old_status,new_status,old_payment,new_payment,amount_paise,(details or '')[:250]))
 
-def auth(role):
+def auth(*roles):
+    allowed=set(roles)
     def decorate(fn):
         @wraps(fn)
         def wrapped(*a,**kw):
             uid=session.get('uid')
             if not uid: return redirect(url_for('login'))
-            u=db().execute('SELECT id,name,role FROM users WHERE id=?',(uid,)).fetchone()
-            if not u:
+            u=db().execute('SELECT id,name,role,status FROM users WHERE id=?',(uid,)).fetchone()
+            if not u or u['status']!='active':
+                status=u['status'] if u else 'missing'
                 session.clear()
+                if status=='suspended': flash('Your account has been suspended. Contact an administrator.')
+                elif status=='pending_approval': flash('Your shopkeeper account is awaiting administrator approval.')
                 return redirect(url_for('login'))
             session['name']=u['name']
-            if u['role']!=role: abort(403)
+            session['role']=u['role']
+            if u['role'] not in allowed: abort(403)
             return fn(*a,**kw)
         return wrapped
     return decorate
 
 @app.route('/')
 def home():
-    if session.get('uid'): return redirect(url_for('shop' if session['role']=='shop' else 'student'))
-    return render_template('auth.html',register=False)
+    if session.get('uid'): return redirect(url_for(dashboard_endpoint(session.get('role'))))
+    return render_template('auth.html',register=False,shop_register=False,selected_role='')
 
 @app.route('/register',methods=['GET','POST'])
 def register():
     if request.method=='POST':
+        requested_role=(request.form.get('role') or '').strip().lower()
+        if requested_role not in ('','student'): abort(403)
         name=request.form.get('name','').strip(); email=request.form.get('email','').strip().lower(); password=request.form.get('password','')
-        valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
-        valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
-        valid_pw=8<=len(password)<=128
-        if not valid_name or not valid_email or not valid_pw: flash('Enter a name (max 100 chars), valid email and password of 8–128 characters.')
+        if not valid_user_fields(name,email,password): flash('Enter a name (max 100 chars), valid email and password of 8–128 characters.')
         else:
             try:
-                db().execute('INSERT INTO users(name,email,password) VALUES(?,?,?)',(name,email,generate_password_hash(password))); db().commit()
+                cur=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,'student','active',CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password)))
+                log_account_audit(cur.lastrowid,'student_registered',email,actor_id=cur.lastrowid,actor_role='student')
+                db().commit()
                 flash('Account created. Sign in.'); return redirect(url_for('login'))
             except sqlite3.IntegrityError: flash('Email already registered.')
-    return render_template('auth.html',register=True)
+    return render_template('auth.html',register=True,shop_register=False,selected_role='student')
 
-@app.route('/login',methods=['GET','POST'])
-def login():
+@app.route('/register/shopkeeper',methods=['GET','POST'])
+def register_shopkeeper():
     if request.method=='POST':
+        requested_role=(request.form.get('role') or '').strip().lower()
+        if requested_role not in ('','shop','shopkeeper'): abort(403)
+        name=request.form.get('name','').strip(); email=request.form.get('email','').strip().lower(); password=request.form.get('password','')
+        if not valid_user_fields(name,email,password): flash('Enter a shop name (max 100 chars), valid email and password of 8–128 characters.')
+        else:
+            try:
+                cur=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,'shop','pending_approval',CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password)))
+                log_account_audit(cur.lastrowid,'shopkeeper_requested',email,actor_id=cur.lastrowid,actor_role='shop')
+                db().commit()
+                flash('Shopkeeper account request submitted. An administrator must approve your account before you can sign in.')
+                return redirect(url_for('login'))
+            except sqlite3.IntegrityError: flash('Email already registered.')
+    return render_template('auth.html',register=False,shop_register=True,selected_role='shop')
+
+@app.route('/register/admin',methods=['GET','POST'])
+def register_admin_blocked():
+    abort(403)
+
+def handle_login(route_role=None):
+    expected_role=route_role
+    if request.method=='POST':
+        form_role=(request.form.get('role') or '').strip()
+        if form_role:
+            normalized_form_role=normalize_role(form_role)
+            if not normalized_form_role: abort(400)
+            if expected_role and normalized_form_role!=expected_role: abort(403)
+            expected_role=normalized_form_role
         email=request.form.get('email','').strip().lower()
         password=request.form.get('password','')
         ip=client_actor()
@@ -220,20 +298,45 @@ def login():
             return abort_rate_limited(window,'Too many failed login attempts. Please try again later.')
         u=db().execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
         if len(password)<=128 and u and check_password_hash(u['password'],password):
+            if expected_role and u['role']!=expected_role:
+                record_rate_event('login_fail',ip,window)
+                if email: record_rate_event('login_fail',f'{ip}:{email}',window)
+                db().commit()
+                flash(f'These credentials do not belong to a {role_label(expected_role)} account.')
+                return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
+            if u['status']=='suspended':
+                flash('This account is suspended. Contact an administrator.')
+                return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
+            if u['status']!='active':
+                flash('This shopkeeper account is pending administrator approval.')
+                return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
             session.clear(); session.permanent=True
             session.update(uid=u['id'],role=u['role'],name=u['name'],csrf=secrets.token_hex(24),issued_at=int(time.time()))
-            return redirect(url_for('home'))
+            return redirect(url_for(dashboard_endpoint(u['role'])))
         if not u:
             check_password_hash(DUMMY_PASSWORD_HASH,password[:128])
         record_rate_event('login_fail',ip,window)
         if email: record_rate_event('login_fail',f'{ip}:{email}',window)
         db().commit()
         flash('Invalid credentials.')
-    return render_template('auth.html',register=False)
+    return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or '')
+
+@app.route('/login',methods=['GET','POST'])
+def login():
+    return handle_login()
+
+@app.route('/login/<role_slug>',methods=['GET','POST'])
+def login_by_role(role_slug):
+    role=normalize_role(role_slug)
+    if not role: abort(404)
+    return handle_login(role)
 
 @app.post('/logout')
 def logout():
-    session.clear(); return redirect(url_for('home'))
+    session.clear()
+    response=redirect(url_for('home'))
+    response.headers['Cache-Control']='private, no-store'
+    return response
 
 def pricing_config():
     defaults={
@@ -530,9 +633,8 @@ def render_student(pickup_data=None):
     return render_template('student.html',orders=orders,all_orders_count=len(all_orders),order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
 
 @app.get('/queue/status')
+@auth('student','shop')
 def queue_status():
-    if not session.get('uid'): return redirect(url_for('login'))
-    if session.get('role') not in ('student','shop'): abort(403)
     availability,estimates,statuses=queue_snapshot(session['uid'] if session['role']=='student' else None)
     if session['role']=='student':
         payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders WHERE user_id=?',(session['uid'],)).fetchall()}
@@ -1875,6 +1977,117 @@ def pdf_document(oid,document_id):
     response.headers['Cache-Control']='private, no-store'
     return response
 
+@app.get('/admin')
+@auth('admin')
+def admin_dashboard():
+    q=(request.args.get('q') or '').strip()
+    role_filter=normalize_role(request.args.get('role')) or ''
+    status_filter=(request.args.get('status') or '').strip().lower()
+    if status_filter not in ('','active','suspended','pending_approval'):
+        status_filter=''
+    clauses=[]; params=[]
+    if q:
+        like=f'%{q}%'
+        if q.isdigit():
+            clauses.append('(users.id=? OR LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?))')
+            params.extend([int(q),like,like])
+        else:
+            clauses.append('(LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?))')
+            params.extend([like,like])
+    if role_filter:
+        clauses.append('users.role=?'); params.append(role_filter)
+    if status_filter:
+        clauses.append('users.status=?'); params.append(status_filter)
+    where=('WHERE '+' AND '.join(clauses)) if clauses else ''
+    users_list=db().execute(f'SELECT users.*, approver.name AS approver_name FROM users LEFT JOIN users approver ON approver.id=users.approved_by {where} ORDER BY users.id DESC',params).fetchall()
+    pending_shops=db().execute("SELECT * FROM users WHERE role='shop' AND status='pending_approval' ORDER BY id ASC").fetchall()
+    summary_row=db().execute('''SELECT
+        COUNT(*) AS total_users,
+        SUM(CASE WHEN role='student' THEN 1 ELSE 0 END) AS students_count,
+        SUM(CASE WHEN role='shop' THEN 1 ELSE 0 END) AS shops_count,
+        SUM(CASE WHEN role='admin' THEN 1 ELSE 0 END) AS admins_count,
+        SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_count,
+        SUM(CASE WHEN status='suspended' THEN 1 ELSE 0 END) AS suspended_count,
+        SUM(CASE WHEN role='shop' AND status='pending_approval' THEN 1 ELSE 0 END) AS pending_shops_count
+        FROM users''').fetchone()
+    order_row=db().execute("SELECT COUNT(*) AS total_orders, SUM(CASE WHEN status IN ('Queued','Printing','Ready') THEN 1 ELSE 0 END) AS active_queue FROM orders").fetchone()
+    audit_logs=db().execute('''SELECT l.*, tu.name AS target_name, tu.email AS target_email, au.name AS actor_name, au.email AS actor_email
+        FROM account_audit_logs l
+        LEFT JOIN users tu ON tu.id=l.target_user_id
+        LEFT JOIN users au ON au.id=l.actor_id
+        ORDER BY l.id DESC LIMIT 40''').fetchall()
+    return render_template(
+        'admin.html',
+        users_list=users_list,
+        pending_shops=pending_shops,
+        summary=summary_row,
+        order_summary=order_row,
+        audit_logs=audit_logs,
+        filters={'q':q,'role':role_filter,'status':status_filter},
+        has_filters=bool(q or role_filter or status_filter),
+    )
+
+@app.post('/admin/shopkeepers')
+@auth('admin')
+def admin_create_shopkeeper():
+    name=request.form.get('name','').strip()
+    email=request.form.get('email','').strip().lower()
+    password=request.form.get('password','')
+    if not valid_user_fields(name,email,password):
+        flash('Enter a shopkeeper name (max 100 chars), valid email and password of 8–128 characters.')
+        return redirect(url_for('admin_dashboard'))
+    try:
+        cur=db().execute("INSERT INTO users(name,email,password,role,status,created,approved_by,approved_at) VALUES(?,?,?,'shop','active',CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password),session['uid']))
+        log_account_audit(cur.lastrowid,'shopkeeper_created',f'{email} created active by admin')
+        db().commit()
+        flash(f'Shopkeeper account created for {email}.')
+    except sqlite3.IntegrityError:
+        existing=db().execute('SELECT id,role,status FROM users WHERE email=?',(email,)).fetchone()
+        if existing and existing['role']=='shop' and existing['status']=='pending_approval':
+            flash('That shopkeeper email already has a pending request; approve it below.')
+        else:
+            flash('Email already registered.')
+    return redirect(url_for('admin_dashboard'))
+
+@app.post('/admin/users/<int:uid>/approve')
+@auth('admin')
+def admin_approve_shopkeeper(uid):
+    target=db().execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+    if not target: abort(404)
+    if target['role']!='shop': abort(400)
+    db().execute("UPDATE users SET status='active', approved_by=?, approved_at=CURRENT_TIMESTAMP, suspended_reason='' WHERE id=?",(session['uid'],uid))
+    log_account_audit(uid,'shopkeeper_approved',target['email'])
+    db().commit()
+    flash(f'Approved shopkeeper account {target["email"]}.')
+    return redirect(url_for('admin_dashboard'))
+
+@app.post('/admin/users/<int:uid>/status')
+@auth('admin')
+def admin_update_user_status(uid):
+    action=(request.form.get('action') or '').strip().lower()
+    reason=(request.form.get('reason') or '').strip()[:200]
+    if action not in ('suspend','activate'): abort(400)
+    target=db().execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+    if not target: abort(404)
+    if action=='suspend':
+        if uid==session['uid']: abort(400)
+        if target['role']=='admin':
+            other_admins=db().execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active' AND id!=?",(uid,)).fetchone()[0]
+            if other_admins<1: abort(400)
+        note=reason or 'Suspended by administrator'
+        db().execute("UPDATE users SET status='suspended', suspended_reason=? WHERE id=?",(note,uid))
+        log_account_audit(uid,'account_suspended',f'{target["email"]}: {note}')
+        flash(f'Suspended account {target["email"]}.')
+    else:
+        if target['role']=='shop' and not target['approved_at']:
+            db().execute("UPDATE users SET status='active', suspended_reason='', approved_by=?, approved_at=CURRENT_TIMESTAMP WHERE id=?",(session['uid'],uid))
+        else:
+            db().execute("UPDATE users SET status='active', suspended_reason='' WHERE id=?",(uid,))
+        log_account_audit(uid,'account_activated',target['email'])
+        flash(f'Activated account {target["email"]}.')
+    db().commit()
+    return redirect(url_for('admin_dashboard'))
+
 @app.get('/health')
 @app.get('/healthz')
 def health():
@@ -1909,6 +2122,64 @@ def backup_database(destination_path):
         dst.close(); src.close()
     return {'status':'ok','destination':str(dest),'bytes':dest.stat().st_size}
 
+def bootstrap_admin(reset_password=False):
+    email=(os.getenv('ADMIN_EMAIL') or '').strip().lower()
+    password=os.getenv('ADMIN_PASSWORD') or ''
+    name=(os.getenv('ADMIN_NAME') or 'CampusPrint Admin').strip() or 'CampusPrint Admin'
+    if not email or not password:
+        raise ValueError('ADMIN_EMAIL and ADMIN_PASSWORD environment variables are required.')
+    if not valid_user_fields(name,email,password):
+        raise ValueError('Invalid ADMIN_NAME, ADMIN_EMAIL, or ADMIN_PASSWORD (password must be 8-128 chars).')
+    existing=db().execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+    if existing:
+        if existing['role']!='admin':
+            raise ValueError(f'Account {email} already exists with non-admin role {existing["role"]}.')
+        if reset_password:
+            db().execute("UPDATE users SET name=?, password=?, status='active', suspended_reason='' WHERE id=?",(name,generate_password_hash(password),existing['id']))
+            log_account_audit(existing['id'],'admin_password_reset',email,actor_id=existing['id'],actor_role='cli')
+            action='password_updated'
+        else:
+            db().execute("UPDATE users SET status='active', suspended_reason='' WHERE id=?",(existing['id'],))
+            log_account_audit(existing['id'],'admin_bootstrap_verified',email,actor_id=existing['id'],actor_role='cli')
+            action='preserved'
+        db().commit()
+        return {'status':'ok','action':action,'email':email,'role':'admin'}
+    cur=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,'admin','active',CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password)))
+    log_account_audit(cur.lastrowid,'admin_bootstrapped',email,actor_id=cur.lastrowid,actor_role='cli')
+    db().commit()
+    return {'status':'ok','action':'created','email':email,'role':'admin'}
+
+def setup_demo_accounts():
+    if IS_PRODUCTION:
+        raise RuntimeError('Demo account setup is disabled in production.')
+    specs=[
+        ('student',(os.getenv('DEMO_STUDENT_NAME') or 'Demo Student').strip() or 'Demo Student',(os.getenv('DEMO_STUDENT_EMAIL') or 'student.demo@campus.local').strip().lower(),os.getenv('DEMO_STUDENT_PASSWORD') or ''),
+        ('shop',(os.getenv('DEMO_SHOP_NAME') or 'Print Shop').strip() or 'Print Shop',(os.getenv('DEMO_SHOP_EMAIL') or os.getenv('SHOP_EMAIL') or 'shop@campus.local').strip().lower(),os.getenv('DEMO_SHOP_PASSWORD') or os.getenv('SHOP_PASSWORD') or ''),
+        ('admin',(os.getenv('DEMO_ADMIN_NAME') or os.getenv('ADMIN_NAME') or 'CampusPrint Admin').strip() or 'CampusPrint Admin',(os.getenv('DEMO_ADMIN_EMAIL') or os.getenv('ADMIN_EMAIL') or 'admin@campus.local').strip().lower(),os.getenv('DEMO_ADMIN_PASSWORD') or os.getenv('ADMIN_PASSWORD') or ''),
+    ]
+    accounts=[]
+    for role,name,email,env_pw in specs:
+        if not valid_user_fields(name,email,env_pw or 'PlaceholderPass123'):
+            raise ValueError(f'Invalid demo account configuration for {role_label(role)}.')
+        if env_pw and not (8<=len(env_pw)<=128):
+            raise ValueError(f'Environment password for demo {role_label(role)} must be 8-128 characters.')
+        existing=db().execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
+        if existing:
+            if existing['role']!=role:
+                raise ValueError(f'Existing account {email} has role {existing["role"]} instead of {role}.')
+            accounts.append({'role':role_label(role),'email':email,'created':False,'status':existing['status'],'password_source':'existing_preserved'})
+            continue
+        generated_pw='' if env_pw else secrets.token_urlsafe(12)
+        password=env_pw or generated_pw
+        cur=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,?,'active',CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password),role))
+        log_account_audit(cur.lastrowid,'demo_account_created',f'{email} ({role_label(role)})',actor_id=cur.lastrowid,actor_role='cli')
+        entry={'role':role_label(role),'email':email,'created':True,'status':'active','password_source':'env' if env_pw else 'generated_temporary'}
+        if generated_pw:
+            entry['temporary_password']=generated_pw
+        accounts.append(entry)
+    db().commit()
+    return {'status':'ok','accounts':accounts}
+
 @app.cli.command('cleanup-pdfs')
 @click.option('--dry-run',is_flag=True,help='Report eligible PDFs without deleting files.')
 def cleanup_pdfs_command(dry_run):
@@ -1921,6 +2192,21 @@ def backup_db_command(destination):
     result=backup_database(destination)
     click.echo(json.dumps(result))
 
+@app.cli.command('bootstrap-admin')
+@click.option('--reset-password',is_flag=True,help='Update password if the configured admin email already exists.')
+def bootstrap_admin_command(reset_password):
+    try:
+        click.echo(json.dumps(bootstrap_admin(reset_password=reset_password)))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+@app.cli.command('setup-demo-accounts')
+def setup_demo_accounts_command():
+    try:
+        click.echo(json.dumps(setup_demo_accounts()))
+    except (RuntimeError,ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
 with app.app_context(): init()
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='cleanup-pdfs':
@@ -1930,5 +2216,20 @@ if __name__=='__main__':
     elif len(sys.argv)>2 and sys.argv[1]=='backup-db':
         with app.app_context():
             print(json.dumps(backup_database(sys.argv[2])))
+    elif len(sys.argv)>1 and sys.argv[1]=='bootstrap-admin':
+        reset='--reset-password' in sys.argv[2:]
+        with app.app_context():
+            try:
+                print(json.dumps(bootstrap_admin(reset_password=reset)))
+            except ValueError as exc:
+                print(json.dumps({'status':'error','error':str(exc)}),file=sys.stderr)
+                sys.exit(1)
+    elif len(sys.argv)>1 and sys.argv[1]=='setup-demo-accounts':
+        with app.app_context():
+            try:
+                print(json.dumps(setup_demo_accounts()))
+            except (RuntimeError,ValueError) as exc:
+                print(json.dumps({'status':'error','error':str(exc)}),file=sys.stderr)
+                sys.exit(1)
     else:
         app.run(host=os.getenv('HOST','127.0.0.1'),port=int(os.getenv('PORT','5000')))

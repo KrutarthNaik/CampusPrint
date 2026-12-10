@@ -2,7 +2,7 @@
 A local-first campus print ordering and shop operations web application built with Flask and SQLite.
 
 ## Implemented Feature Status
-- **Authentication & RBAC:** Student registration/login/logout, environment-seeded shopkeeper authentication, DB-verified role checks, Werkzeug password hashing, hardened cookies (`HttpOnly`, `SameSite=Lax`, configurable `Secure`), and SQLite-backed login/upload/pickup rate limiting.
+- **Authentication & RBAC:** Three independent roles (`STUDENT`, `SHOPKEEPER`, `ADMIN`) with student-only public registration (`/register`), admin-only shopkeeper creation/approval (`/admin`, `/register/shopkeeper` pending approval), environment-configured admin bootstrap (`bootstrap-admin`), role-aware login redirects (`/login`, `/login/student`, `/login/shopkeeper`, `/login/admin`), active/suspended account enforcement with immediate session invalidation, Werkzeug password hashing, hardened cookies (`HttpOnly`, `SameSite=Lax`, configurable `Secure`), and SQLite-backed login/upload/pickup rate limiting.
 - **PDF Upload & Print Customization:** Drag-and-drop multi-PDF upload (up to 10 PDFs, 20 MB total, 500 pages/PDF), browser-native preview, PDF header and active-script/encryption validation, B&W/color, single/double-sided, A4/A3 sizes, copies, custom page ranges, spiral binding, instructions, dynamic quote breakdown, server-authoritative pricing, and historical order price preservation.
 - **Payments & Refunds:** Cash at Pickup (acceptance/rejection, open cash limits, cash settlement & change calculation, unpaid collection guard), manual UPI deep links and reference verification, automated Razorpay UPI checkout (`POST /v1/orders`, HMAC signature + `GET /v1/payments/{id}`, `POST /webhooks/razorpay`, `POST /v1/payments/{id}/refund`), duplicate-payment protection, payment audit logs, and digital receipts. *(Note: Automated Razorpay checkout/webhooks remain disabled with `503` until `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` are set in the environment.)*
 - **Intelligent Queue & Live Tracking:** Automatic queuing after verified UPI or accepted Cash, FIFO + priority adjustment with audit log, per-order delay, printer speeds/downtime/availability controls, live `/queue/status` and `/notifications/status` polling (pausing when hidden), notification center with browser notifications, and eco-friendly double-sided paper/cost-saving recommendations.
@@ -19,7 +19,14 @@ $env:SHOP_PASSWORD="ReplaceWithYourOwnStrongPassword"
 $env:SECRET_KEY="ReplaceWithALongRandomSecret"
 .\.venv\Scripts\python.exe app.py
 ```
-Open http://127.0.0.1:5000. Register a student, and use a private window to sign into the shopkeeper account. For macOS/Linux use `python3 -m venv .venv`, `source .venv/bin/activate`, `pip install -r requirements.txt`, `export` for env vars, and `python app.py`.
+Open http://127.0.0.1:5000. Public `/register` creates `STUDENT` accounts. To bootstrap an `ADMIN` account securely or provision idempotent local demo accounts across all three roles (`STUDENT`, `SHOPKEEPER`, `ADMIN`):
+```powershell
+$env:ADMIN_EMAIL="admin@campus.local"
+$env:ADMIN_PASSWORD="ReplaceWithYourOwnStrongAdminPassword"
+.\.venv\Scripts\python.exe app.py bootstrap-admin
+.\.venv\Scripts\python.exe app.py setup-demo-accounts
+```
+(`flask --app app bootstrap-admin` and `flask --app app setup-demo-accounts` are also available; `setup-demo-accounts` is disabled when `CAMPUSPRINT_ENV=production` and generates temporary random passwords if demo password env vars are unset.) For macOS/Linux use `python3 -m venv .venv`, `source .venv/bin/activate`, `pip install -r requirements.txt`, `export` for env vars, and `python app.py`.
 
 ## Environment & Payment Gateway Configuration
 Copy `.env.example` to `.env` (never commit `.env` or actual secrets):
