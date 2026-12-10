@@ -110,7 +110,7 @@ def init():
         event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL,
         order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
         received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168')]:
+    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
         SELECT id FROM orders WHERE status IN ('Queued','Printing')
@@ -239,6 +239,7 @@ def pricing_config():
         'a4_surcharge_paise':0,
         'a3_multiplier_bps':A3_PRICE_MULTIPLIER*100,
         'spiral_binding_price_paise':SPIRAL_BINDING_PRICE_PAISE,
+        'duplex_sheet_discount_paise':0,
     }
     if not has_app_context(): return dict(defaults)
     config={}
@@ -250,6 +251,7 @@ def pricing_config():
     config['a4_surcharge_paise']=min(50000,max(0,config['a4_surcharge_paise']))
     config['a3_multiplier_bps']=min(1000,max(100,config['a3_multiplier_bps']))
     config['spiral_binding_price_paise']=min(200000,max(0,config['spiral_binding_price_paise']))
+    config['duplex_sheet_discount_paise']=min(50000,max(0,config['duplex_sheet_discount_paise']))
     return config
 
 def rate_label(paise):
@@ -258,7 +260,7 @@ def rate_label(paise):
 def multiplier_label(bps):
     return str(bps//100) if bps%100==0 else f'{bps/100:.2f}'.rstrip('0').rstrip('.')
 
-def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None):
+def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None,sidedness='single',sheets_saved=0):
     rates=rates or pricing_config()
     base_rate=rates['bw_page_price_paise'] if mode=='bw' else rates['color_page_price_paise']
     if paper_size=='A3':
@@ -266,6 +268,8 @@ def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None):
     else:
         effective_page_rate=base_rate+rates['a4_surcharge_paise']
     page_charge=pages*copies*effective_page_rate
+    if sidedness=='double' and sheets_saved>0 and rates.get('duplex_sheet_discount_paise',0)>0:
+        page_charge=max(0,page_charge-int(sheets_saved)*int(rates['duplex_sheet_discount_paise']))
     binding_charge=rates['spiral_binding_price_paise']*copies if binding=='spiral' else 0
     return page_charge,binding_charge
 
@@ -458,7 +462,8 @@ def validate_documents(files,ranges):
 def quote_order(form,files,ranges):
     options=order_options(form); documents=validate_documents(files,ranges)
     selected=sum(doc['selected_pages'] for doc in documents)
-    page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'])
+    paper=paper_requirements(documents,options['copies'])
+    page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness=options['sidedness'],sheets_saved=paper['sheets_saved'])
     total_paise=page_charge+binding_charge
     return options,documents,selected,page_charge,binding_charge,total_paise
 
@@ -475,6 +480,11 @@ def filter_student_orders(user_id,args):
     status_raw=(args.get('status') or '').strip()
     payment_method_raw=(args.get('payment_method') or '').strip()
     payment_raw=(args.get('payment') or '').strip()
+    date_from=(args.get('date_from') or '').strip()
+    date_to=(args.get('date_to') or '').strip()
+    date_re=re.compile(r'^\d{4}-\d{2}-\d{2}$')
+    if not date_re.fullmatch(date_from): date_from=''
+    if not date_re.fullmatch(date_to): date_to=''
     clauses=['orders.user_id=?']; params=[user_id]
     if q_raw:
         like=f'%{q_raw.lower()}%'
@@ -493,9 +503,13 @@ def filter_student_orders(user_id,args):
         clauses.append('orders.payment_method=?'); params.append(payment_method_raw)
     if payment_raw in ('Unpaid','Pending verification','Verified','Partially refunded','Refunded'):
         clauses.append('orders.payment=?'); params.append(payment_raw)
+    if date_from:
+        clauses.append('SUBSTR(orders.created,1,10)>=?'); params.append(date_from)
+    if date_to:
+        clauses.append('SUBSTR(orders.created,1,10)<=?'); params.append(date_to)
     where='WHERE '+' AND '.join(clauses)
     rows=db().execute(f'SELECT * FROM orders {where} ORDER BY orders.id DESC',params).fetchall()
-    filters={'q':q_raw,'status':status_raw,'payment_method':payment_method_raw,'payment':payment_raw}
+    filters={'q':q_raw,'status':status_raw,'payment_method':payment_method_raw,'payment':payment_raw,'date_from':date_from,'date_to':date_to}
     return rows,filters,any(filters.values())
 
 @app.route('/student')
@@ -578,11 +592,17 @@ def order_quote():
         _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
         options=order_options(request.form)
         paper=paper_requirements(documents,options['copies'])
-        return {'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
+        single_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='single',sheets_saved=0))
+        double_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='double',sheets_saved=paper['sheets_saved']))
+        cost_savings_paise=max(0,single_total-double_total)
+        payload={'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
                 'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],'paper_size':options['paper_size'],
                 'sidedness':options['sidedness'],'binding':options['binding'],'page_charge_paise':page_charge,
                 'binding_charge_paise':binding_charge,'total_paise':total_paise,'total':total_paise//100,
-                **paper,'recommend_double_sided':paper['sheets_saved']>0 and options['binding']!='spiral' and options['sidedness']!='double'},200
+                **paper,'recommend_double_sided':paper['sheets_saved']>0 and options['binding']!='spiral' and options['sidedness']!='double'}
+        if cost_savings_paise>0:
+            payload['cost_savings_paise']=cost_savings_paise
+        return payload,200
     except ValueError as exc: return {'error':str(exc)},400
 
 @app.post('/orders')
@@ -955,7 +975,8 @@ def reorder_order(oid):
             return redirect(url_for('student',reorder=oid))
         resolved_docs.append((doc,src_path))
     selected=sum(int(doc['selected_pages'] or doc['pages']) for doc,_ in resolved_docs)
-    page_charge,binding_charge=price_breakdown(selected,int(o['copies']),o['mode'],o['binding'],o['paper_size'])
+    paper=paper_requirements([{'selected_pages':int(doc['selected_pages'] or doc['pages'])} for doc,_ in resolved_docs],int(o['copies']))
+    page_charge,binding_charge=price_breakdown(selected,int(o['copies']),o['mode'],o['binding'],o['paper_size'],sidedness=o['sidedness'],sheets_saved=paper['sheets_saved'])
     total_paise=page_charge+binding_charge
     total=total_paise//100
     created=[]
@@ -1525,13 +1546,21 @@ def configure_pricing():
         a4_surcharge=None
     a3_bps=parse_decimal('a3_multiplier',100,1000)
     spiral=parse_decimal('spiral_binding_price',0,200000)
-    if None in (bw,color,a4_surcharge,a3_bps,spiral):
+    duplex_raw=request.form.get('duplex_discount','0').strip() or '0'
+    try:
+        duplex_dec=Decimal(duplex_raw)
+        if not duplex_dec.is_finite() or duplex_dec.as_tuple().exponent < -2: raise InvalidOperation
+        duplex_discount=int(duplex_dec*100)
+        if not 0<=duplex_discount<=50000: duplex_discount=None
+    except (InvalidOperation,ValueError,AttributeError):
+        duplex_discount=None
+    if None in (bw,color,a4_surcharge,a3_bps,spiral,duplex_discount):
         flash('Enter valid positive prices and an A3 multiplier between 1.00 and 10.00.')
     else:
         for name,value in [
             ('bw_page_price_paise',bw),('color_page_price_paise',color),
             ('a4_surcharge_paise',a4_surcharge),('a3_multiplier_bps',a3_bps),
-            ('spiral_binding_price_paise',spiral),
+            ('spiral_binding_price_paise',spiral),('duplex_sheet_discount_paise',duplex_discount),
         ]:
             db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
         db().commit(); flash('Pricing updated for new orders. Existing orders keep their original prices.')

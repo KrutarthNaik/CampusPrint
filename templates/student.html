@@ -57,6 +57,18 @@
           <option value="Cash" {% if filters.payment_method=='Cash' %}selected{% endif %}>Cash</option>
         </select>
       </label>
+      <label>Payment status
+        <select name="payment">
+          <option value="">All payment states</option>
+          <option value="Unpaid" {% if filters.payment=='Unpaid' %}selected{% endif %}>Unpaid</option>
+          <option value="Pending verification" {% if filters.payment=='Pending verification' %}selected{% endif %}>Pending verification</option>
+          <option value="Verified" {% if filters.payment=='Verified' %}selected{% endif %}>Verified</option>
+          <option value="Partially refunded" {% if filters.payment=='Partially refunded' %}selected{% endif %}>Partially refunded</option>
+          <option value="Refunded" {% if filters.payment=='Refunded' %}selected{% endif %}>Refunded</option>
+        </select>
+      </label>
+      <label>From date<input type="date" name="date_from" value="{{ filters.date_from }}"></label>
+      <label>To date<input type="date" name="date_to" value="{{ filters.date_to }}"></label>
       <div class="nav">
         <button type="submit">Filter</button>
         {% if has_filters %}<a class="button secondary" href="{{ url_for('student') }}">Reset</a>{% endif %}

@@ -164,13 +164,18 @@
       total.className = 'quote-total';
       total.textContent = `Total: ₹${formatRupees(result.total_paise)}`;
       const paper = document.createElement('p');
-      paper.textContent = `Paper estimate: ${result.single_sided_sheets} sheets single-sided or ${result.double_sided_sheets} double-sided · ${result.sheets_saved} sheets saved with double-sided printing. Savings are calculated separately within each document and for every copy.`;
+      const costNote = result.cost_savings_paise > 0
+        ? ` Saves ₹${formatRupees(result.cost_savings_paise)} at current shop rates.`
+        : '';
+      paper.textContent = `Paper estimate: ${result.single_sided_sheets} sheets single-sided or ${result.double_sided_sheets} double-sided · ${result.sheets_saved} sheets saved with double-sided printing.${costNote} Savings are calculated separately within each document and for every copy.`;
       quotePanel.append(heading, documentList, breakdown, paper, total);
       if (result.recommend_double_sided) {
         const apply = document.createElement('button');
         apply.type = 'button';
         apply.className = 'secondary';
-        apply.textContent = 'Apply double-sided recommendation';
+        apply.textContent = result.cost_savings_paise > 0
+          ? `Apply double-sided recommendation (save ₹${formatRupees(result.cost_savings_paise)})`
+          : 'Apply double-sided recommendation';
         apply.addEventListener('click', () => {
           form.querySelector('[name="sidedness"]').value = 'double';
           quoteButton.click();
@@ -194,6 +199,12 @@
       event.preventDefault();
       showError('Review the current price breakdown before confirming your order.');
       quoteButton.focus();
+      return;
+    }
+    const submitButton = form.querySelector('#confirm-order');
+    if (submitButton) {
+      submitButton.disabled = true;
+      submitButton.textContent = 'Submitting order…';
     }
   });
 })();

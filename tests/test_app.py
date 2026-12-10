@@ -1379,6 +1379,64 @@ class CampusPrintWorkflowTests(unittest.TestCase):
                 row = campusprint.db().execute("SELECT payment, status, refund_paise, gateway_refund_id FROM orders WHERE id=?", (oid,)).fetchone()
                 self.assertEqual(tuple(row), ("Refunded", "Cancelled", 800, "rfnd_rzp_1"))
 
+    def test_student_date_payment_filters_and_actual_duplex_cost_saving_quote(self):
+        self.login("shop@example.test", "shop-password")
+        self.post(
+            "/shop/settings/pricing",
+            bw_page_price="2.00",
+            color_page_price="8.00",
+            a4_surcharge="0.00",
+            a3_multiplier="2.00",
+            spiral_binding_price="30.00",
+            duplex_discount="0.50",
+        )
+
+        self.login("other@example.test", "other-password")
+        # 4 pages x 1 copy -> saves 2 sheets when double-sided -> saves 2 * 50 = 100 paise
+        quote_single = self.post(
+            "/orders/quote",
+            pdfs=[(make_pdf(4), "eco-test.pdf")],
+            copies="1",
+            mode="bw",
+            paper_size="A4",
+            sidedness="single",
+            binding="none",
+        )
+        self.assertEqual(quote_single.status_code, 200)
+        self.assertTrue(quote_single.json["recommend_double_sided"])
+        self.assertEqual(quote_single.json["cost_savings_paise"], 100)
+        self.assertEqual(quote_single.json["total_paise"], 800)
+
+        self.post(
+            "/orders",
+            pdfs=[(make_pdf(4), "eco-double.pdf")],
+            copies="1",
+            mode="bw",
+            paper_size="A4",
+            sidedness="double",
+            binding="none",
+        )
+        self.post(
+            "/orders",
+            pdfs=[(make_pdf(2), "older-unpaid.pdf")],
+            copies="1",
+            mode="bw",
+            paper_size="A4",
+            sidedness="single",
+            binding="none",
+        )
+        with campusprint.app.app_context():
+            ids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+            self.assertEqual(campusprint.db().execute("SELECT total_paise FROM orders WHERE id=?", (ids[0],)).fetchone()[0], 700)
+            campusprint.db().execute("UPDATE orders SET created='2026-01-10 10:00:00', payment='Verified', payment_verified_at='2026-01-10 10:05:00' WHERE id=?", (ids[0],))
+            campusprint.db().execute("UPDATE orders SET created='2026-02-15 10:00:00' WHERE id=?", (ids[1],))
+            campusprint.db().commit()
+
+        jan_only = self.client.get("/student?date_from=2026-01-01&date_to=2026-01-31&payment=Verified").data.decode("utf-8")
+        self.assertIn("eco-double.pdf", jan_only)
+        self.assertNotIn("older-unpaid.pdf", jan_only)
+        self.assertIn("Skip to main content", jan_only)
+
 
 if __name__ == "__main__":
     unittest.main()
