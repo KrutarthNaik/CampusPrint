@@ -143,6 +143,41 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.login("owner@example.test", "owner-password")
         self.assertEqual(self.client.get(f"/orders/{oid}/payment").status_code, 403)
 
+    def test_csrf_protects_registration_and_shop_order_changes(self):
+        response = self.client.post(
+            "/register", data={"name": "Student", "email": "csrf@example.test", "password": "student-password"}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.login("shop@example.test", "shop-password")
+        response = self.client.post(f"/shop/{oid}/verify")
+        self.assertEqual(response.status_code, 400)
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT payment,status FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row), ("Unpaid", "Awaiting payment"))
+
+    def test_payment_rejection_releases_reference_and_blocks_unverified_progress(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        response = self.post(f"/orders/{oid}/payment", reference="TXN-REJECT-1")
+        self.assertIn(b"Pending verification", response.data)
+
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post(f"/shop/{oid}/next").status_code, 400)
+        self.post(f"/shop/{oid}/reject")
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT payment,reference,status FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(tuple(row), ("Unpaid", None, "Awaiting payment"))
+
+        self.login("other@example.test", "other-password")
+        resubmitted = self.post(f"/orders/{oid}/payment", reference="TXN-REJECT-1")
+        self.assertIn(b"Pending verification", resubmitted.data)
+
     def test_initialization_is_idempotent_and_preserves_existing_rows(self):
         with campusprint.app.app_context():
             campusprint.db().execute(
