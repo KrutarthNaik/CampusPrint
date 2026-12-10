@@ -38,7 +38,7 @@ BW_PAGE_PRICE_PAISE=200
 COLOR_PAGE_PRICE_PAISE=800
 A3_PRICE_MULTIPLIER=2
 SPIRAL_BINDING_PRICE_PAISE=3000
-ROOT=Path(app.instance_path); ROOT.mkdir(mode=0o700,exist_ok=True)
+ROOT=Path(os.getenv('CAMPUSPRINT_INSTANCE_DIR') or app.instance_path); ROOT.mkdir(mode=0o700,exist_ok=True)
 UPLOAD=ROOT/'uploads'; UPLOAD.mkdir(mode=0o700,exist_ok=True)
 UPI=os.getenv('SHOP_UPI_ID','')
 STATES=['Queued','Printing','Ready','Collected']
@@ -48,6 +48,9 @@ def db():
     if 'db' not in g:
         g.db=sqlite3.connect(ROOT/'campus.db'); g.db.row_factory=sqlite3.Row
         g.db.execute('PRAGMA foreign_keys=ON')
+        g.db.execute('PRAGMA busy_timeout=5000')
+        if IS_PRODUCTION or os.getenv('SQLITE_WAL')=='1':
+            g.db.execute('PRAGMA journal_mode=WAL')
     return g.db
 
 @app.teardown_appcontext
@@ -1872,10 +1875,50 @@ def pdf_document(oid,document_id):
     response.headers['Cache-Control']='private, no-store'
     return response
 
+@app.get('/health')
+@app.get('/healthz')
+def health():
+    db_ok=False; storage_ok=False
+    try:
+        db_ok=db().execute('SELECT 1').fetchone()[0]==1
+    except Exception:
+        db_ok=False
+    try:
+        storage_ok=UPLOAD.is_dir() and os.access(UPLOAD,os.W_OK)
+    except OSError:
+        storage_ok=False
+    ok=db_ok and storage_ok
+    resp=make_response({'status':'ok' if ok else 'degraded','database':'ok' if db_ok else 'error','storage':'ok' if storage_ok else 'error'},200 if ok else 503)
+    resp.headers['Cache-Control']='no-store'
+    return resp
+
+def backup_database(destination_path):
+    dest=Path(destination_path).expanduser().resolve()
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    src_path=ROOT/'campus.db'
+    if not src_path.is_file():
+        raise FileNotFoundError(f'Database file not found at {src_path}')
+    src=sqlite3.connect(src_path)
+    dst=sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+        check=dst.execute('PRAGMA quick_check').fetchone()
+        if not check or check[0]!='ok':
+            raise RuntimeError('Backup integrity verification failed.')
+    finally:
+        dst.close(); src.close()
+    return {'status':'ok','destination':str(dest),'bytes':dest.stat().st_size}
+
 @app.cli.command('cleanup-pdfs')
 @click.option('--dry-run',is_flag=True,help='Report eligible PDFs without deleting files.')
 def cleanup_pdfs_command(dry_run):
     result=cleanup_expired_pdfs(dry_run=dry_run)
+    click.echo(json.dumps(result))
+
+@app.cli.command('backup-db')
+@click.argument('destination')
+def backup_db_command(destination):
+    result=backup_database(destination)
     click.echo(json.dumps(result))
 
 with app.app_context(): init()
@@ -1884,5 +1927,8 @@ if __name__=='__main__':
         dry='--dry-run' in sys.argv[2:]
         with app.app_context():
             print(json.dumps(cleanup_expired_pdfs(dry_run=dry)))
+    elif len(sys.argv)>2 and sys.argv[1]=='backup-db':
+        with app.app_context():
+            print(json.dumps(backup_database(sys.argv[2])))
     else:
-        app.run()
+        app.run(host=os.getenv('HOST','127.0.0.1'),port=int(os.getenv('PORT','5000')))

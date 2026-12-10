@@ -1437,6 +1437,30 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertNotIn("older-unpaid.pdf", jan_only)
         self.assertIn("Skip to main content", jan_only)
 
+    def test_health_endpoint_wsgi_entrypoint_and_online_database_backup(self):
+        health = self.client.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json, {"status": "ok", "database": "ok", "storage": "ok"})
+        self.assertEqual(health.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+
+        import wsgi
+        self.assertIs(wsgi.application, campusprint.app)
+
+        backup_path = self.root / "backups" / "campus-backup.db"
+        runner = campusprint.app.test_cli_runner()
+        result = runner.invoke(args=["backup-db", str(backup_path)])
+        self.assertEqual(result.exit_code, 0)
+        payload = json.loads(result.output)
+        self.assertEqual(payload["status"], "ok")
+        self.assertTrue(backup_path.is_file())
+        conn = sqlite3.connect(backup_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0], 2)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
