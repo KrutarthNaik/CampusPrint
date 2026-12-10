@@ -2,6 +2,8 @@ import io
 import sqlite3
 import tempfile
 import unittest
+import hashlib
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -126,9 +128,16 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         download = self.client.get(f"/shop/{oid}/pdf")
         self.assertEqual(download.status_code, 200)
         download.close()
-        for expected in ("Printing", "Ready", "Collected"):
+        for expected in ("Printing", "Ready"):
             response = self.post(f"/shop/{oid}/next")
             self.assertIn(expected.encode(), response.data)
+        token = "pickup-code-transition-123456"
+        self.login("other@example.test", "other-password")
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            self.post(f"/orders/{oid}/pickup-token")
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/pickup/lookup", code=token)
+        self.post("/shop/pickup/confirm", code=token)
         with campusprint.app.app_context():
             row = campusprint.db().execute("SELECT payment,status,reference,payment_amount_paise,payment_verified_at,payment_verified_by FROM orders WHERE id=?", (oid,)).fetchone()
             self.assertEqual(tuple(row[:4]), ("Verified", "Collected", "TXN-123456", 800))
@@ -175,7 +184,13 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertEqual(tuple(row[:5]), ("Verified", "Ready", 800, 1000, 200))
             self.assertEqual(row["payment_verified_by"], campusprint.db().execute("SELECT id FROM users WHERE email='shop@example.test'").fetchone()[0])
         self.assertEqual(self.post(f"/shop/{oid}/settle-cash", cash_received="10.00").status_code, 400)
-        self.post(f"/shop/{oid}/next")
+        token = "pickup-code-cash-123456789"
+        self.login("other@example.test", "other-password")
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            self.post(f"/orders/{oid}/pickup-token")
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/pickup/lookup", code=token)
+        self.post("/shop/pickup/confirm", code=token)
         with campusprint.app.app_context():
             self.assertEqual(campusprint.db().execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()[0], "Collected")
 
@@ -263,8 +278,19 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 400)
         with campusprint.app.app_context():
             self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM notifications").fetchone()[0], count_after_verify)
-        for _ in range(3):
+        for _ in range(2):
             self.post(f"/shop/{oid}/next")
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET status='Ready' WHERE id=?", (oid,))
+            campusprint.db().commit()
+        self.login("other@example.test", "other-password")
+        token = "pickup-code-notifications-123456"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            generated = self.post(f"/orders/{oid}/pickup-token")
+        self.assertIn(b"data:image/svg+xml;base64", generated.data)
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/pickup/lookup", code=token)
+        self.post("/shop/pickup/confirm", code=token)
 
         self.login("other@example.test", "other-password")
         status = self.client.get("/notifications/status").json
@@ -298,6 +324,86 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             response = client.post(f"/notifications/{notification_id}/read", data={"csrf": csrf})
         self.assertEqual(response.status_code, 404)
 
+    def test_secure_pickup_valid_single_use_receipt_and_digest_storage(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post(f"/orders/{oid}/payment", reference="PICKUP-VALID-1")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+        self.post(f"/shop/{oid}/next")
+        self.post(f"/shop/{oid}/next")
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET status='Ready' WHERE id=?", (oid,))
+            campusprint.db().commit()
+        token = "pickup-code-valid-1234567890"
+        self.login("other@example.test", "other-password")
+        generated = None
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            generated = self.post(f"/orders/{oid}/pickup-token")
+        self.assertIn(token.encode(), generated.data)
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT pickup_token_hash,pickup_token_expires_at FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(row["pickup_token_hash"], hashlib.sha256(token.encode()).hexdigest())
+            self.assertGreater(row["pickup_token_expires_at"], int(time.time()))
+        self.login("shop@example.test", "shop-password")
+        lookup = self.post("/shop/pickup/lookup", code=token)
+        self.assertIn(b"UPI \xc2\xb7 Verified", lookup.data)
+        result = self.post("/shop/pickup/confirm", code=token)
+        self.assertIn(b"Final payment receipt", result.data)
+        with campusprint.app.app_context():
+            row = campusprint.db().execute("SELECT status,pickup_token_hash,collected_by,collected_at FROM orders WHERE id=?", (oid,)).fetchone()
+            self.assertEqual(row["status"], "Collected")
+            self.assertIsNone(row["pickup_token_hash"])
+            self.assertEqual(row["collected_by"], 1)
+            self.assertTrue(row["collected_at"])
+        self.assertEqual(self.post("/shop/pickup/confirm", code=token).status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/lookup", code=token).status_code, 400)
+
+    def test_pickup_blocks_unpaid_expired_and_unauthorized_access(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/accept-cash")
+        self.post(f"/shop/{oid}/next")
+        self.post(f"/shop/{oid}/next")
+        token = "pickup-code-cash-unpaid-123456"
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET status='Ready',pickup_token_hash=?,pickup_token_expires_at=? WHERE id=?", (hashlib.sha256(token.encode()).hexdigest(),int(time.time())+300,oid))
+            campusprint.db().commit()
+        self.assertEqual(self.post("/shop/pickup/lookup", code=token).status_code, 400)
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.post(f"/orders/{oid}/pickup-token").status_code, 400)
+        self.post("/logout")
+        self.post("/register", name="Another", email="another@example.test", password="another-password")
+        self.login("another@example.test", "another-password")
+        self.assertEqual(self.post(f"/orders/{oid}/pickup-token").status_code, 403)
+        self.assertEqual(self.client.get("/shop/pickup").status_code, 403)
+
+    def test_pickup_regeneration_invalidates_previous_code_and_expiry_is_enforced(self):
+        self.login("other@example.test", "other-password")
+        self.create_order()
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders").fetchone()[0]
+        self.post(f"/orders/{oid}/payment", reference="PICKUP-ROTATE-1")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+        self.post(f"/shop/{oid}/next")
+        self.post(f"/shop/{oid}/next")
+        self.login("other@example.test", "other-password")
+        with patch.object(campusprint.secrets, "token_urlsafe", side_effect=["pickup-code-old-1234567890", "pickup-code-new-1234567890"]):
+            self.post(f"/orders/{oid}/pickup-token")
+            self.post(f"/orders/{oid}/pickup-token")
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post("/shop/pickup/lookup", code="pickup-code-old-1234567890").status_code, 400)
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET pickup_token_expires_at=? WHERE id=?", (int(time.time())-1, oid))
+            campusprint.db().commit()
+        self.assertEqual(self.post("/shop/pickup/lookup", code="pickup-code-new-1234567890").status_code, 400)
+
     def test_cash_delay_rejection_and_cancellation_create_notifications(self):
         self.login("other@example.test", "other-password")
         self.create_order(payment_method="Cash")
@@ -310,7 +416,13 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.post(f"/shop/{cash_id}/next")
         self.post(f"/shop/{cash_id}/next")
         self.post(f"/shop/{cash_id}/settle-cash", cash_received="8.00")
-        self.post(f"/shop/{cash_id}/next")
+        token = "pickup-code-cash-notice-12345"
+        self.login("other@example.test", "other-password")
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=token):
+            self.post(f"/orders/{cash_id}/pickup-token")
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/pickup/lookup", code=token)
+        self.post("/shop/pickup/confirm", code=token)
 
         self.login("other@example.test", "other-password")
         self.create_order(payment_method="Cash")

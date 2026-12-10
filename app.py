@@ -1,4 +1,4 @@
-import io, os, re, sqlite3, secrets, uuid, time
+import io, os, re, sqlite3, secrets, uuid, time, hashlib, base64
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from functools import wraps
@@ -39,6 +39,9 @@ def init():
     columns={row['name'] for row in db().execute('PRAGMA table_info(orders)')}
     for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0'), ('payment_method', "TEXT NOT NULL DEFAULT 'UPI'"), ('cash_accepted', 'INTEGER NOT NULL DEFAULT 0'), ('payment_verified_at', 'TEXT'), ('payment_amount_paise', 'INTEGER'), ('payment_verified_by', 'INTEGER REFERENCES users(id)'), ('cash_received_paise', 'INTEGER'), ('cash_change_paise', 'INTEGER')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
+    for name, definition in [('pickup_token_hash','TEXT'), ('pickup_token_expires_at','INTEGER'), ('pickup_token_issued_at','INTEGER'), ('collected_at','TEXT'), ('collected_by','INTEGER REFERENCES users(id)')]:
+        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
+    db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
     db().execute('''CREATE TABLE IF NOT EXISTS order_documents(
@@ -274,9 +277,12 @@ def documents_for(order_ids):
 @app.route('/student')
 @auth('student')
 def student():
+    return render_student()
+
+def render_student(pickup_data=None):
     orders=db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC',(session['uid'],)).fetchall()
     availability,estimates,statuses=queue_snapshot(session['uid'])
-    return render_template('student.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),availability=availability,queue_estimates=estimates,statuses=statuses)
+    return render_template('student.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
 
 @app.get('/queue/status')
 def queue_status():
@@ -413,7 +419,8 @@ def receipt(oid):
     if o['user_id']!=session['uid']: abort(403)
     if o['payment']!='Verified' or not o['payment_verified_at']: abort(403)
     verifier=db().execute('SELECT name FROM users WHERE id=?',(o['payment_verified_by'],)).fetchone() if o['payment_verified_by'] else None
-    response=app.make_response(render_template('receipt.html',o=o,amount=money(o['payment_amount_paise'] or o['total_paise']),verifier=verifier['name'] if verifier else 'Shopkeeper'))
+    collector=db().execute('SELECT name FROM users WHERE id=?',(o['collected_by'],)).fetchone() if o['collected_by'] else None
+    response=app.make_response(render_template('receipt.html',o=o,amount=money(o['payment_amount_paise'] or o['total_paise']),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None))
     if request.args.get('download')=='1':
         response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
     return response
@@ -430,6 +437,63 @@ def shop():
     downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
     audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
     return render_template('shop.html',orders=orders,order_documents=documents_for([o['id'] for o in orders]),revenue=sum(o['total'] for o in orders if o['payment']=='Verified'),cash_outstanding=cash_outstanding,pending_cash_limit=pending_cash_limit,money=money,queue_estimates=estimates,statuses=statuses,availability=availability,queue_config=config,downtime_minutes=downtime_minutes,audits=audits)
+
+def pickup_eligible(o):
+    return o['status']=='Ready' and (o['payment']=='Verified' and (o['payment_method']=='UPI' or o['payment_method']=='Cash' and o['cash_received_paise'] is not None))
+
+def pickup_digest(token):
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+@app.post('/orders/<int:oid>/pickup-token')
+@auth('student')
+def regenerate_pickup_token(oid):
+    o=order(oid)
+    if o['user_id']!=session['uid']: abort(403)
+    if not pickup_eligible(o): abort(400)
+    token=secrets.token_urlsafe(32); now=int(time.time()); expires=now+900
+    cur=db().execute("UPDATE orders SET pickup_token_hash=?,pickup_token_issued_at=?,pickup_token_expires_at=? WHERE id=? AND user_id=? AND status='Ready' AND payment='Verified' AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(pickup_digest(token),now,expires,oid,session['uid']))
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    db().commit()
+    return render_student({oid:{'code':token,'qr':pickup_qr_data(token),'expires':expires}})
+
+def pickup_qr_data(token):
+    import qrcode
+    from qrcode.image.svg import SvgPathImage
+    qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=6,border=4)
+    qr.add_data(token); qr.make(fit=True); image=qr.make_image(image_factory=SvgPathImage)
+    output=io.BytesIO(); image.save(output)
+    return 'data:image/svg+xml;base64,'+base64.b64encode(output.getvalue()).decode('ascii')
+
+@app.get('/shop/pickup')
+@auth('shop')
+def pickup_page():
+    return render_template('pickup.html',review=None)
+
+@app.post('/shop/pickup/lookup')
+@auth('shop')
+def pickup_lookup():
+    token=request.form.get('code','').strip()
+    if not 20<=len(token)<=100: abort(400)
+    o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
+    if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o): abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
+    return render_template('pickup.html',review=o,code=token)
+
+@app.post('/shop/pickup/confirm')
+@auth('shop')
+def pickup_confirm():
+    token=request.form.get('code','').strip()
+    if not 20<=len(token)<=100: abort(400)
+    db().execute('BEGIN IMMEDIATE')
+    o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
+    if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
+        db().rollback(); abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
+    cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND pickup_token_hash=? AND status='Ready' AND payment='Verified' AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],pickup_digest(token)))
+    if cur.rowcount!=1: db().rollback(); abort(400)
+    notify_student(o['id'],f'order-collected:{o["id"]}','Order collected',f'Order #{o["id"]} was collected.')
+    db().commit()
+    final=order(o['id']); verifier=db().execute('SELECT name FROM users WHERE id=?',(final['payment_verified_by'],)).fetchone() if final['payment_verified_by'] else None
+    collector=db().execute('SELECT name FROM users WHERE id=?',(session['uid'],)).fetchone()['name']
+    return render_template('receipt.html',o=final,amount=money(final['payment_amount_paise'] or final['total_paise']),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector,pickup_confirmed=True)
 
 @app.post('/shop/settings/cash-limit')
 @auth('shop')
@@ -526,12 +590,11 @@ def update(oid,action):
         if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'cash-payment-confirmed:{oid}','Cash payment confirmed',f'Cash payment for order #{oid} has been confirmed.')
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
-    elif action=='next' and o['payment_method']=='UPI' and o['payment']=='Verified' and o['status'] in STATES[:-1]:
+    elif action=='next' and o['payment_method']=='UPI' and o['payment']=='Verified' and o['status'] in STATES[:-2]:
         if o['status']=='Queued': ensure_print_can_start(oid)
         cur=db().execute('UPDATE orders SET status=? WHERE id=? AND status=? AND payment=\'Verified\'',(STATES[STATES.index(o['status'])+1],oid,o['status']))
-    elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-1]:
-        if o['status']=='Ready' and o['payment']!='Verified': abort(400)
-        if o['status']!='Ready' and o['payment']!='Unpaid': abort(400)
+    elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-2]:
+        if o['payment']!='Unpaid': abort(400)
         if o['status']=='Queued': ensure_print_can_start(oid)
         cur=db().execute("UPDATE orders SET status=? WHERE id=? AND status=? AND payment=? AND cash_accepted=1",(STATES[STATES.index(o['status'])+1],oid,o['status'],o['payment']))
     else: abort(400)
@@ -540,7 +603,6 @@ def update(oid,action):
         next_status=STATES[STATES.index(o['status'])+1]
         if next_status=='Printing': notify_student(oid,f'printing-started:{oid}','Printing started',f'Printing has started for order #{oid}.')
         elif next_status=='Ready': notify_student(oid,f'documents-ready:{oid}','Documents ready',f'Order #{oid} is ready for pickup.')
-        elif next_status=='Collected': notify_student(oid,f'order-collected:{oid}','Order collected',f'Order #{oid} was marked collected.')
     db().commit(); return redirect(url_for('shop'))
 
 @app.get('/shop/<int:oid>/pdf')

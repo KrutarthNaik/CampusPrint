@@ -10,6 +10,8 @@
   <p>Confirmed by shopkeeper: {{ verifier }}</p>
   {% if o.reference %}<p>UPI transaction reference: {{ o.reference }}</p>{% endif %}
   {% if o.payment_method=='Cash' %}<p>Cash received: ₹{{ money(o.cash_received_paise or 0) }}</p><p>Change returned: ₹{{ money(o.cash_change_paise or 0) }}</p>{% endif %}
-  <a href="{{ url_for('student') }}">Back to orders</a>
+  {% if o.status=='Collected' %}<p>Collection confirmed: {{ o.collected_at }}{% if collector %} · {{ collector }}{% endif %}</p>{% endif %}
+  {% if pickup_confirmed %}<p class="notice" role="status">Pickup complete. Final payment receipt</p>{% endif %}
+  <a href="{{ url_for('shop' if pickup_confirmed else 'student') }}">Back to orders</a>
 </section>
 {% endblock %}

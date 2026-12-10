@@ -1,6 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
 <p class="eyebrow">SHOP OPERATIONS</p><h1>Print queue</h1>
+<p><a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter pickup code</a></p>
 <p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
 <div class="metrics"><div class="panel">Total orders<strong>{{ orders|length }}</strong></div><div class="panel">Verified revenue<strong>₹{{ revenue }}</strong></div><div class="panel">Ready for pickup<strong>{{ orders|selectattr('status','equalto','Ready')|list|length }}</strong></div><div class="panel">Outstanding cash<strong>₹{{ money(cash_outstanding) }}</strong></div></div>
 <section class="panel narrow"><h2>Pending cash order limit</h2><form method="post" action="{{ url_for('configure_cash_limit') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Maximum open unpaid cash orders per student<input type="number" name="pending_cash_limit" min="0" max="50" value="{{ pending_cash_limit }}" required></label><button>Save limit</button><p class="muted">Set to 0 to disable new Cash at Pickup orders.</p></form></section>
@@ -24,7 +25,7 @@
     {% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}
       {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue #{{ eta.position }} · Wait {{ eta.wait_minutes }} min · Pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% endif %}
       {% if not order_documents[o.id] and (o.payment=='Verified' or o.status in states) %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
-      {% if o.status in states[:-1] and (o.status!='Ready' or o.payment=='Verified') %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
+      {% if o.status in states[:-2] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
       {% if o.status=='Queued' %}<form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary">Adjust priority</button></form><form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary">Set delay</button></form>{% endif %}
     {% endif %}
   </td>

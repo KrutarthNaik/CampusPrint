@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="panel narrow">
+  <p class="eyebrow">ORDER COLLECTION</p><h1>Scan or enter pickup code</h1>
+  <p>Codes are single use and expire after 15 minutes. Camera scanning requires browser permission; manual entry is always available.</p>
+  <button id="start-scan" type="button" class="secondary">Start QR scanner</button>
+  <p id="scan-status" class="muted" aria-live="polite">You can enter the code below.</p>
+  <video id="scan-video" playsinline hidden aria-label="Camera preview for pickup QR scanning"></video>
+  <form method="post" action="{{ url_for('pickup_lookup') }}" id="pickup-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Pickup code<input id="pickup-code" name="code" autocomplete="off" maxlength="100" required></label>
+    <button>Validate pickup code</button>
+  </form>
+  {% if review %}
+  <section class="panel" aria-live="polite"><h2>Order #{{ review.id }}</h2>
+    <p>Student: {{ review.student_name }}</p><p>Document: {{ review.filename }}</p>
+    <p>Amount: ₹{{ money(review.total_paise) }}</p><p>Payment: {{ review.payment_method }} · {{ review.payment }}</p>
+    {% if review.payment_method=='Cash' %}<p>Cash received: ₹{{ money(review.cash_received_paise) }} · Change: ₹{{ money(review.cash_change_paise or 0) }}</p>{% endif %}
+    <p>Order status: {{ review.status }}</p>
+    <form method="post" action="{{ url_for('pickup_confirm') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="code" value="{{ code }}"><button>Confirm collection</button></form>
+  </section>
+  {% endif %}
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='pickup.js') }}" defer></script>{% endblock %}
