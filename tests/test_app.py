@@ -1161,6 +1161,7 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             "payment_verified",
             "status_advanced",
             "status_advanced",
+            "pickup_pin_issued",
             "payment_refunded",
         ])
 
@@ -2060,7 +2061,7 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             spiral_binding_price="25.00",
             duplex_discount="0.00",
         )
-        self.post("/shop/settings/hours", open_time="08:00", close_time="20:00", closure_reason="")
+        self.post("/shop/settings/hours", open_time="00:00", close_time="23:59", closure_reason="")
         shop_page = self.client.get("/shop")
         self.assertIn(b"Central Library Print Hub", shop_page.data)
         self.assertIn(b"Library Annex, Floor 1", shop_page.data)
@@ -4478,6 +4479,144 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         cmp_denied = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", sort_by="best").get_json()
         self.assertFalse(cmp_denied["location_used"])
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
+
+    def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
+        # 1. Verify SW push + notificationclick handlers, version v4, & notifications.html controls
+        sw_resp = self.client.get("/sw.js")
+        sw_js = sw_resp.data.decode("utf-8")
+        sw_resp.close()
+        self.assertIn("campusprint-static-v4", sw_js)
+        self.assertIn("addEventListener('push'", sw_js)
+        self.assertIn("addEventListener('notificationclick'", sw_js)
+        self.assertIn("rawUrl.startsWith('/') && !rawUrl.startsWith('//')", sw_js)
+
+        notif_js_resp = self.client.get("/static/notifications.js")
+        notif_js = notif_js_resp.data.decode("utf-8")
+        notif_js_resp.close()
+        self.assertIn("lock_screen_body", notif_js)
+        self.assertIn("/notifications/push/subscribe", notif_js)
+        self.assertIn("/notifications/push/unsubscribe", notif_js)
+
+        # Anonymous requests blocked from push config & subscription routes
+        self.assertEqual(self.client.get("/notifications/push-config", follow_redirects=False).status_code, 302)
+        self.client.get("/login")
+        with self.client.session_transaction() as sess:
+            anon_csrf = sess["csrf"]
+        self.assertEqual(self.client.post("/notifications/push/subscribe", data={"csrf": anon_csrf, "endpoint": "https://push.example/sub1", "p256dh": "B" * 32, "auth": "A" * 16}, follow_redirects=False).status_code, 302)
+
+        # 2. Student push config never exposes VAPID_PRIVATE_KEY; validation rejects non-HTTPS / localhost endpoints
+        self.login("other@example.test", "other-password")
+        notif_page = self.client.get("/notifications")
+        self.assertEqual(notif_page.status_code, 200)
+        self.assertIn(b"enable-browser-notifications", notif_page.data)
+        self.assertIn(b"disable-push-notifications", notif_page.data)
+
+        with patch.dict(
+            os.environ,
+            {"VAPID_PUBLIC_KEY": "BPublicTestVapidKey123", "VAPID_PRIVATE_KEY": "SUPER_PRIVATE_VAPID_SECRET", "VAPID_SUBJECT": "mailto:push@campus.local"},
+            clear=False,
+        ):
+            cfg_resp = self.client.get("/notifications/push-config")
+            self.assertEqual(cfg_resp.status_code, 200)
+            cfg = cfg_resp.get_json()
+            self.assertTrue(cfg["enabled"])
+            self.assertEqual(cfg["public_key"], "BPublicTestVapidKey123")
+            self.assertNotIn("SUPER_PRIVATE_VAPID_SECRET", cfg_resp.data.decode("utf-8"))
+
+            self.assertEqual(self.post("/notifications/push/subscribe", endpoint="http://insecure.example/sub", p256dh="B" * 32, auth="A" * 16).status_code, 400)
+            self.assertEqual(self.post("/notifications/push/subscribe", endpoint="https://localhost/sub", p256dh="B" * 32, auth="A" * 16).status_code, 400)
+            self.assertEqual(self.post("/notifications/push/subscribe", endpoint="https://push.example/s1", p256dh="bad", auth="A" * 16).status_code, 400)
+
+            sub_ok = self.post("/notifications/push/subscribe", endpoint="https://fcm.googleapis.com/fcm/send/student-sub-1", p256dh="B" * 40, auth="A" * 20)
+            self.assertEqual(sub_ok.status_code, 200)
+            self.assertEqual(self.client.get("/notifications/push-config").get_json()["active_subscriptions"], 1)
+
+            # Register a 2nd expired endpoint for expired subscription pruning check
+            self.post("/notifications/push/subscribe", endpoint="https://fcm.googleapis.com/fcm/send/expired-sub-2", p256dh="C" * 40, auth="D" * 20)
+            with campusprint.app.app_context():
+                self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM push_subscriptions WHERE user_id=2 AND is_active=1").fetchone()[0], 2)
+
+            # 3. Full UPI order lifecycle triggers mocked Web Push for all 5 stages WITHOUT leaking secret PDF name, payment ref, or 6-digit PIN
+            sent_pushes = []
+
+            def fake_send_push(sub_row, payload_json, cfg_dict):
+                if "expired-sub-2" in sub_row["endpoint"]:
+                    raise campusprint.PushSubscriptionExpired("410 Gone")
+                sent_pushes.append((sub_row["endpoint"], json.loads(payload_json)))
+                return True
+
+            with patch.object(campusprint, "send_web_push_message", side_effect=fake_send_push):
+                self.create_order(payment_method="UPI")
+                with campusprint.app.app_context():
+                    oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+                self.post(f"/orders/{oid}/payment", reference="PRIVACY-SECRET-REF-99")
+
+                self.login("shop@example.test", "shop-password")
+                self.post(f"/shop/{oid}/verify")  # payment-verified + order-accepted (expired-sub-2 pruned here!)
+                self.post(f"/shop/{oid}/next")    # printing-started
+                with patch.object(campusprint.secrets, "randbelow", return_value=70912):
+                    self.post(f"/shop/{oid}/next")  # documents-ready (PIN '070912' generated)
+                with campusprint.app.app_context():
+                    # Expired subscription was cleaned up automatically; active sub remains
+                    self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM push_subscriptions WHERE user_id=2").fetchone()[0], 1)
+
+                self.post("/shop/pickup/confirm-code", pin_code="070912", order_id=str(oid))  # order-collected
+
+            tags = [p[1]["tag"] for p in sent_pushes]
+            self.assertIn(f"payment-verified:{oid}", tags)
+            self.assertIn(f"order-accepted:{oid}", tags)
+            self.assertIn(f"printing-started:{oid}", tags)
+            self.assertIn(f"documents-ready:{oid}", tags)
+            self.assertIn(f"order-collected:{oid}", tags)
+            # Duplicate notifications / dispatches avoided
+            self.assertEqual(len(tags), len(set(tags)))
+
+            # Verify ZERO 6-digit PIN, filename, or UPI ref in ALL lock-screen push payloads & click URLs stay authorized relative paths
+            for _, payload in sent_pushes:
+                raw_payload = json.dumps(payload)
+                self.assertNotIn("070912", raw_payload)
+                self.assertNotIn("lecture-notes.pdf", raw_payload)
+                self.assertNotIn("PRIVACY-SECRET-REF-99", raw_payload)
+                self.assertTrue(payload["url"].startswith("/"))
+            ready_push = next(p[1] for p in sent_pushes if p[1]["tag"] == f"documents-ready:{oid}")
+            self.assertEqual(ready_push["url"], f"/orders/{oid}/pickup")
+
+            # Authenticated student STILL sees exact 6-digit code in /notifications & /notifications/status lock_screen_body stays safe
+            self.login("other@example.test", "other-password")
+            self.assertIn(b"070912", self.client.get("/notifications").data)
+            st = self.client.get("/notifications/status").get_json()
+            for item in st["notifications"]:
+                self.assertNotIn("070912", item["lock_screen_body"])
+                self.assertNotIn("lecture-notes.pdf", item["lock_screen_body"])
+
+            # 4. Logout deactivates device subscription (stays deactivated until re-subscribed); suspension deletes subscription
+            self.post("/logout")
+            with campusprint.app.app_context():
+                self.assertEqual(campusprint.db().execute("SELECT is_active FROM push_subscriptions WHERE user_id=2").fetchone()["is_active"], 0)
+
+            self.login("other@example.test", "other-password")
+            self.post("/notifications/push/subscribe", endpoint="https://fcm.googleapis.com/fcm/send/student-sub-1", p256dh="B" * 40, auth="A" * 20)
+            runner = campusprint.app.test_cli_runner()
+            with patch.dict(os.environ, {"ADMIN_EMAIL": "admin.push@example.test", "ADMIN_PASSWORD": "AdminPushPass123!"}, clear=False):
+                self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+            self.login("admin.push@example.test", "AdminPushPass123!")
+            self.post("/admin/users/2/status", action="suspend", reason="Policy check")
+            with campusprint.app.app_context():
+                self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM push_subscriptions WHERE user_id=2").fetchone()[0], 0)
+
+        # 5. When VAPID keys are unconfigured, persistent in-app notifications still function normally
+        with patch.dict(os.environ, {"VAPID_PUBLIC_KEY": "", "VAPID_PRIVATE_KEY": "", "VAPID_SUBJECT": ""}, clear=False):
+            self.login("admin.push@example.test", "AdminPushPass123!")
+            self.post("/admin/users/2/status", action="activate")
+            self.login("other@example.test", "other-password")
+            self.assertFalse(self.client.get("/notifications/push-config").get_json()["enabled"])
+            self.create_order(payment_method="Cash")
+            with campusprint.app.app_context():
+                cash_oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+            self.login("shop@example.test", "shop-password")
+            self.post(f"/shop/{cash_oid}/accept-cash")
+            self.login("other@example.test", "other-password")
+            self.assertIn(f"Cash at Pickup order #{cash_oid} has been accepted".encode(), self.client.get("/notifications").data)
 
 
 if __name__ == "__main__":

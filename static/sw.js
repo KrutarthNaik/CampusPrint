@@ -1,5 +1,5 @@
 /* CampusPrint Service Worker — public static assets & offline fallback only. */
-const CACHE_VERSION = 'campusprint-static-v3';
+const CACHE_VERSION = 'campusprint-static-v4';
 
 const PRECACHE_ASSETS = [
   '/offline',
@@ -134,4 +134,56 @@ self.addEventListener('fetch', (event) => {
       }),
     );
   }
+});
+
+self.addEventListener('push', (event) => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch (_) {
+    payload = {};
+  }
+  const title = (typeof payload.title === 'string' && payload.title.trim()) || 'CampusPrint Update';
+  const body = (typeof payload.body === 'string' && payload.body.trim()) || 'Open CampusPrint to view your order status.';
+  const tag = (typeof payload.tag === 'string' && payload.tag.trim()) || 'campusprint-order-update';
+  const rawUrl = (typeof payload.url === 'string') ? payload.url.trim() : '/';
+  const targetUrl = (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) ? rawUrl : '/';
+
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: '/static/icons/icon-192.png',
+      badge: '/static/icons/icon-192.png',
+      tag,
+      renotify: false,
+      data: { url: targetUrl },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const rawUrl = event.notification && event.notification.data && typeof event.notification.data.url === 'string'
+    ? event.notification.data.url.trim()
+    : '/';
+  const targetUrl = (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) ? rawUrl : '/';
+
+  event.waitUntil(
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+      for (const client of windowClients) {
+        try {
+          if (new URL(client.url).origin === self.location.origin) {
+            if ('navigate' in client) client.navigate(targetUrl);
+            if ('focus' in client) return client.focus();
+          }
+        } catch (_) {
+          // Fallback to opening a new window
+        }
+      }
+      if (clients.openWindow) {
+        return clients.openWindow(targetUrl);
+      }
+      return undefined;
+    }),
+  );
 });

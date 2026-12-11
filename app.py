@@ -1,4 +1,4 @@
-import csv, hmac, io, json, math, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64, urllib.request, urllib.error
+import csv, hmac, importlib.util, io, json, math, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -203,6 +203,18 @@ def init():
         event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL,
         order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
         received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('''CREATE TABLE IF NOT EXISTS push_subscriptions(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        user_agent TEXT NOT NULL DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT NOT NULL DEFAULT '',
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id,is_active)')
     for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168'),('allow_student_registration','1'),('allow_shopkeeper_applications','1'),('max_upload_documents',str(MAX_DOCUMENTS)),('max_upload_mb','20'),('max_pdf_pages',str(MAX_PDF_PAGES)),('global_max_pdf_retention_hours','720'),('support_email','')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
@@ -416,7 +428,7 @@ def handle_bad_request(err):
     message=getattr(err,'description',None) or 'Invalid request. Check your form inputs and try again.'
     csrf_expired=bool(getattr(g,'csrf_failed',False))
     wants_json=(
-        request.path in ('/orders/quote','/orders/compare','/shop/pickup/scan-qr','/student/qr/scan','/api/locations/shops','/api/locations/search','/api/locations/reverse')
+        request.path in ('/orders/quote','/orders/compare','/shop/pickup/scan-qr','/student/qr/scan','/api/locations/shops','/api/locations/search','/api/locations/reverse','/notifications/push/subscribe','/notifications/push/unsubscribe')
         or request.path.endswith(('/gateway/order','/gateway/status'))
         or request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']
     )
@@ -438,6 +450,11 @@ def security_headers(response):
     response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
     if session.get('uid'):
         response.headers.setdefault('Cache-Control','private, no-store')
+    if has_app_context() and getattr(g,'_pending_pushes',None):
+        try:
+            flush_pending_pushes()
+        except Exception:
+            pass
     return response
 
 @app.context_processor
@@ -616,6 +633,13 @@ def login_by_role(role_slug):
 
 @app.post('/logout')
 def logout():
+    uid=session.get('uid')
+    if uid:
+        try:
+            db().execute('UPDATE push_subscriptions SET is_active=0, updated=CURRENT_TIMESTAMP WHERE user_id=?',(uid,))
+            db().commit()
+        except Exception:
+            db().rollback()
     session.clear()
     response=redirect(url_for('home'))
     response.headers['Cache-Control']='private, no-store'
@@ -1238,11 +1262,119 @@ def ensure_print_can_start(oid,now=None,shop_id=None):
             return cand
     abort(400)
 
+PUSH_SUPPORTED_PREFIXES=(
+    'order-accepted:',
+    'payment-verified:',
+    'cash-payment-confirmed:',
+    'printing-started:',
+    'documents-ready:',
+    'pickup-pin-regenerated:',
+    'order-collected:',
+)
+
+class PushSubscriptionExpired(Exception):
+    pass
+
+def webpush_config():
+    public_key=(os.getenv('VAPID_PUBLIC_KEY','') or '').strip()
+    private_key=(os.getenv('VAPID_PRIVATE_KEY','') or '').strip()
+    subject=(os.getenv('VAPID_SUBJECT','') or '').strip()
+    has_lib=importlib.util.find_spec('pywebpush') is not None
+    configured=bool(public_key and private_key and subject)
+    return {
+        'public_key':public_key,
+        'private_key':private_key,
+        'subject':subject,
+        'library_installed':has_lib,
+        'configured':configured,
+        'enabled':configured and has_lib,
+    }
+
+def safe_lock_screen_notification(oid,event_key,title=''):
+    """Return (lock_screen_body, target_url) without exposing pickup codes, filenames, or payment refs."""
+    key=(event_key or '').strip()
+    if key.startswith('order-accepted:'):
+        return f'Order #{oid} was accepted and added to the print queue.',f'/student#order-{oid}'
+    if key.startswith(('payment-verified:','cash-payment-confirmed:')):
+        return f'Payment for order #{oid} has been confirmed.',f'/orders/{oid}/receipt'
+    if key.startswith('printing-started:'):
+        return f'Printing has started for order #{oid}.',f'/student#order-{oid}'
+    if key.startswith(('documents-ready:','pickup-pin-regenerated:')):
+        return f'Order #{oid} is ready for pickup. Open CampusPrint to view your pickup verification code.',f'/orders/{oid}/pickup'
+    if key.startswith('order-collected:'):
+        return f'Collection for order #{oid} was confirmed.',f'/orders/{oid}/receipt'
+    if key.startswith('order-delayed:'):
+        return f'Order #{oid} queue estimate has been updated.',f'/student#order-{oid}'
+    return f'Order #{oid} has a new status update. Open CampusPrint to view details.',f'/student#order-{oid}'
+
+def send_web_push_message(subscription_row,payload_json,cfg):
+    try:
+        from pywebpush import webpush, WebPushException
+    except ImportError:
+        return False
+    try:
+        webpush(
+            subscription_info={
+                'endpoint':subscription_row['endpoint'],
+                'keys':{'p256dh':subscription_row['p256dh'],'auth':subscription_row['auth']},
+            },
+            data=payload_json,
+            vapid_private_key=cfg['private_key'],
+            vapid_claims={'sub':cfg['subject']},
+            ttl=3600,
+            timeout=5,
+        )
+        return True
+    except WebPushException as exc:
+        status_code=getattr(getattr(exc,'response',None),'status_code',None)
+        if status_code in (404,410):
+            raise PushSubscriptionExpired('Subscription expired') from exc
+        return False
+    except Exception:
+        return False
+
+def flush_pending_pushes():
+    pending=list(getattr(g,'_pending_pushes',[]))
+    g._pending_pushes=[]
+    if not pending:
+        return
+    cfg=webpush_config()
+    if not cfg['configured']:
+        return
+    removed=False
+    for uid,oid,event_key,title in pending:
+        subs=db().execute(
+            "SELECT ps.* FROM push_subscriptions ps JOIN users u ON u.id=ps.user_id WHERE ps.user_id=? AND ps.is_active=1 AND u.status='active'",
+            (int(uid),)
+        ).fetchall()
+        if not subs:
+            continue
+        safe_body,target_url=safe_lock_screen_notification(oid,event_key,title)
+        payload_json=json.dumps({
+            'title':title,
+            'body':safe_body,
+            'tag':event_key,
+            'url':target_url,
+            'order_id':int(oid),
+        })
+        for sub in subs:
+            try:
+                send_web_push_message(sub,payload_json,cfg)
+            except PushSubscriptionExpired:
+                db().execute('DELETE FROM push_subscriptions WHERE id=?',(sub['id'],))
+                removed=True
+    if removed:
+        db().commit()
+
 def notify_student(oid,event_key,title,message):
     row=db().execute('SELECT user_id FROM orders WHERE id=?',(oid,)).fetchone()
     if row:
-        db().execute('INSERT OR IGNORE INTO notifications(user_id,order_id,event_key,title,message) VALUES(?,?,?,?,?)',
+        cur=db().execute('INSERT OR IGNORE INTO notifications(user_id,order_id,event_key,title,message) VALUES(?,?,?,?,?)',
                      (row['user_id'],oid,event_key,title,message))
+        if cur.rowcount==1 and event_key.startswith(PUSH_SUPPORTED_PREFIXES):
+            if not hasattr(g,'_pending_pushes'):
+                g._pending_pushes=[]
+            g._pending_pushes.append((int(row['user_id']),int(oid),event_key,title))
 
 def canonical_page_ranges(pages_iterable):
     ordered=sorted(set(int(p) for p in pages_iterable))
@@ -1765,13 +1897,74 @@ def notification_status():
     except ValueError: abort(400)
     if after_id is not None and after_id<0: abort(400)
     if after_id is None:
-        rows=db().execute('SELECT id,order_id,title,message,created,read_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50',(session['uid'],)).fetchall()
+        rows=db().execute('SELECT id,order_id,event_key,title,message,created,read_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50',(session['uid'],)).fetchall()
         rows=list(reversed(rows))
     else:
-        rows=db().execute('SELECT id,order_id,title,message,created,read_at FROM notifications WHERE user_id=? AND id>? ORDER BY id LIMIT 100',(session['uid'],after_id)).fetchall()
+        rows=db().execute('SELECT id,order_id,event_key,title,message,created,read_at FROM notifications WHERE user_id=? AND id>? ORDER BY id LIMIT 100',(session['uid'],after_id)).fetchall()
     unread=db().execute('SELECT COUNT(*) FROM notifications WHERE user_id=? AND read_at IS NULL',(session['uid'],)).fetchone()[0]
+    items=[]
+    for row in rows:
+        item=dict(row)
+        safe_body,target_url=safe_lock_screen_notification(row['order_id'],row['event_key'],row['title'])
+        item['lock_screen_body']=safe_body
+        item['target_url']=target_url
+        items.append(item)
     return {'unread_count':unread,'latest_id':int(rows[-1]['id']) if rows else (after_id or 0),
-            'notifications':[dict(row) for row in rows]}
+            'notifications':items}
+
+@app.get('/notifications/push-config')
+@auth('student','shop','admin')
+def notification_push_config():
+    cfg=webpush_config()
+    active_count=db().execute('SELECT COUNT(*) FROM push_subscriptions WHERE user_id=? AND is_active=1',(session['uid'],)).fetchone()[0]
+    return {
+        'enabled':cfg['configured'],
+        'delivery_ready':cfg['enabled'],
+        'library_installed':cfg['library_installed'],
+        'public_key':cfg['public_key'] if cfg['configured'] else '',
+        'active_subscriptions':int(active_count),
+    },200
+
+def _valid_push_endpoint(endpoint):
+    val=(endpoint or '').strip()
+    if not val or len(val)>1024 or any(ch.isspace() or ord(ch)<32 for ch in val):
+        return ''
+    if not val.startswith('https://'):
+        return ''
+    host=val[8:].split('/',1)[0].split(':',1)[0].lower()
+    if host in ('localhost','127.0.0.1','::1','[::1]','0.0.0.0'):
+        return ''
+    return val
+
+@app.post('/notifications/push/subscribe')
+@auth('student','shop','admin')
+def push_subscribe():
+    endpoint=_valid_push_endpoint(request.form.get('endpoint',''))
+    p256dh=(request.form.get('p256dh','') or '').strip()
+    auth_key=(request.form.get('auth','') or '').strip()
+    if not endpoint:
+        return {'error':'Valid HTTPS push endpoint is required.'},400
+    if not re.fullmatch(r'^[A-Za-z0-9_-]{16,256}=*$',p256dh) or not re.fullmatch(r'^[A-Za-z0-9_-]{8,128}=*$',auth_key):
+        return {'error':'Invalid Web Push encryption keys.'},400
+    ua=(request.headers.get('User-Agent') or '')[:200]
+    db().execute('''INSERT INTO push_subscriptions(user_id,endpoint,p256dh,auth,user_agent,is_active,last_error,updated)
+        VALUES(?,?,?,?,?,1,'',CURRENT_TIMESTAMP)
+        ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,p256dh=excluded.p256dh,auth=excluded.auth,
+        user_agent=excluded.user_agent,is_active=1,last_error='',updated=CURRENT_TIMESTAMP''',
+        (session['uid'],endpoint,p256dh,auth_key,ua))
+    db().commit()
+    return {'status':'subscribed','active':True},200
+
+@app.post('/notifications/push/unsubscribe')
+@auth('student','shop','admin')
+def push_unsubscribe():
+    endpoint=(request.form.get('endpoint') or '').strip()
+    if endpoint:
+        db().execute('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?',(session['uid'],endpoint))
+    else:
+        db().execute('DELETE FROM push_subscriptions WHERE user_id=?',(session['uid'],))
+    db().commit()
+    return {'status':'unsubscribed','active':False},200
 
 @app.post('/notifications/<int:notification_id>/read')
 @auth('student')
@@ -4924,6 +5117,7 @@ def admin_update_user_status(uid):
             if other_admins<1: abort(400)
         note=reason or 'Suspended by administrator'
         db().execute("UPDATE users SET status='suspended', suspended_reason=? WHERE id=?",(note,uid))
+        db().execute('DELETE FROM push_subscriptions WHERE user_id=?',(uid,))
         log_account_audit(uid,'account_suspended',f'{target["email"]}: {note}')
         flash(f'Suspended account {target["email"]}.')
     else:
@@ -4962,6 +5156,7 @@ def admin_process_deletion_request(uid):
     for row in student_orders:
         purge_order_pdfs(row['id'],reason='Student account deleted',actor_id=session['uid'],actor_role='admin')
     anonymized_email=f'deleted-{uid}-{secrets.token_hex(4)}@deleted.campus.local'
+    db().execute('DELETE FROM push_subscriptions WHERE user_id=?',(uid,))
     db().execute("UPDATE users SET name='Deleted Student', email=?, password=?, college='', department='', roll_number='', status='deleted', deletion_status='approved', deletion_decided_at=CURRENT_TIMESTAMP, deletion_decision_note=? WHERE id=?",(anonymized_email,generate_password_hash(secrets.token_urlsafe(32)),note or 'Approved and anonymized',uid))
     log_account_audit(uid,'account_deletion_approved',f'Anonymized user #{uid}')
     db().commit()

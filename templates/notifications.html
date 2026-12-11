@@ -2,7 +2,14 @@
 {% block content %}
 <p class="eyebrow">ORDER UPDATES</p>
 <h1>Notifications</h1>
-<div class="split"><p>{{ unread_count }} unread notification{{ '' if unread_count==1 else 's' }}</p><button id="enable-browser-notifications" type="button" class="secondary">Enable browser notifications</button></div>
+<div class="split" id="push-controls" data-csrf="{{ csrf }}">
+  <p>{{ unread_count }} unread notification{{ '' if unread_count==1 else 's' }}</p>
+  <div class="nav">
+    <button id="enable-browser-notifications" type="button" class="secondary">Enable device notifications</button>
+    <button id="disable-push-notifications" type="button" class="secondary" hidden>Disable device notifications</button>
+  </div>
+</div>
+<p id="push-status-note" class="muted" aria-live="polite">In-app notifications stay enabled automatically. Device push notifications require explicit permission.</p>
 {% if unread_count %}<form method="post" action="{{ url_for('mark_all_notifications_read') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark all as read</button></form>{% endif %}
 <section class="panel" aria-label="Notification history">
   {% for item in notifications %}
