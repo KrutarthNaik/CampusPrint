@@ -128,11 +128,14 @@
 
   quoteButton.addEventListener('click', async () => {
     showError('');
+    const maxDocs = Math.max(1, Number(form.dataset.maxDocs || 10));
+    const maxMb = Math.max(1, Number(form.dataset.maxMb || 20));
+    const maxBytes = maxMb * 1024 * 1024;
     const totalBytes = files.reduce((sum, item) => sum + item.file.size, 0);
     if (!files.length) return showError('Choose at least one PDF document.');
-    if (files.length > 10) return showError('Choose no more than 10 PDF documents per order.');
-    if (files.some((item) => item.file.size > 20 * 1024 * 1024) || totalBytes > 20 * 1024 * 1024) {
-      return showError('PDF documents must fit within the 20 MB upload limit.');
+    if (files.length > maxDocs) return showError(`Choose no more than ${maxDocs} PDF documents per order.`);
+    if (files.some((item) => item.file.size > maxBytes) || totalBytes > maxBytes) {
+      return showError(`PDF documents must fit within the ${maxMb} MB upload limit.`);
     }
     quoteButton.disabled = true;
     quoteButton.textContent = 'Checking documents…';
@@ -142,7 +145,7 @@
         body: new FormData(form),
         headers: { Accept: 'application/json' },
       });
-      if (response.status === 413) throw new Error('The combined PDF upload is too large. Keep the total below 20 MB.');
+      if (response.status === 413) throw new Error(`The combined PDF upload is too large. Keep the total below ${maxMb} MB.`);
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not calculate the order price.');
       const formatRupees = (paise) => (paise / 100).toLocaleString('en-IN', {

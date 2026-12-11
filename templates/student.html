@@ -9,7 +9,7 @@
 </section>
 <p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
 <div class="layout">
-  <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data">
+  <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}">
     <h2>New print order</h2>
     {% if reorder_prefill %}
       <p class="notice">Reordering #{{ reorder_prefill.id }} ({{ reorder_prefill.filename }}) — preferences are pre-filled below. Upload a fresh PDF to calculate price at current rates.</p>
@@ -28,7 +28,7 @@
     {% endif %}
     <label class="drop-zone" id="drop-zone" for="pdfs">
       <strong>Drop PDF files here or browse</strong>
-      <span>Up to 10 PDFs · 20 MB total · 500 pages per PDF</span>
+      <span>Up to {{ platform_cfg.max_upload_documents }} PDFs · {{ platform_cfg.max_upload_mb }} MB total · {{ platform_cfg.max_pdf_pages }} pages per PDF</span>
       <input id="pdfs" type="file" name="pdfs" accept="application/pdf,.pdf" multiple>
     </label>
     <div id="document-list" class="document-list" aria-live="polite"></div>

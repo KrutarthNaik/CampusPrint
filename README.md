@@ -1,55 +1,96 @@
 # CampusPrint
-A local-first campus print ordering and shop operations web application built with Flask and SQLite.
+A local-first campus print ordering, multi-shop print operations, and platform administration web application built with Flask and SQLite.
 
-## Implemented Feature Status
-- **Authentication & RBAC:** Three independent roles (`STUDENT`, `SHOPKEEPER`, `ADMIN`) with student-only public registration (`/register`), admin-only shopkeeper creation/approval (`/admin`, `/register/shopkeeper` pending approval), environment-configured admin bootstrap (`bootstrap-admin`), role-aware login redirects (`/login`, `/login/student`, `/login/shopkeeper`, `/login/admin`), active/suspended account enforcement with immediate session invalidation, Werkzeug password hashing, hardened cookies (`HttpOnly`, `SameSite=Lax`, configurable `Secure`), and SQLite-backed login/upload/pickup rate limiting.
-- **PDF Upload & Print Customization:** Drag-and-drop multi-PDF upload (up to 10 PDFs, 20 MB total, 500 pages/PDF), browser-native preview, PDF header and active-script/encryption validation, B&W/color, single/double-sided, A4/A3 sizes, copies, custom page ranges, spiral binding, instructions, dynamic quote breakdown, server-authoritative pricing, and historical order price preservation.
-- **Payments & Refunds:** Cash at Pickup (acceptance/rejection, open cash limits, cash settlement & change calculation, unpaid collection guard), manual UPI deep links and reference verification, automated Razorpay UPI checkout (`POST /v1/orders`, HMAC signature + `GET /v1/payments/{id}`, `POST /webhooks/razorpay`, `POST /v1/payments/{id}/refund`), duplicate-payment protection, payment audit logs, and digital receipts. *(Note: Automated Razorpay checkout/webhooks remain disabled with `503` until `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` are set in the environment.)*
-- **Intelligent Queue & Live Tracking:** Automatic queuing after verified UPI or accepted Cash, FIFO + priority adjustment with audit log, per-order delay, printer speeds/downtime/availability controls, live `/queue/status` and `/notifications/status` polling (pausing when hidden), notification center with browser notifications, and eco-friendly double-sided paper/cost-saving recommendations.
-- **Secure QR Pickup:** Cryptographic 15-minute single-use pickup tokens, SVG QR generation, shopkeeper camera QR scanner (`BarcodeDetector` where browser/hardware-supported) with manual code fallback, atomic collection, and final receipts.
-- **Admin Portal & Platform Governance:** Dedicated `/admin` dashboard (students, active/pending shopkeepers, registered/active shops, orders summary, aggregate confirmed net revenue & UPI/Cash/refund breakdown, complaints, pending refunds), user search/filtering, shopkeeper creation/approval, print shop creation/assignment/activation (`/admin/platform`), password recovery reset, student deletion review, escalated complaints, global announcements, upload/retention policy configuration, platform CSV exports (`/admin/export/<report>.csv`), security audit logs, and admin profile/password controls (`/admin/account`).
-- **Shopkeeper Dashboard & Student Portal:** Multi-shop ownership and strict per-shop data isolation (`shops`, `shop_settings`, `shop_audit_logs`), shopkeeper profile/business contact/password management (`/shop/account`), stage-grouped shop queues, search/filter controls, configurable pricing/hours/closure/printer availability/retention policy, daily/weekly/monthly net revenue, UPI vs. Cash revenue, outstanding cash, processing time, peak hours, popular services, aggregate paper savings, CSV export (`/shop/export.csv`), student profile management (`/student/account`: college, department, roll number, password change, account deletion requests), student complaint submission & status tracking (`/student/complaints`), student order search/date/payment/status filters, one-click reorder at current rates (with fresh upload fallback if PDFs were purged), cancellation approval flow, and printable/downloadable receipts.
-- **Security, Document Privacy & Production Readiness:** CSP and security headers, CSRF validation, path-traversal-proof private `instance/uploads/` storage, `order_audit_logs`, configurable automatic PDF retention & deletion (`cleanup-pdfs`), WSGI entrypoint (`wsgi.py`, `gunicorn.conf.py`), `/health` / `/healthz` checks, and online SQLite backup (`backup-db`).
+## Roles & Account Creation Instructions
+CampusPrint enforces three independent account roles (`STUDENT`, `SHOPKEEPER`, `ADMIN`):
+
+1. **STUDENT (Public Self-Registration):**
+   - Open `GET /register` (or click **New student? Create account** on `/login`) to create an active `STUDENT` account with optional `college`, `department`, and `roll_number`.
+   - Privilege escalation parameters on `/register` (for example `role=admin` or `role=shop`) are rejected with HTTP `403`.
+2. **SHOPKEEPER (Admin-Provisioned or Admin-Approved):**
+   - Admins can create an immediately active shopkeeper and assigned print shop via `POST /admin/shopkeepers` on `/admin`.
+   - Prospective shopkeepers can also submit a pending request at `GET /register/shopkeeper`; login remains blocked (`403`) until an `ADMIN` approves the account via `/admin/users/<uid>/approve`.
+   - Admins create, assign, or deactivate participating shops at `/admin/platform`.
+3. **ADMIN (Environment-Configured CLI Bootstrap Only — No Public Registration):**
+   - Public `/register/admin` is disabled (`403`). Bootstrap the initial administrator from environment variables:
+   ```powershell
+   $env:ADMIN_NAME="CampusPrint Admin"
+   $env:ADMIN_EMAIL="admin@campus.local"
+   $env:ADMIN_PASSWORD="ReplaceWithYourOwnStrongAdminPassword"
+   .\.venv\Scripts\python.exe app.py bootstrap-admin
+   ```
+   - Also available via `flask --app app bootstrap-admin [--reset-password]`. Pass `--reset-password` to rotate an existing admin's password and invalidate prior sessions.
+
+## Role-Specific Login, Dashboard & Logout Routes
+| Role | Login Routes | Dashboard & Portal Routes | Account & Logout |
+| :--- | :--- | :--- | :--- |
+| **ALL (Auto-Redirect)** | `GET/POST /login`, `GET /` | Redirects authenticated users to `/student`, `/shop`, or `/admin` | `POST /logout` (CSRF-protected) |
+| **STUDENT** | `GET/POST /login/student` (or `/login`) | `/student`, `/student/complaints`, `/notifications`, `/orders/<oid>/payment`, `/orders/<oid>/receipt` | `/student/account` |
+| **SHOPKEEPER** | `GET/POST /login/shopkeeper` (or `/login`) | `/shop`, `/shop/pickup`, `/shop/export.csv`, `/orders/<oid>/receipt` (own shop only) | `/shop/account` |
+| **ADMIN** | `GET/POST /login/admin` (or `/login`) | `/admin`, `/admin/platform`, `/admin/export/<orders\|users\|complaints\|audit>.csv` | `/admin/account` |
+
+## Secure Local Demo Account Setup (Development Only)
+Run the idempotent demo setup command to provision active local `STUDENT`, `SHOPKEEPER`, and `ADMIN` accounts without overwriting pre-existing passwords:
+```powershell
+.\.venv\Scripts\python.exe app.py setup-demo-accounts
+# or: flask --app app setup-demo-accounts
+```
+- Reads `DEMO_STUDENT_EMAIL` / `DEMO_STUDENT_PASSWORD`, `DEMO_SHOP_EMAIL` (or `SHOP_EMAIL`) / `DEMO_SHOP_PASSWORD` (or `SHOP_PASSWORD`), and `DEMO_ADMIN_EMAIL` (or `ADMIN_EMAIL`) / `DEMO_ADMIN_PASSWORD` (or `ADMIN_PASSWORD`).
+- If password env vars are unset when creating a missing demo account, temporary cryptographic random passwords are generated (`secrets.token_urlsafe(12)`) and printed to stdout without writing credentials to tracked files.
+- Disabled automatically when `CAMPUSPRINT_ENV=production` (or `FLASK_ENV=production`).
+
+## Role Permission Matrix
+| Capability / Resource | Anonymous | STUDENT | SHOPKEEPER | ADMIN |
+| :--- | :---: | :---: | :---: | :---: |
+| Public student signup (`/register`) & login (`/login`) | Yes | Yes | Yes | Yes |
+| Upload PDFs, customize prints, pay, track own orders & QR (`/student`, `/orders/*`) | No (`302`) | Own orders only (`403` others) | No (`403`) | No (`403`) |
+| Own profile, password change, deletion request (`/student/account`) | No (`302`) | Own only | No (`403`) | No (`403`) |
+| Submit & track own complaints (`/student/complaints`, `/student/complaints/<cid>`) | No (`302`) | Own only (`403` others) | Update assigned shop (`403` others) | View, escalate & resolve all |
+| Assigned shop queue, pricing, hours, printer settings, analytics, CSV (`/shop*`) | No (`302`) | No (`403`) | Assigned shop only (`403` other shops) | No (`403`) |
+| Download student PDFs (`/shop/<oid>/pdf`, `/shop/<oid>/documents/<id>/pdf`) | No (`302`) | No (`403`) | Assigned shop active jobs only (`403` others) | **Never (`403`)** |
+| View/download order receipt (`/orders/<oid>/receipt`) | No (`302`) | Own verified orders | Assigned shop verified orders | **Never (`403`)** |
+| Verify manual UPI, accept/settle cash, confirm pickup QR, issue refunds | No (`302`) | No (`403`) | Assigned shop only | **Never (`403`)** |
+| Manage users, approve shopkeepers, assign/toggle shops, announcements, global settings (`/admin*`) | No (`302`) | No (`403`) | No (`403`) | Yes (cannot suspend self or last active admin) |
+
+## Backward-Compatible Database Migrations
+`init()` inside [`app.py`](app.py) inspects existing SQLite tables on startup via `PRAGMA table_info(...)` and upgrades older databases non-destructively without wiping rows:
+- **`users`:** `role`, `status`, `created`, `approved_by`, `approved_at`, `suspended_reason`, `college`, `department`, `roll_number`, `deletion_status`, `deletion_reason`, `deletion_requested_at`, `deletion_decided_at`, `deletion_decision_note`, `password_changed_at`. Existing accounts keep their hashed passwords and default to `status='active'`.
+- **`orders`:** `shop_id`, `paper_size`, `sidedness`, `instructions`, `selected_pages`, `total_paise`, `page_charge_paise`, `binding_charge_paise`, `payment_method`, `cash_accepted`, `payment_verified_at`, `payment_amount_paise`, `payment_verified_by`, `cash_received_paise`, `cash_change_paise`, pickup token columns, cancellation/refund columns, `reordered_from_id`, `files_deleted_at`, and Razorpay gateway columns. Pre-existing `orders` with `shop_id IS NULL` are backfilled to the default print shop.
+- **`shops`, `shop_settings`, `shop_audit_logs`, `complaints`, `announcements`, `account_audit_logs`, `order_audit_logs`, `order_documents`, `print_queue`, `queue_priority_audit`, `notifications`, `rate_limits`, `gateway_payments`, `gateway_webhook_events`, `app_settings`:** Created idempotently with indexes (`COALESCE` / backfills preserve all pre-existing data).
+
+## Implemented Feature Checklist
+- **Student Portal:** Student registration & role-aware login, profile editing (`college`, `department`, `roll_number`), password change, account deletion requests, single & multi-PDF upload with browser preview & custom page ranges, dynamic itemized pricing, Razorpay + manual UPI + Cash at Pickup checkout, live `/queue/status` ETA tracking, notification center + browser notifications, single-use QR pickup tokens, printable/downloadable receipts, searchable order history, smart reorder & cancellation/refund tracking, eco-friendly paper & cost-saving recommendations, and complaint submission & status tracking.
+- **Shopkeeper Portal:** Per-shop ownership & isolation (`shops`, `shop_settings`, `shop_audit_logs`), shop profile & business contact management (`/shop/account`), stage-grouped order dashboard with search/filter, secure PDF downloads, configurable pricing/hours/closure/printer speeds/downtime/retention, priority & delay queue controls, manual & automated UPI verification, cash acceptance/settlement/change calculation, QR scanner & manual pickup verification with unpaid guard, cancellation approvals & Razorpay/manual refunds, complaint updates & escalation to admin, and revenue/cash/pages/peak-hour/eco analytics + CSV export (`/shop/export.csv`).
+- **Administrator Portal:** Dedicated `/admin`, `/admin/platform`, and `/admin/account` routes; platform KPIs; student & shopkeeper search/filtering; shopkeeper creation/approval; print shop creation/assignment/activation; account suspension/reactivation with immediate active-session invalidation; one-time password recovery; deletion-request anonymization preserving financial audit trails; escalated complaint resolution; global announcements; global upload/retention/registration policy controls; security rate-limit & audit summaries; authorized CSV exports (`/admin/export/<orders|users|complaints|audit>.csv`); and strict blocking of admin access to private PDFs and payment fabrication.
+- **Security & Privacy:** Werkzeug password hashing, DB-backed RBAC + `password_changed_at` session invalidation, CSRF protection, `HttpOnly`/`SameSite=Lax`/configurable `Secure` session cookies, CSP + security headers, rate-limited login/password/upload/pickup attempts, randomized private PDF storage (`instance/uploads/`), atomic payment & QR redemption (`BEGIN IMMEDIATE`), and configurable PDF deletion (`cleanup-pdfs`).
+
+### External Configuration Blockers (Environment / Hardware)
+- **Automated Razorpay UPI Checkout & Webhooks:** Endpoints remain safely disabled (`503`) until `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` are supplied in the server environment.
+- **Camera QR Scanner (`BarcodeDetector`):** Depends on client browser API support, HTTPS/localhost origin, and user camera permissions; manual pickup code entry is always available as fallback.
 
 ## Local Setup (Windows PowerShell)
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$env:SHOP_EMAIL="shop@campus.local"
-$env:SHOP_PASSWORD="ReplaceWithYourOwnStrongPassword"
 $env:SECRET_KEY="ReplaceWithALongRandomSecret"
+.\.venv\Scripts\python.exe app.py setup-demo-accounts
 .\.venv\Scripts\python.exe app.py
 ```
-Open http://127.0.0.1:5000. Public `/register` creates `STUDENT` accounts. To bootstrap an `ADMIN` account securely or provision idempotent local demo accounts across all three roles (`STUDENT`, `SHOPKEEPER`, `ADMIN`):
-```powershell
-$env:ADMIN_EMAIL="admin@campus.local"
-$env:ADMIN_PASSWORD="ReplaceWithYourOwnStrongAdminPassword"
-.\.venv\Scripts\python.exe app.py bootstrap-admin
-.\.venv\Scripts\python.exe app.py setup-demo-accounts
-```
-(`flask --app app bootstrap-admin` and `flask --app app setup-demo-accounts` are also available; `setup-demo-accounts` is disabled when `CAMPUSPRINT_ENV=production` and generates temporary random passwords if demo password env vars are unset.) For macOS/Linux use `python3 -m venv .venv`, `source .venv/bin/activate`, `pip install -r requirements.txt`, `export` for env vars, and `python app.py`.
+Open http://127.0.0.1:5000. For macOS/Linux use `python3 -m venv .venv`, `source .venv/bin/activate`, `pip install -r requirements.txt`, `export` for env vars, and `python app.py`.
 
-## Environment & Payment Gateway Configuration
-Copy `.env.example` to `.env` (never commit `.env` or actual secrets):
-- **Production security:** Set `CAMPUSPRINT_ENV=production`, `SECRET_KEY` (>= 32 chars), `SESSION_COOKIE_SECURE=1`, and `TRUST_PROXY_HEADERS=1` behind an HTTPS reverse proxy.
-- **Razorpay UPI Gateway:** Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and `RAZORPAY_API_BASE=https://api.razorpay.com/v1`. Point Razorpay webhooks to `POST /webhooks/razorpay` for `payment.captured`, `order.paid`, `payment.authorized`, `payment.failed`, `refund.processed`, and `refund.failed`.
-- **Manual UPI fallback:** Set `SHOP_UPI_ID` for UPI deep-link payments without Razorpay credentials.
-
-## Production Deployment & Persistent Storage
-- **WSGI entrypoint:** Use `wsgi:application` (for example `gunicorn -c gunicorn.conf.py wsgi:application` on Linux, or Waitress `waitress-serve --host=127.0.0.1 --port=8000 wsgi:application` on Windows).
-- **Persistent storage:** Set `CAMPUSPRINT_INSTANCE_DIR` to a persistent, private (`0700`) volume outside the container/app build directory so `campus.db` and `uploads/` survive restarts/redeploys. Set `SQLITE_WAL=1` (enabled automatically in production) for concurrent read/write safety.
-- **Health checks:** Configure load balancer or monitor probes against `GET /health` (or `/healthz`), which verifies SQLite connectivity and writable upload storage.
-
-## Maintenance: Privacy Cleanup & Database Backups
-- **PDF retention cleanup:** Run `.\.venv\Scripts\python.exe app.py cleanup-pdfs` (or `--dry-run`) on a recurring schedule (Task Scheduler / cron) to purge expired terminal or abandoned unpaid PDFs while preserving order metadata and receipts.
+## Production Deployment, Storage, Cleanup & Backups
+- **Configuration:** Copy [`.env.example`](.env.example) to `.env` (never commit `.env` or real secrets). Set `CAMPUSPRINT_ENV=production`, `SECRET_KEY` (>= 32 chars), `SESSION_COOKIE_SECURE=1`, and `TRUST_PROXY_HEADERS=1` behind HTTPS.
+- **WSGI entrypoint:** Run `wsgi:application` (`gunicorn -c gunicorn.conf.py wsgi:application` on Linux, or `waitress-serve --host=127.0.0.1 --port=8000 wsgi:application` on Windows).
+- **Persistent storage & health check:** Set `CAMPUSPRINT_INSTANCE_DIR` to a persistent `0700` directory (`SQLITE_WAL=1` is automatic in production) and probe `GET /health` or `GET /healthz`.
+- **Scheduled PDF cleanup:** Run `.\.venv\Scripts\python.exe app.py cleanup-pdfs` (or `--dry-run`).
 - **Online SQLite backup & recovery:**
   ```powershell
   .\.venv\Scripts\python.exe app.py backup-db C:\backups\campus-backup.db
   ```
-  `backup-db` uses SQLite's online backup API and verifies `PRAGMA quick_check`. To restore, stop the app server, replace `campus.db` inside `CAMPUSPRINT_INSTANCE_DIR` (or `instance/`) with the verified backup file (removing any stale `-wal`/`-shm` files), and restart the server.
+  `backup-db` uses SQLite's online backup API and runs `PRAGMA quick_check`. To restore, stop the server, replace `campus.db` inside `CAMPUSPRINT_INSTANCE_DIR` (removing any stale `-wal`/`-shm` files), and restart.
 
 ## Automated Tests
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_app
 ```
-`tests/test_app.py` uses isolated temporary databases/upload directories and mocked Razorpay provider responses (no real customer PDFs or payment credentials).
+`tests/test_app.py` executes end-to-end tests across isolated temporary SQLite databases/upload folders and mocked Razorpay API responses (no real customer PDFs or live credentials).

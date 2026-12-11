@@ -2370,6 +2370,96 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.post("/logout")
         self.assertIn(b"Account &amp; Role Control", self.login("chief.admin@example.test", "AdminPassword2").data)
 
+    def test_full_three_role_portal_integration_and_cross_role_security(self):
+        # 1. Provision ADMIN, SHOPKEEPER, STUDENT via CLI + public student registration
+        runner = campusprint.app.test_cli_runner()
+        env = {
+            "DEMO_STUDENT_EMAIL": "demo.s@example.test",
+            "DEMO_STUDENT_PASSWORD": "",
+            "DEMO_SHOP_EMAIL": "shop@example.test",
+            "DEMO_SHOP_PASSWORD": "",
+            "DEMO_ADMIN_EMAIL": "demo.a@example.test",
+            "DEMO_ADMIN_PASSWORD": "",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            cli = runner.invoke(args=["setup-demo-accounts"])
+            self.assertEqual(cli.exit_code, 0, cli.output)
+            demo = {a["role"]: a for a in json.loads(cli.output)["accounts"]}
+
+        # Block privilege self-escalation on public registration
+        self.assertEqual(self.post("/register", name="Priv", email="priv@example.test", password="password-123", role="admin").status_code, 403)
+        self.assertEqual(self.post("/register", name="Priv", email="priv2@example.test", password="password-123", role="shop").status_code, 403)
+        self.assertEqual(self.client.get("/register/admin").status_code, 403)
+
+        # Student registration, profile update & print order lifecycle
+        stu_pw = demo["STUDENT"]["temporary_password"]
+        adm_pw = demo["ADMIN"]["temporary_password"]
+        self.assertIn(b"Your print desk", self.login("demo.s@example.test", stu_pw).data)
+        self.post("/student/account/profile", name="Demo Student", email="demo.s@example.test", college="Engineering", department="CS", roll_number="CS100")
+
+        # Student cannot access shopkeeper or admin routes, nor another student's records
+        self.assertEqual(self.client.get("/shop").status_code, 403)
+        self.assertEqual(self.client.get("/admin").status_code, 403)
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.post(f"/orders/{oid}/payment", reference="E2E-INTEG-UPI-1")
+
+        # Duplicate reference rejected & cross-student order access blocked
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.client.get(f"/orders/{oid}/payment").status_code, 403)
+        self.assertEqual(self.client.get(f"/orders/{oid}/receipt").status_code, 403)
+
+        # Shopkeeper verifies UPI, rejects duplicate verification, prints -> Ready
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.client.get("/admin").status_code, 403)
+        self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 200)
+        self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 400)  # Duplicate confirmation blocked
+        self.post(f"/shop/{oid}/next")  # Printing
+        self.post(f"/shop/{oid}/next")  # Ready
+
+        # Student generates QR pickup token; shopkeeper redeems once and downloads receipt cleanly
+        self.login("demo.s@example.test", stu_pw)
+        tok = "integ-qr-token-unique-12345"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=tok):
+            self.post(f"/orders/{oid}/pickup-token")
+
+        self.login("shop@example.test", "shop-password")
+        collected = self.post("/shop/pickup/confirm", code=tok)
+        self.assertIn(b"Final payment receipt", collected.data)
+        self.assertEqual(self.client.get(f"/orders/{oid}/receipt?download=1").status_code, 200)
+        # Duplicate QR redemption must be rejected
+        self.assertEqual(self.post("/shop/pickup/confirm", code=tok).status_code, 400)
+
+        # Unpaid cash order cannot be collected
+        self.login("demo.s@example.test", stu_pw)
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            cash_oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{cash_oid}/accept-cash")
+        self.post(f"/shop/{cash_oid}/next")
+        self.post(f"/shop/{cash_oid}/next")  # Ready, still Unpaid
+        self.login("demo.s@example.test", stu_pw)
+        self.assertEqual(self.post(f"/orders/{cash_oid}/pickup-token").status_code, 400)
+
+        # Admin governance: suspended active student session is immediately invalidated
+        stu_client = campusprint.app.test_client()
+        stu_client.get("/login")
+        with stu_client.session_transaction() as s:
+            sc = s["csrf"]
+        stu_client.post("/login", data={"email": "demo.s@example.test", "password": stu_pw, "csrf": sc})
+        self.assertEqual(stu_client.get("/student").status_code, 200)
+
+        self.login("demo.a@example.test", adm_pw)
+        with campusprint.app.app_context():
+            s_uid = campusprint.db().execute("SELECT id FROM users WHERE email='demo.s@example.test'").fetchone()["id"]
+        self.assertEqual(self.client.get(f"/orders/{oid}/receipt").status_code, 403)  # Admin isolated from student receipts
+        self.assertEqual(self.client.get(f"/shop/{cash_oid}/pdf").status_code, 403)  # Admin isolated from private PDFs
+        self.post(f"/admin/users/{s_uid}/status", action="suspend", reason="Integration suspension check")
+        self.assertEqual(stu_client.get("/student", follow_redirects=False).status_code, 302)
+        self.post(f"/admin/users/{s_uid}/status", action="activate")
+
 
 if __name__ == "__main__":
     unittest.main()

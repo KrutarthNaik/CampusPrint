@@ -11,10 +11,14 @@
 
   formatTimes();
 
+  const shopSelect = document.querySelector('#order-form [name="shop_id"]');
   const refresh = async () => {
     if (document.hidden) return;
     try {
-      const response = await fetch('/queue/status', { headers: { Accept: 'application/json' } });
+      const url = shopSelect && shopSelect.value
+        ? `/queue/status?shop_id=${encodeURIComponent(shopSelect.value)}`
+        : '/queue/status';
+      const response = await fetch(url, { headers: { Accept: 'application/json' } });
       if (!response.ok) return;
       const snapshot = await response.json();
       const state = snapshot.availability;
@@ -68,6 +72,7 @@
   };
 
   if (!document.hidden) refresh();
+  if (shopSelect) shopSelect.addEventListener('change', refresh);
   window.setInterval(refresh, 30000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refresh();

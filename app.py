@@ -1643,17 +1643,22 @@ def cancel_order(oid):
     abort(400)
 
 @app.get('/orders/<int:oid>/receipt')
-@auth('student')
+@auth('student','shop')
 def receipt(oid):
     o=order(oid)
-    if o['user_id']!=session['uid']: abort(403)
+    if session['role']=='student':
+        if o['user_id']!=session['uid']: abort(403)
+    elif session['role']=='shop':
+        cur_shop=current_shop()
+        if not cur_shop or effective_shop_id(o)!=int(cur_shop['id']): abort(403)
     if o['payment'] not in ('Verified','Partially refunded','Refunded') or not o['payment_verified_at']: abort(403)
     verifier=db().execute('SELECT name FROM users WHERE id=?',(o['payment_verified_by'],)).fetchone() if o['payment_verified_by'] else None
     collector=db().execute('SELECT name FROM users WHERE id=?',(o['collected_by'],)).fetchone() if o['collected_by'] else None
     student_user=db().execute('SELECT name,email FROM users WHERE id=?',(o['user_id'],)).fetchone()
+    order_shop=shop_by_id(effective_shop_id(o))
     documents=documents_for([oid]).get(oid,[])
     gross,refunded,net=order_financials(o)
-    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None))
+    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None,pickup_confirmed=(session['role']=='shop')))
     if request.args.get('download')=='1':
         response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
     return response
@@ -2232,9 +2237,10 @@ def pickup_confirm():
     final=order(o['id']); verifier=db().execute('SELECT name FROM users WHERE id=?',(final['payment_verified_by'],)).fetchone() if final['payment_verified_by'] else None
     collector=db().execute('SELECT name FROM users WHERE id=?',(session['uid'],)).fetchone()['name']
     student_user=db().execute('SELECT name,email FROM users WHERE id=?',(final['user_id'],)).fetchone()
+    order_shop=shop_by_id(effective_shop_id(final))
     documents=documents_for([final['id']]).get(final['id'],[])
     gross,refunded,net=order_financials(final)
-    return render_template('receipt.html',o=final,documents=documents,student_user=student_user,amount=money(gross or final['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(final),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector,pickup_confirmed=True)
+    return render_template('receipt.html',o=final,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or final['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(final),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector,pickup_confirmed=True)
 
 @app.post('/shop/settings/cash-limit')
 @auth('shop')
@@ -3107,6 +3113,8 @@ def admin_update_user_status(uid):
         log_account_audit(uid,'account_activated',target['email'])
         flash(f'Activated account {target["email"]}.')
     db().commit()
+    if action!='suspend' and target['role']=='shop':
+        ensure_shop_for_owner(uid)
     return redirect(url_for('admin_dashboard'))
 
 @app.post('/admin/users/<int:uid>/deletion')
@@ -3186,7 +3194,8 @@ def bootstrap_admin(reset_password=False):
         if existing['role']!='admin':
             raise ValueError(f'Account {email} already exists with non-admin role {existing["role"]}.')
         if reset_password:
-            db().execute("UPDATE users SET name=?, password=?, status='active', suspended_reason='' WHERE id=?",(name,generate_password_hash(password),existing['id']))
+            now_ms=max(int(time.time()*1000),int(existing['password_changed_at'] or 0)+1)
+            db().execute("UPDATE users SET name=?, password=?, password_changed_at=?, status='active', suspended_reason='' WHERE id=?",(name,generate_password_hash(password),now_ms,existing['id']))
             log_account_audit(existing['id'],'admin_password_reset',email,actor_id=existing['id'],actor_role='cli')
             action='password_updated'
         else:
