@@ -214,7 +214,7 @@
           <td>#{{ o.id }}<br><span class="muted">{{ o.created }}</span></td>
           <td>{{ o.shop_name or 'Default' }}<br><span class="muted">{{ o.student_name }} ({{ o.student_email }})</span></td>
           <td>Order: ₹{{ money(o.total_paise) }}<br><span class="muted">Paid: ₹{{ money(fin[0]) }} · Refunded: ₹{{ money(fin[1]) }}</span></td>
-          <td><span class="tag">{{ o.payment_method }} · {{ o.payment }}</span><br><span class="tag">{{ o.status }}</span>{% if o.reference %}<br><span class="muted">Ref: {{ o.reference }}</span>{% endif %}</td>
+          <td><span class="tag">{{ o.payment_method }} · {{ o.payment }}</span>{% if o.gateway_provider == 'razorpay' %}<br><span class="tag">Razorpay{% if o.gateway_method %} · {{ o.gateway_method|upper }}{% endif %}{% if o.gateway_mode == 'test' %} · TEST MODE{% endif %}</span>{% endif %}<br><span class="tag">{{ o.status }}</span>{% if o.reference %}<br><span class="muted">Ref: {{ o.reference }}</span>{% endif %}</td>
           <td>{{ refund_status(o) or '—' }}</td>
         </tr>
       {% else %}

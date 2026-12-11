@@ -23,15 +23,17 @@
   {% else %}
     <p>Document: {{ o.filename }} ({{ o.selected_pages or o.pages }} pages)</p>
   {% endif %}
-  <p>Payment method: {{ o.payment_method }}</p>
-  <p>Payment status: {{ o.payment }}</p>
+  <p>Payment method: {{ o.payment_method }}{% if o.gateway_provider == 'razorpay' %} · Razorpay{% if o.gateway_method %} ({{ o.gateway_method|upper }}){% endif %}{% endif %}</p>
+  <p>Payment status: {{ o.payment }}{% if o.gateway_mode == 'test' %} <span class="tag">TEST MODE</span>{% endif %}</p>
+  {% if o.gateway_mode == 'test' %}<p class="notice"><strong>Test Mode transaction:</strong> Verified in Razorpay Test Mode. No real payment was charged.</p>{% endif %}
   <p>Amount paid: ₹{{ amount }}</p>
   {% if refunded_paise %}<p>Refund confirmed: ₹{{ money(refunded_paise) }}{% if o.refund_reason %} ({{ o.refund_reason }}){% endif %}</p><p>Net paid: ₹{{ net_amount }}</p>{% endif %}
   {% if refund_state %}<p class="notice">Refund status: {{ refund_state }}</p>{% endif %}
   {% if o.cancel_reason %}<p>Cancellation reason: {{ o.cancel_reason }}</p>{% endif %}
   <p>Confirmed at: {{ o.payment_verified_at }}</p>
-  <p>Confirmed by shopkeeper: {{ verifier }}</p>
-  {% if o.reference %}<p>UPI transaction reference: {{ o.reference }}</p>{% endif %}
+  <p>{% if o.gateway_provider == 'razorpay' %}Confirmed by{% else %}Confirmed by shopkeeper{% endif %}: {{ verifier }}</p>
+  {% if o.gateway_order_id %}<p>Gateway order ID: {{ o.gateway_order_id }}</p>{% endif %}
+  {% if o.reference %}<p>Transaction / payment ID: {{ o.reference }}</p>{% endif %}
   {% if o.payment_method=='Cash' %}<p>Cash received: ₹{{ money(o.cash_received_paise or 0) }}</p><p>Change returned: ₹{{ money(o.cash_change_paise or 0) }}</p>{% endif %}
   {% if o.status=='Collected' %}<p>Collection confirmed: {{ o.collected_at }}{% if collector %} · {{ collector }}{% endif %}</p>{% endif %}
   {% if pickup_confirmed %}<p class="notice" role="status">Pickup complete. Final payment receipt</p>{% endif %}

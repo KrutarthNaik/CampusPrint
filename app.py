@@ -6,9 +6,12 @@ from functools import wraps
 from urllib.parse import urlencode
 import click
 from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g, has_app_context, has_request_context, make_response
+from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader
+
+load_dotenv(Path(__file__).resolve().parent / '.env')
 
 app = Flask(__name__)
 IS_PRODUCTION = os.getenv('CAMPUSPRINT_ENV','').lower()=='production' or os.getenv('FLASK_ENV','').lower()=='production'
@@ -76,7 +79,7 @@ def init():
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     for name, definition in [('cancel_status',"TEXT NOT NULL DEFAULT ''"), ('cancel_reason',"TEXT NOT NULL DEFAULT ''"), ('cancel_requested_at','TEXT'), ('cancel_decided_at','TEXT'), ('cancel_decided_by','INTEGER REFERENCES users(id)'), ('cancel_decision_note',"TEXT NOT NULL DEFAULT ''"), ('reordered_from_id','INTEGER REFERENCES orders(id)'), ('files_deleted_at','TEXT')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('gateway_provider',"TEXT NOT NULL DEFAULT ''"), ('gateway_order_id','TEXT'), ('gateway_payment_id','TEXT'), ('gateway_refund_id','TEXT'), ('gateway_status',"TEXT NOT NULL DEFAULT ''"), ('gateway_error',"TEXT NOT NULL DEFAULT ''")]:
+    for name, definition in [('gateway_provider',"TEXT NOT NULL DEFAULT ''"), ('gateway_order_id','TEXT'), ('gateway_payment_id','TEXT'), ('gateway_refund_id','TEXT'), ('gateway_status',"TEXT NOT NULL DEFAULT ''"), ('gateway_error',"TEXT NOT NULL DEFAULT ''"), ('gateway_mode',"TEXT NOT NULL DEFAULT ''"), ('gateway_method',"TEXT NOT NULL DEFAULT ''")]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     if 'shop_id' not in columns:
         db().execute('ALTER TABLE orders ADD COLUMN shop_id INTEGER REFERENCES shops(id)')
@@ -157,6 +160,9 @@ def init():
         gateway_payment_id TEXT,amount_paise INTEGER NOT NULL,currency TEXT NOT NULL DEFAULT 'INR',
         status TEXT NOT NULL DEFAULT 'created',error_message TEXT NOT NULL DEFAULT '',
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    gw_columns={row['name'] for row in db().execute('PRAGMA table_info(gateway_payments)')}
+    for name, definition in [('mode',"TEXT NOT NULL DEFAULT ''"), ('payment_method_detail',"TEXT NOT NULL DEFAULT ''")]:
+        if name not in gw_columns: db().execute(f'ALTER TABLE gateway_payments ADD COLUMN {name} {definition}')
     db().execute('CREATE INDEX IF NOT EXISTS idx_gateway_payments_order ON gateway_payments(order_id,id)')
     db().execute('''CREATE TABLE IF NOT EXISTS gateway_webhook_events(
         event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL,
@@ -372,7 +378,7 @@ def security_headers(response):
     response.headers.setdefault('X-Frame-Options','SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy','strict-origin-when-cross-origin')
     response.headers.setdefault('Permissions-Policy','geolocation=(), microphone=(), camera=(self)')
-    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com; object-src 'none'; base-uri 'self'; form-action 'self'")
+    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; object-src 'none'; base-uri 'self'; form-action 'self'")
     if session.get('uid'):
         response.headers.setdefault('Cache-Control','private, no-store')
     return response
@@ -391,7 +397,9 @@ def context():
                 try: ctx_shop_id=resolve_student_shop(raw_sid)['id']
                 except ValueError: ctx_shop_id=default_shop()['id']
     role_now=session.get('role') if (has_request_context() and session.get('uid')) else None
-    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label, announcements=active_announcements(role_now), platform_cfg=platform_settings())
+    gw_cfg=gateway_config()
+    gateway_info={'enabled':gw_cfg['enabled'],'mode':gw_cfg['mode'],'is_test':gw_cfg['mode']=='sandbox'}
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label, announcements=active_announcements(role_now), platform_cfg=platform_settings(), gateway_info=gateway_info)
 
 def client_actor():
     return request.remote_addr or 'local'
@@ -1404,70 +1412,93 @@ def verify_razorpay_webhook_signature(raw_body,signature,webhook_secret):
     expected=hmac.new(webhook_secret.encode('utf-8'),raw_body,hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected,signature)
 
+def resolve_gateway_tx_mode(payment_entity=None):
+    if payment_entity and isinstance(payment_entity.get('livemode'),bool):
+        return 'live' if payment_entity['livemode'] else 'test'
+    mode=gateway_config()['mode']
+    if mode=='sandbox': return 'test'
+    if mode=='live': return 'live'
+    return ''
+
+def resolve_gateway_method(payment_entity):
+    if not payment_entity: return ''
+    method=(payment_entity.get('method') or '').strip().lower()
+    if method=='wallet':
+        wallet=(payment_entity.get('wallet') or '').strip().lower()
+        if wallet: return f'wallet:{wallet}'[:32]
+    return method[:32]
+
 def finalize_gateway_payment(oid,gateway_order_id,payment_entity,source='gateway'):
     pay_id=(payment_entity.get('id') or '').strip()
     entity_order_id=(payment_entity.get('order_id') or '').strip()
     currency=(payment_entity.get('currency') or '').strip().upper()
     status=(payment_entity.get('status') or '').strip().lower()
+    captured_flag=payment_entity.get('captured')
+    tx_mode=resolve_gateway_tx_mode(payment_entity)
+    pay_method=resolve_gateway_method(payment_entity)
+    mode_tag=' [Test Mode]' if tx_mode=='test' else ''
     try: amount_paise=int(payment_entity.get('amount',-1))
     except (TypeError,ValueError): amount_paise=-1
 
     db().execute('BEGIN IMMEDIATE')
     o=order(oid)
     attempt=db().execute('SELECT * FROM gateway_payments WHERE order_id=? AND gateway_order_id=?',(oid,gateway_order_id)).fetchone()
-    if not attempt or o['payment_method']!='UPI' or (entity_order_id and entity_order_id!=gateway_order_id) or currency!='INR' or amount_paise!=int(o['total_paise']) or amount_paise!=int(attempt['amount_paise']):
-        log_order_audit(oid,'gateway_validation_failed',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise if amount_paise>=0 else None,details=f'{source}: mismatch for {gateway_order_id}',actor_id=None,actor_role='gateway')
+    if not attempt or o['payment_method']!='UPI' or not entity_order_id or entity_order_id!=gateway_order_id or currency!='INR' or amount_paise!=int(o['total_paise']) or amount_paise!=int(attempt['amount_paise']):
+        log_order_audit(oid,'gateway_validation_failed',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise if amount_paise>=0 else None,details=f'{source}: mismatch for {gateway_order_id}{mode_tag}',actor_id=None,actor_role='gateway')
         db().commit()
         raise ValueError('Payment amount, currency, or order identity mismatch.')
 
     if status=='captured':
+        if captured_flag is False:
+            db().rollback(); raise ValueError('Payment is not marked captured.')
         if not pay_id:
             db().rollback(); raise ValueError('Missing payment ID.')
         if o['payment'] in ('Verified','Partially refunded','Refunded'):
             if o['gateway_payment_id']==pay_id or o['reference']==pay_id:
                 db().rollback(); return 'already_verified'
-            db().execute("UPDATE gateway_payments SET gateway_payment_id=COALESCE(gateway_payment_id,?),status='duplicate_captured',updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id,attempt['id']))
-            log_order_audit(oid,'duplicate_payment_detected',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise,details=f'{source}: duplicate payment {pay_id}',actor_id=None,actor_role='gateway')
+            db().execute("UPDATE gateway_payments SET gateway_payment_id=COALESCE(gateway_payment_id,?),status='duplicate_captured',mode=COALESCE(NULLIF(mode,''),?),payment_method_detail=COALESCE(NULLIF(payment_method_detail,''),?),updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id,tx_mode,pay_method,attempt['id']))
+            log_order_audit(oid,'duplicate_payment_detected',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise,details=f'{source}: duplicate payment {pay_id}{mode_tag}',actor_id=None,actor_role='gateway')
             db().commit(); return 'duplicate_ignored'
         other=db().execute('SELECT id FROM orders WHERE (reference=? OR gateway_payment_id=?) AND id<>?',(pay_id,pay_id,oid)).fetchone()
         if other:
             db().rollback(); raise ValueError('Payment ID already linked to another order.')
-        db().execute("UPDATE gateway_payments SET gateway_payment_id=?,status='captured',error_message='',updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id,attempt['id']))
+        db().execute("UPDATE gateway_payments SET gateway_payment_id=?,status='captured',error_message='',mode=?,payment_method_detail=?,updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id,tx_mode,pay_method,attempt['id']))
         if o['status']=='Awaiting payment' and o['payment'] in ('Unpaid','Pending verification'):
             cur=db().execute('''UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,
                 payment_amount_paise=total_paise,reference=?,gateway_provider='razorpay',gateway_order_id=?,
-                gateway_payment_id=?,gateway_status='captured',gateway_error=''
+                gateway_payment_id=?,gateway_status='captured',gateway_error='',gateway_mode=?,gateway_method=?
                 WHERE id=? AND status='Awaiting payment' AND payment_verified_at IS NULL''',
-                (pay_id,gateway_order_id,pay_id,oid))
+                (pay_id,gateway_order_id,pay_id,tx_mode,pay_method,oid))
             if cur.rowcount!=1: db().rollback(); raise ValueError('Order state changed during verification.')
             db().execute('INSERT OR IGNORE INTO print_queue(order_id) VALUES(?)',(oid,))
-            notify_student(oid,f'payment-verified:{oid}','Payment verified',f'Automated UPI payment for order #{oid} has been confirmed.')
+            method_note=f' via {pay_method.upper()}' if pay_method else ''
+            notify_student(oid,f'payment-verified:{oid}','Payment verified',f'Automated Razorpay payment{method_note} for order #{oid} has been confirmed{mode_tag}.')
             notify_student(oid,f'order-accepted:{oid}','Order accepted',f'Order #{oid} has been accepted and added to the print queue.')
-            log_order_audit(oid,'gateway_payment_captured',old_status=o['status'],new_status='Queued',old_payment=o['payment'],new_payment='Verified',amount_paise=amount_paise,details=f'{source}: {pay_id}',actor_id=None,actor_role='gateway')
+            log_order_audit(oid,'gateway_payment_captured',old_status=o['status'],new_status='Queued',old_payment=o['payment'],new_payment='Verified',amount_paise=amount_paise,details=f'{source}: {pay_id}{method_note}{mode_tag}',actor_id=None,actor_role='gateway')
             db().commit(); return 'captured'
         if o['status']=='Cancelled' and o['payment']=='Unpaid':
             db().execute('''UPDATE orders SET payment='Verified',payment_verified_at=CURRENT_TIMESTAMP,
                 payment_amount_paise=total_paise,reference=?,gateway_provider='razorpay',gateway_order_id=?,
-                gateway_payment_id=?,gateway_status='captured',gateway_error='' WHERE id=? AND payment='Unpaid' ''',
-                (pay_id,gateway_order_id,pay_id,oid))
-            log_order_audit(oid,'late_payment_on_cancelled_order',old_status=o['status'],new_status='Cancelled',old_payment='Unpaid',new_payment='Verified',amount_paise=amount_paise,details=f'{source}: {pay_id}',actor_id=None,actor_role='gateway')
+                gateway_payment_id=?,gateway_status='captured',gateway_error='',gateway_mode=?,gateway_method=? WHERE id=? AND payment='Unpaid' ''',
+                (pay_id,gateway_order_id,pay_id,tx_mode,pay_method,oid))
+            log_order_audit(oid,'late_payment_on_cancelled_order',old_status=o['status'],new_status='Cancelled',old_payment='Unpaid',new_payment='Verified',amount_paise=amount_paise,details=f'{source}: {pay_id}{mode_tag}',actor_id=None,actor_role='gateway')
             db().commit(); return 'captured_cancelled'
         db().rollback(); raise ValueError('Order cannot accept captured payment in its current state.')
 
     if status in ('authorized','created'):
-        db().execute("UPDATE gateway_payments SET gateway_payment_id=COALESCE(?,gateway_payment_id),status='pending',error_message='',updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id or None,attempt['id']))
+        db().execute("UPDATE gateway_payments SET gateway_payment_id=COALESCE(?,gateway_payment_id),status='pending',error_message='',mode=?,payment_method_detail=COALESCE(NULLIF(?,''),payment_method_detail),updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id or None,tx_mode,pay_method,attempt['id']))
         if o['payment']=='Unpaid':
-            db().execute("UPDATE orders SET gateway_provider='razorpay',gateway_order_id=?,gateway_payment_id=COALESCE(?,gateway_payment_id),gateway_status='pending',gateway_error='' WHERE id=?",(gateway_order_id,pay_id or None,oid))
-            log_order_audit(oid,'gateway_payment_pending',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise,details=f'{source}: {status} {pay_id}',actor_id=None,actor_role='gateway')
+            db().execute("UPDATE orders SET gateway_provider='razorpay',gateway_order_id=?,gateway_payment_id=COALESCE(?,gateway_payment_id),gateway_status='pending',gateway_error='',gateway_mode=?,gateway_method=COALESCE(NULLIF(?,''),gateway_method) WHERE id=?",(gateway_order_id,pay_id or None,tx_mode,pay_method,oid))
+            log_order_audit(oid,'gateway_payment_pending',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise,details=f'{source}: {status} {pay_id}{mode_tag}',actor_id=None,actor_role='gateway')
         db().commit(); return 'pending'
 
     if status=='failed':
         err=(payment_entity.get('error_description') or payment_entity.get('error_reason') or 'Payment failed')[:200]
-        db().execute("UPDATE gateway_payments SET gateway_payment_id=COALESCE(?,gateway_payment_id),status='failed',error_message=?,updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id or None,err,attempt['id']))
+        db().execute("UPDATE gateway_payments SET gateway_payment_id=COALESCE(?,gateway_payment_id),status='failed',error_message=?,mode=?,payment_method_detail=COALESCE(NULLIF(?,''),payment_method_detail),updated=CURRENT_TIMESTAMP WHERE id=?",(pay_id or None,err,tx_mode,pay_method,attempt['id']))
         if o['payment']=='Unpaid':
-            db().execute("UPDATE orders SET gateway_provider='razorpay',gateway_order_id=?,gateway_payment_id=COALESCE(?,gateway_payment_id),gateway_status='failed',gateway_error=? WHERE id=?",(gateway_order_id,pay_id or None,err,oid))
-            notify_student(oid,f'payment-failed:{oid}:{pay_id or gateway_order_id}','Payment failed',f'Payment attempt for order #{oid} failed: {err}')
-            log_order_audit(oid,'gateway_payment_failed',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise,details=f'{source}: {err}',actor_id=None,actor_role='gateway')
+            db().execute("UPDATE orders SET gateway_provider='razorpay',gateway_order_id=?,gateway_payment_id=COALESCE(?,gateway_payment_id),gateway_status='failed',gateway_error=?,gateway_mode=?,gateway_method=COALESCE(NULLIF(?,''),gateway_method) WHERE id=?",(gateway_order_id,pay_id or None,err,tx_mode,pay_method,oid))
+            notify_student(oid,f'payment-failed:{oid}:{pay_id or gateway_order_id}','Payment failed',f'Payment attempt for order #{oid} failed{mode_tag}: {err}')
+            log_order_audit(oid,'gateway_payment_failed',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise,details=f'{source}: {err}{mode_tag}',actor_id=None,actor_role='gateway')
         db().commit(); return 'failed'
 
     db().rollback(); raise ValueError('Unsupported gateway payment status.')
@@ -1494,7 +1525,7 @@ def payment(oid):
     shop_name=(order_shop['name'] or 'CampusPrint') if order_shop else 'CampusPrint'
     link='upi://pay?'+urlencode(dict(pa=shop_upi,pn=shop_name,am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if shop_upi and o['payment_method']=='UPI' else None
     cfg=gateway_config()
-    return render_template('payment.html',o=o,documents=documents,link=link,order_shop=order_shop,gateway={'enabled':cfg['enabled'],'mode':cfg['mode']})
+    return render_template('payment.html',o=o,documents=documents,link=link,order_shop=order_shop,gateway={'enabled':cfg['enabled'],'mode':cfg['mode'],'is_test':cfg['mode']=='sandbox'})
 
 @app.post('/orders/<int:oid>/gateway/order')
 @auth('student')
@@ -1506,8 +1537,9 @@ def create_gateway_order(oid):
     cfg=gateway_config()
     if not cfg['enabled']:
         return {'error':'Automated UPI payment gateway credentials are not configured.'},503
+    tx_mode='test' if cfg['mode']=='sandbox' else 'live'
     retry=request.form.get('retry')=='1'
-    existing=db().execute("SELECT * FROM gateway_payments WHERE order_id=? AND status='created' AND amount_paise=? ORDER BY id DESC LIMIT 1",(oid,int(o['total_paise']))).fetchone()
+    existing=db().execute("SELECT * FROM gateway_payments WHERE order_id=? AND status='created' AND amount_paise=? AND (mode='' OR mode=?) ORDER BY id DESC LIMIT 1",(oid,int(o['total_paise']),tx_mode)).fetchone()
     if existing and not retry and o['gateway_status'] not in ('failed','cancelled',''):
         gateway_order_id=existing['gateway_order_id']
     else:
@@ -1516,7 +1548,8 @@ def create_gateway_order(oid):
                 'amount':int(o['total_paise']),
                 'currency':'INR',
                 'receipt':f'cp_{oid}_{int(time.time())}',
-                'notes':{'campusprint_order_id':str(oid)},
+                'payment_capture':1,
+                'notes':{'campusprint_order_id':str(oid),'mode':tx_mode},
             })
         except GatewayError as exc:
             return {'error':str(exc)},502
@@ -1525,19 +1558,24 @@ def create_gateway_order(oid):
             return {'error':'Invalid order response received from payment gateway.'},502
         db().execute('BEGIN IMMEDIATE')
         db().execute("UPDATE gateway_payments SET status='superseded',updated=CURRENT_TIMESTAMP WHERE order_id=? AND status='created'",(oid,))
-        db().execute('INSERT INTO gateway_payments(order_id,provider,gateway_order_id,amount_paise,currency,status) VALUES(?,?,?,?,?,?)',(oid,'razorpay',gateway_order_id,int(o['total_paise']),'INR','created'))
-        db().execute("UPDATE orders SET gateway_provider='razorpay',gateway_order_id=?,gateway_status='created',gateway_error='' WHERE id=?",(gateway_order_id,oid))
-        log_order_audit(oid,'gateway_order_created',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=int(o['total_paise']),details=gateway_order_id)
+        db().execute('INSERT INTO gateway_payments(order_id,provider,gateway_order_id,amount_paise,currency,status,mode) VALUES(?,?,?,?,?,?,?)',(oid,'razorpay',gateway_order_id,int(o['total_paise']),'INR','created',tx_mode))
+        db().execute("UPDATE orders SET gateway_provider='razorpay',gateway_order_id=?,gateway_status='created',gateway_error='',gateway_mode=? WHERE id=?",(gateway_order_id,tx_mode,oid))
+        log_order_audit(oid,'gateway_order_created',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=int(o['total_paise']),details=f'{gateway_order_id} [{tx_mode}]')
         db().commit()
     student_user=db().execute('SELECT name,email FROM users WHERE id=?',(session['uid'],)).fetchone()
+    order_shop=shop_by_id(o['shop_id']) or default_shop()
+    shop_label=(order_shop['name'] or 'CampusPrint') if order_shop else 'CampusPrint'
+    is_test=(cfg['mode']=='sandbox')
     return {
         'key_id':cfg['key_id'],
         'gateway_order_id':gateway_order_id,
         'amount':int(o['total_paise']),
         'currency':'INR',
         'order_id':oid,
-        'name':'CampusPrint',
-        'description':f'Print order #{oid}',
+        'mode':cfg['mode'],
+        'is_test':is_test,
+        'name':f'{shop_label} · CampusPrint' if shop_label!='CampusPrint' else 'CampusPrint',
+        'description':f"{'Test Mode · ' if is_test else ''}Print order #{oid}",
         'prefill':{'name':student_user['name'] if student_user else session.get('name',''),'email':student_user['email'] if student_user else ''},
     },200
 
@@ -1559,6 +1597,10 @@ def verify_gateway_payment(oid):
         db().commit(); abort(400)
     try:
         payment_entity=razorpay_request('GET',f'/payments/{gateway_payment_id}')
+        fetched_pay_id=(payment_entity.get('id') or '').strip()
+        if not fetched_pay_id or fetched_pay_id!=gateway_payment_id:
+            log_order_audit(oid,'gateway_validation_failed',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=f'checkout_verify: payment id mismatch {gateway_payment_id}',actor_id=None,actor_role='gateway')
+            db().commit(); abort(400)
         outcome=finalize_gateway_payment(oid,gateway_order_id,payment_entity,source='checkout_verify')
     except GatewayError as exc:
         flash(f'Could not verify payment with gateway: {exc}')
@@ -1566,7 +1608,7 @@ def verify_gateway_payment(oid):
     except ValueError:
         abort(400)
     if outcome in ('captured','already_verified','duplicate_ignored'):
-        flash('UPI payment verified and order added to the print queue.')
+        flash('UPI payment verified (Razorpay Test Mode) and order added to the print queue.' if cfg['mode']=='sandbox' else 'UPI payment verified and order added to the print queue.')
         return redirect(url_for('student'))
     if outcome=='pending':
         flash('Payment is pending confirmation from your bank/UPI app. Your order will queue automatically once captured.')
@@ -1758,7 +1800,13 @@ def receipt(oid):
     order_shop=shop_by_id(effective_shop_id(o))
     documents=documents_for([oid]).get(oid,[])
     gross,refunded,net=order_financials(o)
-    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector['name'] if collector else None,pickup_confirmed=(session['role']=='shop')))
+    if verifier:
+        verifier_label=verifier['name']
+    elif o['gateway_provider']=='razorpay':
+        verifier_label='Razorpay Automated Gateway (Test Mode)' if o['gateway_mode']=='test' else 'Razorpay Automated Gateway'
+    else:
+        verifier_label='Shopkeeper'
+    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier_label,collector=collector['name'] if collector else None,pickup_confirmed=(session['role']=='shop')))
     if request.args.get('download')=='1':
         response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
     return response

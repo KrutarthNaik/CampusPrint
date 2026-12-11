@@ -34,8 +34,25 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.upload_dir = self.root / "uploads"
         self.upload_dir.mkdir()
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "SHOP_EMAIL": "",
+                "SHOP_PASSWORD": "",
+                "ADMIN_EMAIL": "",
+                "ADMIN_PASSWORD": "",
+                "DEMO_STUDENT_PASSWORD": "",
+                "DEMO_SHOP_PASSWORD": "",
+                "DEMO_ADMIN_PASSWORD": "",
+                "SHOP_UPI_ID": "",
+            },
+            clear=False,
+        )
+        self.upi_patch = patch.object(campusprint, "UPI", "")
         self.root_patch = patch.object(campusprint, "ROOT", self.root)
         self.upload_patch = patch.object(campusprint, "UPLOAD", self.upload_dir)
+        self.env_patch.start()
+        self.upi_patch.start()
         self.root_patch.start()
         self.upload_patch.start()
         campusprint.app.config.update(TESTING=True, SECRET_KEY="test-only-secret")
@@ -55,6 +72,8 @@ class CampusPrintWorkflowTests(unittest.TestCase):
     def tearDown(self):
         self.upload_patch.stop()
         self.root_patch.stop()
+        self.upi_patch.stop()
+        self.env_patch.stop()
         self.temp.cleanup()
 
     def post(self, path, **data):
@@ -2711,6 +2730,131 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         bad_csrf_html = self.client.post("/orders", data={"csrf": "stale-token"})
         self.assertEqual(bad_csrf_html.status_code, 400)
         self.assertIn(b"Session or form expired", bad_csrf_html.data)
+
+    def test_razorpay_test_mode_config_checkout_methods_and_end_to_end_updates(self):
+        reqs = Path(campusprint.__file__).resolve().with_name("requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("python-dotenv", reqs)
+        app_src = Path(campusprint.__file__).resolve().read_text(encoding="utf-8")
+        self.assertLess(app_src.index("load_dotenv("), app_src.index("app = Flask(__name__)"))
+
+        temp_dotenv = self.root / ".env.test"
+        temp_dotenv.write_text(
+            "RAZORPAY_KEY_ID=rzp_test_dotenv_loader\nRAZORPAY_KEY_SECRET=dotenv_secret_value\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "", "RAZORPAY_KEY_SECRET": ""}, clear=False):
+            campusprint.load_dotenv(temp_dotenv, override=True)
+            loaded_cfg = campusprint.gateway_config()
+            self.assertTrue(loaded_cfg["enabled"])
+            self.assertEqual(loaded_cfg["mode"], "sandbox")
+
+        env = {
+            "RAZORPAY_KEY_ID": "rzp_test_sandbox_unit",
+            "RAZORPAY_KEY_SECRET": "test_secret_unit_987654321",
+            "RAZORPAY_WEBHOOK_SECRET": "whsec_unit_987654321",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            self.login("other@example.test", "other-password")
+            student_home = self.client.get("/student")
+            self.assertIn(b"Online", student_home.data)
+            self.assertIn(b"[Test Mode]", student_home.data)
+
+            self.create_order(payment_method="UPI")
+            with campusprint.app.app_context():
+                oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+
+            pay_page = self.client.get(f"/orders/{oid}/payment")
+            self.assertEqual(pay_page.status_code, 200)
+            self.assertNotIn(b"gateway checkout is unavailable", pay_page.data)
+            self.assertIn(b"https://checkout.razorpay.com/v1/checkout.js", pay_page.data)
+            self.assertIn(b"TEST MODE (Razorpay Sandbox)", pay_page.data)
+            self.assertIn(b"Pay with Razorpay (Test Mode)", pay_page.data)
+            for label in (b"Google Pay", b"PhonePe", b"Paytm", b"BHIM", b"UPI QR", b"Cards", b"Netbanking", b"Wallets"):
+                self.assertIn(label, pay_page.data)
+            csp = pay_page.headers.get("Content-Security-Policy", "")
+            self.assertIn("https://*.razorpay.com", csp)
+            self.assertNotIn(env["RAZORPAY_KEY_SECRET"].encode(), pay_page.data)
+
+            # Gateway order payload includes payment_capture=1 and sandbox/test mode markers
+            captured_payloads = []
+
+            def fake_rzp_create(method, path, payload=None):
+                captured_payloads.append((method, path, payload))
+                return {"id": "order_rzp_test_1", "amount": 800, "currency": "INR", "status": "created"}
+
+            with patch.object(campusprint, "razorpay_request", side_effect=fake_rzp_create):
+                g_resp = self.post(f"/orders/{oid}/gateway/order")
+                self.assertEqual(g_resp.status_code, 200)
+                self.assertTrue(g_resp.json["is_test"])
+                self.assertEqual(g_resp.json["mode"], "sandbox")
+                self.assertIn("Test Mode", g_resp.json["description"])
+                self.assertNotIn("key_secret", g_resp.json)
+            self.assertEqual(captured_payloads[0][2]["payment_capture"], 1)
+
+            sig = hmac.new(env["RAZORPAY_KEY_SECRET"].encode(), b"order_rzp_test_1|pay_rzp_test_1", hashlib.sha256).hexdigest()
+
+            # Reject captured=False or payment_id mismatch before modifying order/queue
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_other_id", "order_id": "order_rzp_test_1", "amount": 800, "currency": "INR", "status": "captured", "captured": True}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_test_1", razorpay_payment_id="pay_rzp_test_1", razorpay_signature=sig).status_code, 400)
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_rzp_test_1", "order_id": "order_rzp_test_1", "amount": 800, "currency": "INR", "status": "captured", "captured": False}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rzp_test_1", razorpay_payment_id="pay_rzp_test_1", razorpay_signature=sig).status_code, 400)
+
+            # Captured payment (e.g., card/upi/netbanking/wallet) verifies, queues, notifies, and tags Test Mode across portals
+            with patch.object(
+                campusprint,
+                "razorpay_request",
+                return_value={
+                    "id": "pay_rzp_test_1",
+                    "order_id": "order_rzp_test_1",
+                    "amount": 800,
+                    "currency": "INR",
+                    "status": "captured",
+                    "captured": True,
+                    "livemode": False,
+                    "method": "wallet",
+                    "wallet": "paytm",
+                },
+            ):
+                ok = self.post(
+                    f"/orders/{oid}/gateway/verify",
+                    razorpay_order_id="order_rzp_test_1",
+                    razorpay_payment_id="pay_rzp_test_1",
+                    razorpay_signature=sig,
+                )
+                self.assertIn(b"UPI payment verified (Razorpay Test Mode)", ok.data)
+
+            with campusprint.app.app_context():
+                db = campusprint.db()
+                row = db.execute("SELECT payment, status, gateway_mode, gateway_method FROM orders WHERE id=?", (oid,)).fetchone()
+                self.assertEqual(tuple(row), ("Verified", "Queued", "test", "wallet:paytm"))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM print_queue WHERE order_id=?", (oid,)).fetchone()[0], 1)
+                notif = db.execute("SELECT message FROM notifications WHERE order_id=? AND event_key=?", (oid, f"payment-verified:{oid}")).fetchone()
+                self.assertIn("[Test Mode]", notif["message"])
+
+            receipt_page = self.client.get(f"/orders/{oid}/receipt")
+            self.assertEqual(receipt_page.status_code, 200)
+            self.assertIn(b"Test Mode transaction", receipt_page.data)
+            self.assertIn(b"WALLET:PAYTM", receipt_page.data)
+            self.assertIn(b"Razorpay Automated Gateway (Test Mode)", receipt_page.data)
+
+            # Preserve Cash at Pickup alongside Razorpay Test Mode
+            self.create_order(payment_method="Cash")
+            self.login("shop@example.test", "shop-password")
+            shop_page = self.client.get("/shop")
+            self.assertIn(b"TEST MODE", shop_page.data)
+            self.assertIn(b"Cash", shop_page.data)
+
+            # Admin platform view also tags Test Mode
+            with campusprint.app.app_context():
+                campusprint.db().execute(
+                    "INSERT INTO users(name,email,password,role,status) VALUES(?,?,?,?,?)",
+                    ("Admin User", "admin.rzp@example.test", generate_password_hash("AdminTestPassword123!"), "admin", "active"),
+                )
+                campusprint.db().commit()
+            self.login("admin.rzp@example.test", "AdminTestPassword123!")
+            plat = self.client.get("/admin/platform")
+            self.assertEqual(plat.status_code, 200)
+            self.assertIn(b"TEST MODE", plat.data)
 
 
 if __name__ == "__main__":

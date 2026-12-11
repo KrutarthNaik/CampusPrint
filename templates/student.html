@@ -41,7 +41,7 @@
       <label>Printing sides<select name="sidedness"><option value="single" {% if not prefill or prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option><option value="double" {% if prefill and prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option></select></label>
       <label>Binding<select name="binding"><option value="none" {% if not prefill or prefill.binding=='none' %}selected{% endif %}>No binding</option><option value="spiral" {% if prefill and prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
     </div>
-    <label>Payment method<select name="payment_method"><option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>UPI · verify transaction manually</option><option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
+    <label>Payment method<select name="payment_method"><option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gateway_info.enabled %}Online · Razorpay (UPI, QR, GPay, PhonePe, Paytm, Cards, Netbanking, Wallets){% if gateway_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option><option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
     <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ prefill.instructions if prefill and prefill.instructions else '' }}</textarea></label>
     <button id="quote-button" type="button" class="secondary">Update price breakdown</button>
     <div id="quote" class="quote panel" aria-live="polite">
@@ -111,7 +111,7 @@
         {% endfor %}
         <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
         {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
-        <div class="split"><strong>₹{{ o.total if o.total_paise % 100 == 0 else money(o.total_paise) }}</strong><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span></div>
+        <div class="split"><strong>₹{{ o.total if o.total_paise % 100 == 0 else money(o.total_paise) }}</strong><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}{% if o.gateway_provider == 'razorpay' %} · Razorpay{% if o.gateway_method %} ({{ o.gateway_method|upper }}){% endif %}{% endif %}{% if o.gateway_mode == 'test' %} <span class="tag">Test Mode</span>{% endif %}</span></div>
         {% if o.cancel_status == 'Pending approval' %}
           <p class="notice">Cancellation requested — awaiting shopkeeper approval. Reason: {{ o.cancel_reason }}</p>
         {% elif o.cancel_status == 'Rejected' %}
