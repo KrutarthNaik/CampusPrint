@@ -10,6 +10,7 @@
   <p class="eyebrow">PAYMENT RECEIPT</p>
   <h1>Receipt for order #{{ o.id }}</h1>
   {% if order_shop %}<p>Print shop: {{ order_shop.name }}</p>{% endif %}
+  {% if order_printer %}<p>Assigned printer: {{ order_printer.name }}</p>{% endif %}
   {% if student_user %}<p>Student: {{ student_user.name }} ({{ student_user.email }})</p>{% endif %}
   <p>Order placed: {{ o.created }}</p>
   <p>Order status: {{ o.status }}</p>

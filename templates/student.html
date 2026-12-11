@@ -9,6 +9,48 @@
   <div class="panel">Profile &amp; support<strong>{{ student_profile.roll_number or student_profile.department or 'Student profile' }}</strong><span class="muted"><a href="{{ url_for('student_account') }}">Edit profile &amp; password</a> · <a href="{{ url_for('student_complaints') }}">{{ open_complaints_count }} open complaints</a></span></div>
 </section>
 <p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}{% if selected_shop and (selected_shop.location or selected_shop.address) %}<br><span class="muted">{{ selected_shop.name }}{% if selected_shop.location %} · {{ selected_shop.location }}{% endif %}{% if selected_shop.address %} · {{ selected_shop.address }}{% endif %}{% if selected_shop.latitude is not none and selected_shop.longitude is not none %} · <a href="https://www.openstreetmap.org/?mlat={{ selected_shop.latitude }}&amp;mlon={{ selected_shop.longitude }}#map=17/{{ selected_shop.latitude }}/{{ selected_shop.longitude }}" target="_blank" rel="noopener">View shop location</a>{% endif %}</span>{% endif %}</p>
+<section class="panel nearby-panel" id="nearby-discovery" aria-label="Smart nearby print shop and printer comparison">
+  <div class="split nearby-header">
+    <div>
+      <h2>Compare nearby print shops &amp; printers</h2>
+      <p class="muted">Compare active shops and compatible printers by exact order cost, queue workload, availability, and estimated walking time.</p>
+    </div>
+    <div class="nav nearby-controls">
+      <button id="find-nearby-btn" type="button">Find Nearby Printers</button>
+      <button id="refresh-compare-btn" type="button" class="secondary">Compare shops</button>
+      <button id="clear-location-btn" type="button" class="secondary" hidden>Clear location</button>
+      <label class="compact-label">Sort by
+        <select id="compare-sort">
+          <option value="best">Best overall match</option>
+          <option value="nearest">Nearest</option>
+          <option value="cheapest">Cheapest</option>
+          <option value="fastest">Fastest completion</option>
+        </select>
+      </label>
+    </div>
+  </div>
+  <p class="muted" id="nearby-location-status" aria-live="polite">Your location is optional and never stored. Click Find Nearby Printers to measure distances once, or expand manual location fallback below.</p>
+  <details id="manual-location-box" class="refund-box">
+    <summary>Manual location fallback &amp; campus map (optional)</summary>
+    <div class="filter-grid">
+      <label>Latitude<input id="manual-lat" type="number" step="0.000001" min="-90" max="90" placeholder="e.g. 19.076000"></label>
+      <label>Longitude<input id="manual-lng" type="number" step="0.000001" min="-180" max="180" placeholder="e.g. 72.877700"></label>
+      <div class="nav">
+        <button id="apply-manual-location" type="button" class="secondary">Apply coordinates</button>
+      </div>
+    </div>
+    <div class="location-map" id="nearby-map-wrap" hidden>
+      <p class="muted">Click anywhere on the coordinate map to set a temporary search point, or compare shop pins alongside your position.</p>
+      <svg id="nearby-map-svg" class="location-svg" viewBox="0 0 360 190" role="img" aria-label="Interactive temporary campus printer distance map"></svg>
+    </div>
+  </details>
+  <p id="nearby-status" class="muted" aria-live="polite"></p>
+  <div id="nearby-results" class="compare-grid" aria-live="polite"></div>
+  <details id="nearby-unavailable-wrap" class="refund-box" hidden>
+    <summary id="nearby-unavailable-summary">Unavailable or incompatible printers</summary>
+    <div id="nearby-unavailable" class="compare-unavailable-list"></div>
+  </details>
+</section>
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}">
     <h2>New print order</h2>
@@ -18,17 +60,23 @@
     {% endif %}
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="submission_token" value="{{ submission_token }}">
+    <input id="selected-printer-id" type="hidden" name="printer_id" value="{{ prefill.printer_id if prefill and prefill.printer_id else '' }}">
     {% if shops|length > 1 %}
     <label>Print shop
-      <select name="shop_id">
+      <select id="shop-select" name="shop_id">
         {% for s in shops %}
           <option value="{{ s.id }}" {{ 'selected' if selected_shop and s.id==selected_shop.id }}>{{ s.name }}{% if s.location %} · {{ s.location }}{% endif %}</option>
         {% endfor %}
       </select>
     </label>
     {% elif selected_shop %}
-      <input type="hidden" name="shop_id" value="{{ selected_shop.id }}">
+      <input id="shop-select" type="hidden" name="shop_id" value="{{ selected_shop.id }}">
     {% endif %}
+    <div id="selected-destination-summary" class="notice" {% if not (prefill and prefill.printer_id and prefill.printer_id|int in printer_names) %}hidden{% endif %}>
+      {% if prefill and prefill.printer_id and prefill.printer_id|int in printer_names %}
+        Selected printer: <strong>{{ printer_names[prefill.printer_id|int] }}</strong>
+      {% endif %}
+    </div>
     <label class="drop-zone" id="drop-zone" for="pdfs">
       <strong>Drop PDF files here or browse</strong>
       <span>Up to {{ platform_cfg.max_upload_documents }} PDFs · {{ platform_cfg.max_upload_mb }} MB total · {{ platform_cfg.max_pdf_pages }} pages per PDF</span>
@@ -101,7 +149,7 @@
       {% set rstatus = refund_status(o) %}
       <article class="order" id="order-{{ o.id }}" data-order-id="{{ o.id }}">
         <div class="split"><strong>#{{ o.id }} · {{ o.filename }}</strong><span class="tag">{{ o.status }}</span></div>
-        {% if shops|length > 1 and o.shop_id in shop_names %}<p class="muted">Shop: {{ shop_names[o.shop_id] }}</p>{% endif %}
+        {% if (shops|length > 1 and o.shop_id in shop_names) or (o.printer_id and o.printer_id in printer_names) %}<p class="muted">{% if o.shop_id in shop_names %}Shop: {{ shop_names[o.shop_id] }}{% endif %}{% if o.printer_id and o.printer_id in printer_names %}{% if o.shop_id in shop_names %} · {% endif %}Printer: {{ printer_names[o.printer_id] }}{% endif %}</p>{% endif %}
         {% if o.reordered_from_id %}<p class="muted">Reordered from #{{ o.reordered_from_id }}</p>{% endif %}
         <div class="order-progress"><p>Order progress: <strong data-progress-label>{{ o.status }}</strong></p><progress data-order-progress max="{{ states|length }}" value="{{ states.index(o.status)+1 if o.status in states else 0 }}" aria-label="Order {{ o.id }} progress"></progress></div>
         {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue position {{ eta.position }} · Estimated wait before printing {{ eta.wait_minutes }} min · Estimated pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% elif o.status=='Ready' %}<p class="notice" data-queue-estimate>Ready for pickup</p>{% elif o.status=='Awaiting acceptance' %}<p class="muted" data-queue-estimate>Waiting for shopkeeper acceptance</p>{% endif %}
@@ -148,4 +196,4 @@
   </section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

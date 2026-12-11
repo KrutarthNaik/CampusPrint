@@ -3326,6 +3326,425 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(toggled.status_code, 200)
         self.assertIn(b"deactivated", toggled.data)
 
+    def test_smart_nearby_printer_discovery_comparison_and_checkout_integrity(self):
+        # 1. Verify Haversine distance & walking time estimate math
+        dist_one_deg = campusprint.haversine_meters(19.0, 72.0, 20.0, 72.0)
+        self.assertGreater(dist_one_deg, 110000)
+        self.assertLess(dist_one_deg, 112500)
+        self.assertEqual(campusprint.estimate_walking_minutes(240.0), 3)
+        self.assertEqual(campusprint.estimate_walking_minutes(241.0), 4)
+        self.assertEqual(campusprint.format_distance_label(320.0), "320 m")
+        self.assertEqual(campusprint.format_distance_label(1450.0), "1.45 km")
+
+        # 2. Configure Shop 1 (cheaper, nearby point A, slow/limited printers + one maintenance printer)
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(
+            self.post(
+                "/shop/account/shop-profile",
+                shop_name="Campus Copy Central",
+                location="Gate 1",
+                address="Academic Block A",
+                contact_phone="9800000001",
+                contact_email="shop@example.test",
+                latitude="19.076000",
+                longitude="72.877700",
+                open_time="00:00",
+                close_time="23:59",
+                next="shop",
+            ).status_code,
+            200,
+        )
+        # Update default printer on Shop 1 to support B&W + Color + A4 + Duplex at 15 ppm
+        with campusprint.app.app_context():
+            shop1_id = campusprint.db().execute("SELECT id FROM shops ORDER BY id ASC LIMIT 1").fetchone()["id"]
+            shop1_p1 = campusprint.db().execute("SELECT id FROM printers WHERE shop_id=? ORDER BY id ASC LIMIT 1", (shop1_id,)).fetchone()["id"]
+        self.assertEqual(
+            self.post(
+                f"/shop/printers/{shop1_p1}/update",
+                name="Central Standard",
+                supports_bw="1",
+                supports_color="1",
+                supports_a4="1",
+                supports_duplex="1",
+                bw_ppm="15",
+                color_ppm="10",
+                status="available",
+            ).status_code,
+            200,
+        )
+        # Add a maintenance printer on Shop 1 (must appear in unavailable)
+        self.assertEqual(
+            self.post(
+                "/shop/printers",
+                name="Broken Plotter",
+                supports_bw="1",
+                supports_a4="1",
+                supports_duplex="1",
+                bw_ppm="20",
+                color_ppm="10",
+                status="maintenance",
+                status_note="Paper jam",
+            ).status_code,
+            200,
+        )
+
+        # 3. Bootstrap Admin to create Shop 2 (farther, slightly higher price, faster 40 ppm duplex printer + BW-only single printer) & Shop 3 (closed)
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin.nd@example.test", "ADMIN_PASSWORD": "AdminNdPass123!"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+        self.login("admin.nd@example.test", "AdminNdPass123!")
+        self.post("/admin/shopkeepers", name="North Shopkeeper", email="shop2.nd@example.test", password="shop2-nd-password")
+        self.post("/admin/shopkeepers", name="Closed Shopkeeper", email="shop3.nd@example.test", password="shop3-nd-password")
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            shop2_id = db.execute("SELECT id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='shop2.nd@example.test')").fetchone()["id"]
+            shop3_id = db.execute("SELECT id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='shop3.nd@example.test')").fetchone()["id"]
+            campusprint.ensure_default_printer(shop2_id)
+            campusprint.ensure_default_printer(shop3_id)
+            shop2_single_pid = db.execute("SELECT id FROM printers WHERE shop_id=? ORDER BY id ASC LIMIT 1", (shop2_id,)).fetchone()["id"]
+
+        # Shop 2 configures address/coords, ₹3/page B&W, ₹30 binding, keeps p1 single-sided B&W only, adds fast duplex printer
+        self.login("shop2.nd@example.test", "shop2-nd-password")
+        self.assertEqual(
+            self.post(
+                "/shop/account/shop-profile",
+                shop_name="North Library Express",
+                location="Library Block",
+                address="Room 201",
+                contact_phone="9800000002",
+                contact_email="shop2.nd@example.test",
+                latitude="19.085000",
+                longitude="72.885000",
+                next="shop",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post(
+                "/shop/settings/pricing",
+                bw_page_price="3.00",
+                color_page_price="8.00",
+                a4_surcharge="0.00",
+                a3_multiplier="2.00",
+                spiral_binding_price="30.00",
+                duplex_discount="0.00",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post(
+                f"/shop/printers/{shop2_single_pid}/update",
+                name="North Single Only",
+                supports_bw="1",
+                supports_a4="1",
+                bw_ppm="20",
+                color_ppm="10",
+                status="available",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post(
+                "/shop/printers",
+                name="North Turbo Duplex",
+                supports_bw="1",
+                supports_color="1",
+                supports_a4="1",
+                supports_a3="1",
+                supports_duplex="1",
+                bw_ppm="40",
+                color_ppm="25",
+                status="available",
+            ).status_code,
+            200,
+        )
+        with campusprint.app.app_context():
+            shop2_turbo_pid = campusprint.db().execute("SELECT id FROM printers WHERE shop_id=? AND name='North Turbo Duplex'", (shop2_id,)).fetchone()["id"]
+
+        # Shop 3 configures coords and marks itself temporarily closed
+        self.login("shop3.nd@example.test", "shop3-nd-password")
+        self.assertEqual(
+            self.post(
+                "/shop/account/shop-profile",
+                shop_name="Night Closed Shop",
+                location="Hostel Wing",
+                address="Basement",
+                contact_phone="9800000003",
+                contact_email="shop3.nd@example.test",
+                latitude="19.076200",
+                longitude="72.877800",
+                next="shop",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post(
+                "/shop/settings/hours",
+                open_time="09:00",
+                close_time="20:00",
+                temporarily_closed="1",
+                closure_reason="Inventory break",
+            ).status_code,
+            200,
+        )
+
+        # Put 6 min downtime on Shop 1 so Shop 2 is definitively faster despite farther distance
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(
+            self.post(
+                "/shop/queue-settings",
+                printer_bw_ppm="15",
+                printer_color_ppm="10",
+                binding_minutes="10",
+                downtime_minutes="6",
+                printer_available="1",
+                printer_note="Toner swap",
+            ).status_code,
+            200,
+        )
+
+        # 4. Student dashboard renders discovery UI and compares shops WITHOUT location permission first (graceful fallback)
+        self.login("other@example.test", "other-password")
+        stu_page = self.client.get("/student")
+        self.assertEqual(stu_page.status_code, 200)
+        self.assertIn(b"nearby.js", stu_page.data)
+        self.assertIn(b"find-nearby-btn", stu_page.data)
+        self.assertIn(b"nearby-discovery", stu_page.data)
+
+        no_loc_resp = self.post(
+            "/orders/compare",
+            sample_pages="10",
+            copies="1",
+            mode="bw",
+            paper_size="A4",
+            sidedness="double",
+            binding="spiral",
+            sort_by="best",
+        )
+        self.assertEqual(no_loc_resp.status_code, 200)
+        no_loc = no_loc_resp.get_json()
+        self.assertFalse(no_loc["location_used"])
+        self.assertEqual(no_loc["scoring_mode"], "price_time_fallback")
+        self.assertEqual(len(no_loc["eligible"]), 2)  # Central Standard (Shop 1) + North Turbo Duplex (Shop 2)
+        self.assertGreaterEqual(len(no_loc["unavailable"]), 3)  # Broken Plotter, North Single Only (no duplex), Night Closed Shop
+        reasons_joined = " | ".join(u["unavailable_reason"] for u in no_loc["unavailable"])
+        self.assertIn("double-sided", reasons_joined)
+        self.assertIn("maintenance", reasons_joined)
+        self.assertIn("Shop closed", reasons_joined)
+        # Verify pricing without trusting client: Shop 1 = 10*2 + 30 = 5000p; Shop 2 = 10*3 + 30 = 6000p
+        prices_by_shop = {e["shop_id"]: e["total_paise"] for e in no_loc["eligible"]}
+        self.assertEqual(prices_by_shop[shop1_id], 5000)
+        self.assertEqual(prices_by_shop[shop2_id], 6000)
+
+        # 5. Student compares with multi-PDF uploads + ephemeral student coordinates near Shop 1 (19.0761, 72.8778)
+        pdf3 = make_pdf(3).getvalue()
+        pdf4 = make_pdf(4).getvalue()
+        one_page = make_pdf(1).getvalue()
+        self.client.get("/student")
+        with self.client.session_transaction() as sess:
+            csrf = sess["csrf"]
+        with_loc_resp = self.client.post(
+            "/orders/compare",
+            data={
+                "csrf": csrf,
+                "copies": "2",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "double",
+                "binding": "spiral",
+                "sort_by": "nearest",
+                "student_lat": "19.076100",
+                "student_lng": "72.877800",
+                "pdfs": [(io.BytesIO(pdf3), "first.pdf"), (io.BytesIO(pdf4), "second.pdf")],
+                "page_modes": ["first_n", "custom"],
+                "first_n_pages": ["2", ""],
+                "page_ranges": ["", "1,3"],
+            },
+            content_type="multipart/form-data",
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(with_loc_resp.status_code, 200)
+        cmp_data = with_loc_resp.get_json()
+        self.assertTrue(cmp_data["location_used"])
+        self.assertEqual(cmp_data["scoring_mode"], "weighted_location")
+        self.assertEqual(cmp_data["selected_pages"], 4)  # 2 + 2 pages
+        self.assertEqual(cmp_data["total_printed_pages"], 8)  # 4 * 2 copies
+        # Nearest must put Shop 1 first (approx 15m vs >1.2km)
+        self.assertEqual(cmp_data["eligible"][0]["shop_id"], shop1_id)
+        self.assertIn("Nearest", cmp_data["eligible"][0]["highlights"])
+        self.assertIn("Cheapest", cmp_data["eligible"][0]["highlights"])
+        # Verify Shop 1 independent pricing: 8 * ₹2 + 2 * ₹30 = ₹76 (7600p); Shop 2 = 8 * ₹3 + 2 * ₹30 = ₹84 (8400p)
+        by_sid = {e["shop_id"]: e for e in cmp_data["eligible"]}
+        self.assertEqual(by_sid[shop1_id]["total_paise"], 7600)
+        self.assertEqual(by_sid[shop2_id]["total_paise"], 8400)
+        # Concurrent earliest pickup check: Shop 1 has 6 min downtime + 1 min print = 7 min vs 1 min walk -> max(7,1)=7
+        self.assertEqual(by_sid[shop1_id]["earliest_pickup_minutes"], max(by_sid[shop1_id]["completion_minutes"], by_sid[shop1_id]["walking_minutes"]))
+        # Verify fastest (completion time without walk distance) & cheapest sorts
+        fastest_resp = self.post("/orders/compare", sample_pages="10", copies="1", mode="bw", paper_size="A4", sidedness="double", binding="none", sort_by="fastest").get_json()
+        self.assertEqual(fastest_resp["eligible"][0]["shop_id"], shop2_id)
+        self.assertIn("Fastest", fastest_resp["eligible"][0]["highlights"])
+        self.assertLess(fastest_resp["eligible"][0]["completion_minutes"], fastest_resp["eligible"][1]["completion_minutes"])
+        cheapest_resp = self.post("/orders/compare", sample_pages="10", copies="1", mode="bw", paper_size="A4", sidedness="double", binding="none", sort_by="cheapest", student_lat="19.085000", student_lng="72.885000").get_json()
+        self.assertEqual(cheapest_resp["eligible"][0]["shop_id"], shop1_id)
+        self.assertIn("Cheapest", cheapest_resp["eligible"][0]["highlights"])
+
+        # Partial coordinate error returns 400 JSON; coordinates never stored in DB or session
+        bad_coords = self.post("/orders/compare", sample_pages="1", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", student_lat="19.0760")
+        self.assertEqual(bad_coords.status_code, 400)
+        with self.client.session_transaction() as sess:
+            self.assertNotIn("student_lat", sess)
+            self.assertNotIn("student_lng", sess)
+
+        # 6. Checkout validation rejects cross-shop printer mismatch & incompatible printer, never silently switches
+        cross_shop_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "shop_id": str(shop1_id),
+                "printer_id": str(shop2_turbo_pid),
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                "payment_method": "Cash",
+                "pdfs": (io.BytesIO(one_page), "cross.pdf"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(cross_shop_resp.status_code, 400)
+        self.assertIn(b"does not belong to the chosen print shop", cross_shop_resp.data)
+
+        incompat_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "shop_id": str(shop2_id),
+                "printer_id": str(shop2_single_pid),
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "double",
+                "binding": "none",
+                "payment_method": "Cash",
+                "pdfs": (io.BytesIO(one_page), "duplex.pdf"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(incompat_resp.status_code, 400)
+        self.assertIn(b"does not support double-sided printing", incompat_resp.data)
+
+        # 7. Valid Cash at Pickup order directed to Shop 2 + North Turbo Duplex: queued to that printer upon shopkeeper acceptance
+        cash_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "shop_id": str(shop2_id),
+                "printer_id": str(shop2_turbo_pid),
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "double",
+                "binding": "none",
+                "payment_method": "Cash",
+                "pdfs": (io.BytesIO(one_page), "cash-turbo.pdf"),
+            },
+            content_type="multipart/form-data",
+            follow_redirects=False,
+        )
+        self.assertEqual(cash_resp.status_code, 302)
+        with campusprint.app.app_context():
+            cash_ord = campusprint.db().execute("SELECT id, shop_id, printer_id, total_paise, status FROM orders ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(cash_ord["shop_id"], shop2_id)
+            self.assertEqual(cash_ord["printer_id"], shop2_turbo_pid)
+            self.assertEqual(cash_ord["total_paise"], 300)
+            self.assertEqual(cash_ord["status"], "Awaiting acceptance")
+            oid_cash = cash_ord["id"]
+        self.login("shop2.nd@example.test", "shop2-nd-password")
+        self.assertEqual(self.post(f"/shop/{oid_cash}/accept-cash").status_code, 200)
+        with campusprint.app.app_context():
+            q_cash = campusprint.db().execute("SELECT status, shop_id, printer_id FROM orders WHERE id=?", (oid_cash,)).fetchone()
+            self.assertEqual(q_cash["status"], "Queued")
+            self.assertEqual(q_cash["shop_id"], shop2_id)
+            self.assertEqual(q_cash["printer_id"], shop2_turbo_pid)
+            self.assertIsNotNone(campusprint.db().execute("SELECT 1 FROM print_queue WHERE order_id=?", (oid_cash,)).fetchone())
+
+        # 8. Valid UPI order directed to Shop 2 + North Turbo Duplex: Razorpay must receive Shop 2's authoritative total (8400p) and queue there
+        self.login("other@example.test", "other-password")
+        self.client.get("/student")
+        with self.client.session_transaction() as sess:
+            csrf = sess["csrf"]
+        upi_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "shop_id": str(shop2_id),
+                "printer_id": str(shop2_turbo_pid),
+                "copies": "2",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "double",
+                "binding": "spiral",
+                "payment_method": "UPI",
+                "pdfs": [(io.BytesIO(pdf3), "first.pdf"), (io.BytesIO(pdf4), "second.pdf")],
+                "page_modes": ["first_n", "custom"],
+                "first_n_pages": ["2", ""],
+                "page_ranges": ["", "1,3"],
+            },
+            content_type="multipart/form-data",
+            follow_redirects=False,
+        )
+        self.assertEqual(upi_resp.status_code, 302)
+        with campusprint.app.app_context():
+            created_ord = campusprint.db().execute("SELECT * FROM orders ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(created_ord["shop_id"], shop2_id)
+            self.assertEqual(created_ord["printer_id"], shop2_turbo_pid)
+            self.assertEqual(created_ord["total_paise"], 8400)
+            oid_upi = created_ord["id"]
+
+        captured_amounts = []
+
+        def fake_rzp(method, path, payload=None):
+            if method == "POST" and path == "/orders":
+                captured_amounts.append(payload["amount"])
+                return {"id": "order_shop2_nd", "amount": payload["amount"], "currency": "INR", "status": "created"}
+            if method == "GET" and path.startswith("/payments/"):
+                return {"id": "pay_shop2_nd", "order_id": "order_shop2_nd", "amount": 8400, "currency": "INR", "status": "captured", "method": "upi"}
+            return {}
+
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_nearby123", "RAZORPAY_KEY_SECRET": "nearby_secret_456"}, clear=False):
+            with patch.object(campusprint, "razorpay_request", side_effect=fake_rzp):
+                gw_ord = self.post(f"/orders/{oid_upi}/gateway/order")
+                self.assertEqual(gw_ord.status_code, 200)
+                self.assertEqual(captured_amounts, [8400])
+                sig = hmac.new(b"nearby_secret_456", b"order_shop2_nd|pay_shop2_nd", hashlib.sha256).hexdigest()
+                ver = self.post(
+                    f"/orders/{oid_upi}/gateway/verify",
+                    razorpay_order_id="order_shop2_nd",
+                    razorpay_payment_id="pay_shop2_nd",
+                    razorpay_signature=sig,
+                )
+                self.assertEqual(ver.status_code, 200)
+
+        with campusprint.app.app_context():
+            queued_ord = campusprint.db().execute("SELECT status, payment, shop_id, printer_id FROM orders WHERE id=?", (oid_upi,)).fetchone()
+            self.assertEqual(queued_ord["status"], "Queued")
+            self.assertEqual(queued_ord["payment"], "Verified")
+            self.assertEqual(queued_ord["shop_id"], shop2_id)
+            self.assertEqual(queued_ord["printer_id"], shop2_turbo_pid)
+
+        # Shop 2 sees the routed orders & assigned printer on /shop; Shop 1 does not
+        self.login("shop2.nd@example.test", "shop2-nd-password")
+        s2_html = self.client.get("/shop").data
+        self.assertIn(b"North Turbo Duplex", s2_html)
+        self.assertIn(f"#{oid_upi}".encode(), s2_html)
+        self.assertIn(f"#{oid_cash}".encode(), s2_html)
+        self.login("shop@example.test", "shop-password")
+        s1_html = self.client.get("/shop").data
+        self.assertIn(b"Showing 0 of 0 orders.", s1_html)
+        self.assertNotIn(b"cash-turbo.pdf", s1_html)
+        self.assertNotIn(b"second.pdf", s1_html)
+
 
 if __name__ == "__main__":
     unittest.main()

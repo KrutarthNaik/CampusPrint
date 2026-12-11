@@ -1,4 +1,4 @@
-import csv, hmac, io, json, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64, urllib.request, urllib.error
+import csv, hmac, io, json, math, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -410,7 +410,7 @@ def handle_bad_request(err):
     message=getattr(err,'description',None) or 'Invalid request. Check your form inputs and try again.'
     csrf_expired=bool(getattr(g,'csrf_failed',False))
     wants_json=(
-        request.path in ('/orders/quote',)
+        request.path in ('/orders/quote','/orders/compare')
         or request.path.endswith(('/gateway/order','/gateway/status'))
         or request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']
     )
@@ -836,6 +836,7 @@ def shop_printers_overview(shop_id):
         item['assigned_orders']=assigned
         item['assigned_count']=len(assigned)
         item['assigned_pages']=total_pages
+        item['estimated_seconds']=total_seconds
         item['estimated_minutes']=(total_seconds+59)//60
         item['historical_orders_count']=hist_counts.get(pid,0)
         enriched.append(item)
@@ -1236,8 +1237,9 @@ def render_student(pickup_data=None,form_prefill=None,order_error=None):
     active_orders_count=sum(1 for o in all_orders if o['status'] in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready'))
     open_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE user_id=? AND status IN ('Open','In review')",(session['uid'],)).fetchone()[0]
     shop_names={int(s['id']):s['name'] for s in shops}
+    printer_names={int(p['id']):p['name'] for p in db().execute('SELECT id,name FROM printers').fetchall()}
     submission_token=secrets.token_hex(16)
-    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},shops=shops,selected_shop=selected_shop,shop_names=shop_names,pricing=pricing_config(selected_sid))
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},shops=shops,selected_shop=selected_shop,shop_names=shop_names,printer_names=printer_names,pricing=pricing_config(selected_sid))
 
 def student_account_context(uid):
     user=db().execute('SELECT id,name,email,role,status,created,college,department,roll_number,deletion_status,deletion_reason,deletion_requested_at,deletion_decided_at,deletion_decision_note FROM users WHERE id=?',(uid,)).fetchone()
@@ -1573,6 +1575,243 @@ def order_quote():
         return payload,200
     except ValueError as exc: return {'error':str(exc)},400
 
+WALKING_SPEED_MPM=80.0
+
+def haversine_meters(lat1,lng1,lat2,lng2):
+    """Calculate great-circle distance in meters using the Haversine formula."""
+    r=6371000.0
+    p1,p2=math.radians(float(lat1)),math.radians(float(lat2))
+    dp=math.radians(float(lat2)-float(lat1))
+    dl=math.radians(float(lng2)-float(lng1))
+    a=math.sin(dp/2)**2+math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    return 2.0*r*math.atan2(math.sqrt(a),math.sqrt(max(0.0,1.0-a)))
+
+def format_distance_label(meters):
+    if meters is None:
+        return None
+    if meters<1000.0:
+        return f'{int(round(meters))} m'
+    return f'{meters/1000.0:.2f} km'
+
+def estimate_walking_minutes(meters):
+    if meters is None:
+        return None
+    if meters<=0:
+        return 0
+    return int(math.ceil(meters/WALKING_SPEED_MPM))
+
+def printer_orderable_error(printer,ord_options,shop_id=None,has_printing_job=None):
+    """Return a user-facing reason if a printer cannot immediately accept an order, else None."""
+    sid=int(shop_id if shop_id is not None else printer['shop_id'])
+    is_open,hours_note=shop_open_state(shop_id=sid)
+    if not is_open:
+        return f'Shop closed ({hours_note})'
+    cfg=queue_config(sid)
+    if not cfg['printer_available']:
+        return 'Shop queue temporarily paused'
+    if not int(printer['is_active']):
+        return 'Printer deactivated'
+    st=(printer['status'] or '').strip().lower()
+    if st=='busy':
+        if has_printing_job is None:
+            has_printing_job=bool(db().execute("SELECT 1 FROM orders WHERE printer_id=? AND shop_id=? AND status='Printing' LIMIT 1",(int(printer['id']),sid)).fetchone())
+        if not has_printing_job:
+            note=(row_get(printer,'status_note','') or '').strip()
+            return 'Printer busy'+(f' ({note})' if note else '')
+    elif st!='available':
+        note=(row_get(printer,'status_note','') or '').strip()
+        return f'Printer {st}'+(f' ({note})' if note else '')
+    return printer_compatibility_error(printer,ord_options)
+
+def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,sort_by='best',now=None):
+    """Compare eligible printers across active shops using Haversine distance, ETA, and independent shop pricing."""
+    now=int(time.time() if now is None else now)
+    sort_key=(sort_by or 'best').strip().lower()
+    if sort_key not in ('best','nearest','cheapest','fastest'):
+        sort_key='best'
+    has_student_loc=(student_lat is not None and student_lng is not None)
+    selected_pages=sum(int(doc['selected_pages']) for doc in documents)
+    paper=paper_requirements(documents,options['copies'])
+    shops=active_shops_list()
+    eligible=[]
+    unavailable=[]
+
+    for s in shops:
+        sid=int(s['id'])
+        is_open,hours_note=shop_open_state(now=now,shop_id=sid)
+        cfg=queue_config(sid)
+        rates=pricing_config(sid)
+        unit_rate=effective_page_rate_paise(options['mode'],options['paper_size'],rates=rates,shop_id=sid)
+        page_charge,binding_charge=price_breakdown(
+            selected_pages,options['copies'],options['mode'],options['binding'],
+            options['paper_size'],rates=rates,sidedness=options['sidedness'],
+            sheets_saved=paper['sheets_saved'],shop_id=sid
+        )
+        total_paise=page_charge+binding_charge
+        shop_lat=row_get(s,'latitude',None)
+        shop_lng=row_get(s,'longitude',None)
+        has_shop_coords=(shop_lat is not None and shop_lng is not None and shop_lat!='' and shop_lng!='')
+        distance_m=haversine_meters(student_lat,student_lng,float(shop_lat),float(shop_lng)) if (has_student_loc and has_shop_coords) else None
+        walking_min=estimate_walking_minutes(distance_m)
+        downtime_sec=max(0,int(cfg['printer_paused_until'])-now)
+        downtime_min=(downtime_sec+59)//60 if downtime_sec>0 else 0
+        overview=shop_printers_overview(sid)
+        shop_hours=f"{setting('shop_open_time','00:00',shop_id=sid)}-{setting('shop_close_time','23:59',shop_id=sid)}"
+
+        for p in overview['printers']:
+            if not int(p['is_active']):
+                continue
+            has_printing_job=any(ord_row['status']=='Printing' for ord_row in p.get('assigned_orders',[]))
+            reason=printer_orderable_error(p,options,shop_id=sid,has_printing_job=has_printing_job)
+            speed=int(p['color_ppm']) if options['mode']=='color' else int(p['bw_ppm'])
+            printed_pages=selected_pages*int(options['copies'])
+            job_print_sec=(printed_pages*60+max(1,speed)-1)//max(1,speed)
+            job_bind_sec=(int(cfg['binding_minutes'])*60) if options['binding']=='spiral' else 0
+            job_duration_sec=job_print_sec+job_bind_sec
+            queue_sec=downtime_sec+int(p.get('estimated_seconds',int(p['estimated_minutes'])*60))
+            completion_sec=queue_sec+job_duration_sec
+            queue_wait_min=(queue_sec+59)//60
+            print_min=(job_duration_sec+59)//60
+            completion_min=(completion_sec+59)//60
+            earliest_pickup_min=max(completion_min,walking_min) if walking_min is not None else completion_min
+            caps=[]
+            if p['supports_bw']: caps.append('B&W')
+            if p['supports_color']: caps.append('Color')
+            if p['supports_a4']: caps.append('A4')
+            if p['supports_a3']: caps.append('A3')
+            if p['supports_duplex']: caps.append('Duplex')
+
+            entry={
+                'shop_id':sid,
+                'shop_name':s['name'],
+                'shop_location':row_get(s,'location','') or '',
+                'shop_address':row_get(s,'address','') or '',
+                'shop_lat':float(shop_lat) if has_shop_coords else None,
+                'shop_lng':float(shop_lng) if has_shop_coords else None,
+                'shop_open':is_open,
+                'shop_hours':shop_hours,
+                'shop_hours_note':hours_note,
+                'printer_id':int(p['id']),
+                'printer_name':p['name'],
+                'printer_status':p['status'],
+                'printer_status_note':row_get(p,'status_note','') or '',
+                'capabilities':caps,
+                'speed_ppm':speed,
+                'queue_orders':int(p['assigned_count']),
+                'queue_pages':int(p['assigned_pages']),
+                'downtime_minutes':downtime_min,
+                'queue_wait_minutes':queue_wait_min,
+                'print_minutes':print_min,
+                'completion_minutes':completion_min,
+                'pickup_epoch':now+completion_sec,
+                'distance_m':round(distance_m,1) if distance_m is not None else None,
+                'distance_label':format_distance_label(distance_m),
+                'walking_minutes':walking_min,
+                'earliest_pickup_minutes':earliest_pickup_min,
+                'rate_per_page_paise':unit_rate,
+                'binding_rate_paise':rates['spiral_binding_price_paise'] if options['binding']=='spiral' else 0,
+                'page_charge_paise':page_charge,
+                'binding_charge_paise':binding_charge,
+                'total_paise':total_paise,
+                'total':total_paise//100,
+                'total_label':money(total_paise),
+                'highlights':[],
+                'score':None,
+                'orderable':reason is None,
+                'unavailable_reason':reason or '',
+            }
+            if reason is None:
+                eligible.append(entry)
+            else:
+                unavailable.append(entry)
+
+    if eligible:
+        min_price=min(e['total_paise'] for e in eligible)
+        max_price=max(e['total_paise'] for e in eligible)
+        min_pickup=min(e['earliest_pickup_minutes'] for e in eligible)
+        max_pickup=max(e['earliest_pickup_minutes'] for e in eligible)
+        dists=[e['distance_m'] for e in eligible if e['distance_m'] is not None]
+        min_dist=min(dists) if dists else None
+        max_dist=max(dists) if dists else None
+
+        def norm_val(val,lo,hi):
+            return 0.0 if hi<=lo else (val-lo)/float(hi-lo)
+
+        for e in eligible:
+            np=norm_val(e['total_paise'],min_price,max_price)
+            nt=norm_val(e['earliest_pickup_minutes'],min_pickup,max_pickup)
+            if e['distance_m'] is not None and min_dist is not None:
+                nd=norm_val(e['distance_m'],min_dist,max_dist)
+                raw_score=0.35*np+0.35*nt+0.30*nd
+            else:
+                raw_score=0.50*np+0.50*nt
+            e['score']=round(raw_score,4)
+            e['match_percent']=int(round(100.0*(1.0-raw_score)))
+
+        def key_best(e):
+            return (e['score'],e['total_paise'],e['earliest_pickup_minutes'],e['distance_m'] if e['distance_m'] is not None else float('inf'),e['shop_id'],e['printer_id'])
+        def key_cheapest(e):
+            return (e['total_paise'],e['earliest_pickup_minutes'],e['distance_m'] if e['distance_m'] is not None else float('inf'),e['shop_id'],e['printer_id'])
+        def key_fastest(e):
+            return (e['earliest_pickup_minutes'],e['completion_minutes'],e['total_paise'],e['distance_m'] if e['distance_m'] is not None else float('inf'),e['shop_id'],e['printer_id'])
+        def key_nearest(e):
+            return (0 if e['distance_m'] is not None else 1,e['distance_m'] if e['distance_m'] is not None else float('inf'),e['score'],e['earliest_pickup_minutes'],e['total_paise'],e['shop_id'],e['printer_id'])
+
+        best_item=min(eligible,key=key_best)
+        cheap_item=min(eligible,key=key_cheapest)
+        fast_item=min(eligible,key=key_fastest)
+        with_dist=[e for e in eligible if e['distance_m'] is not None]
+        near_item=min(with_dist,key=key_nearest) if with_dist else None
+
+        best_item['highlights'].append('Best match')
+        cheap_item['highlights'].append('Cheapest')
+        fast_item['highlights'].append('Fastest')
+        if near_item is not None:
+            near_item['highlights'].append('Nearest')
+
+        sorters={'best':key_best,'nearest':key_nearest,'cheapest':key_cheapest,'fastest':key_fastest}
+        eligible.sort(key=sorters[sort_key])
+
+    return {
+        'eligible':eligible,
+        'unavailable':unavailable,
+        'sort_by':sort_key,
+        'location_used':has_student_loc,
+        'scoring_mode':'weighted_location' if (has_student_loc and any(e['distance_m'] is not None for e in eligible)) else 'price_time_fallback',
+        'selected_pages':selected_pages,
+        'copies':options['copies'],
+        'total_printed_pages':selected_pages*int(options['copies']),
+        **paper,
+    }
+
+@app.post('/orders/compare')
+@auth('student')
+def compare_orders():
+    actor=f"user:{session.get('uid')}"
+    if is_rate_limited('compare',actor,60,60):
+        return abort_rate_limited(60,'Too many comparison requests. Please wait a moment and try again.')
+    record_rate_event('compare',actor,60)
+    try:
+        options=order_options(request.form)
+        student_lat,student_lng=parse_coordinates(request.form.get('student_lat',''),request.form.get('student_lng',''))
+        files=[f for f in (request.files.getlist('pdfs') or request.files.getlist('pdf')) if f and f.filename]
+        uses_sample_pages=False
+        if files:
+            documents=validate_documents(files,request.form.getlist('page_ranges'),page_modes=request.form.getlist('page_modes'),first_n_values=request.form.getlist('first_n_pages'))
+        else:
+            uses_sample_pages=True
+            try:
+                sample_pages=max(1,min(1000,int((request.form.get('sample_pages') or '1').strip())))
+            except (TypeError,ValueError):
+                sample_pages=1
+            documents=[{'filename':'sample.pdf','pages':sample_pages,'selected_pages':sample_pages,'page_range':'','selection_mode':'all'}]
+        sort_by=request.form.get('sort_by','best')
+        result=compare_nearby_printers(options,documents,student_lat=student_lat,student_lng=student_lng,sort_by=sort_by)
+        result['uses_sample_pages']=uses_sample_pages
+        return result,200
+    except ValueError as exc:
+        return {'error':str(exc)},400
+
 @app.post('/orders')
 @auth('student')
 def create_order():
@@ -1591,6 +1830,20 @@ def create_order():
         is_open,hours_note=shop_open_state(shop_id=sid)
         if not is_open: raise ValueError(f'The shop is currently not accepting new orders ({hours_note}).')
         options,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'),shop_id=sid)
+        raw_pid=(request.form.get('printer_id') or '').strip()
+        assigned_pid=None
+        assigned_printer_name=None
+        if raw_pid:
+            if not raw_pid.isdigit() or int(raw_pid)<=0:
+                raise ValueError('Select a valid printer for the chosen shop.')
+            chosen_printer=db().execute('SELECT * FROM printers WHERE id=? AND shop_id=?',(int(raw_pid),sid)).fetchone()
+            if not chosen_printer:
+                raise ValueError('Selected printer does not belong to the chosen print shop.')
+            compat_err=printer_orderable_error(chosen_printer,options,shop_id=sid)
+            if compat_err:
+                raise ValueError(compat_err)
+            assigned_pid=int(chosen_printer['id'])
+            assigned_printer_name=chosen_printer['name']
         total=total_paise//100
         stored_documents=[]
         for doc in documents:
@@ -1605,12 +1858,13 @@ def create_order():
         total_pages=sum(doc['pages'] for doc in documents)
         display_name=documents[0]['filename'] if len(documents)==1 else f"{documents[0]['filename']} + {len(documents)-1} more"
         initial_status='Awaiting acceptance' if options['payment_method']=='Cash' else 'Awaiting payment'
-        cur=db().execute('''INSERT INTO orders(user_id,shop_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],sid,display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,page_charge,binding_charge,options['payment_method'],initial_status))
+        cur=db().execute('''INSERT INTO orders(user_id,shop_id,printer_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],sid,assigned_pid,display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,page_charge,binding_charge,options['payment_method'],initial_status))
         for doc,stored in stored_documents:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
-        log_order_audit(cur.lastrowid,'order_created',old_status=None,new_status=initial_status,old_payment=None,new_payment='Unpaid',amount_paise=total_paise,details=f'{options["payment_method"]} · {len(stored_documents)} PDF(s)')
+        printer_detail=f' · Printer #{assigned_pid} ({assigned_printer_name})' if assigned_pid else ''
+        log_order_audit(cur.lastrowid,'order_created',old_status=None,new_status=initial_status,old_payment=None,new_payment='Unpaid',amount_paise=total_paise,details=f'{options["payment_method"]} · {len(stored_documents)} PDF(s){printer_detail}')
         db().commit()
         if sub_tok:
             used_tokens=list(session.get('used_order_tokens',[]))
@@ -1809,11 +2063,13 @@ def payment(oid):
                 db().commit(); return redirect(url_for('student'))
             except sqlite3.IntegrityError: db().rollback(); flash('Reference already used.')
     order_shop=shop_by_id(o['shop_id']) or default_shop()
+    assigned_pid=row_get(o,'printer_id',None)
+    order_printer=db().execute('SELECT * FROM printers WHERE id=?',(int(assigned_pid),)).fetchone() if assigned_pid else None
     shop_upi=(order_shop['upi_id'] or UPI or '').strip() if order_shop else UPI
     shop_name=(order_shop['name'] or 'CampusPrint') if order_shop else 'CampusPrint'
     link='upi://pay?'+urlencode(dict(pa=shop_upi,pn=shop_name,am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if shop_upi and o['payment_method']=='UPI' else None
     cfg=gateway_config()
-    return render_template('payment.html',o=o,documents=documents,link=link,order_shop=order_shop,gateway={'enabled':cfg['enabled'],'mode':cfg['mode'],'is_test':cfg['mode']=='sandbox'})
+    return render_template('payment.html',o=o,documents=documents,link=link,order_shop=order_shop,order_printer=order_printer,gateway={'enabled':cfg['enabled'],'mode':cfg['mode'],'is_test':cfg['mode']=='sandbox'})
 
 @app.post('/orders/<int:oid>/gateway/order')
 @auth('student')
@@ -2095,6 +2351,8 @@ def receipt(oid):
     collector=db().execute('SELECT name FROM users WHERE id=?',(o['collected_by'],)).fetchone() if o['collected_by'] else None
     student_user=db().execute('SELECT name,email FROM users WHERE id=?',(o['user_id'],)).fetchone()
     order_shop=shop_by_id(effective_shop_id(o))
+    assigned_pid=row_get(o,'printer_id',None)
+    order_printer=db().execute('SELECT * FROM printers WHERE id=?',(int(assigned_pid),)).fetchone() if assigned_pid else None
     documents=documents_for([oid]).get(oid,[])
     gross,refunded,net=order_financials(o)
     if verifier:
@@ -2103,7 +2361,7 @@ def receipt(oid):
         verifier_label='Razorpay Automated Gateway (Test Mode)' if row_get(o,'gateway_mode','')=='test' else 'Razorpay Automated Gateway'
     else:
         verifier_label='Shopkeeper'
-    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier_label,collector=collector['name'] if collector else None,pickup_confirmed=(session['role']=='shop')))
+    response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,order_shop=order_shop,order_printer=order_printer,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier_label,collector=collector['name'] if collector else None,pickup_confirmed=(session['role']=='shop')))
     if request.args.get('download')=='1':
         response.headers['Content-Disposition']=f'attachment; filename="CampusPrint-receipt-{oid}.html"'
     return response

@@ -2,6 +2,10 @@
   const form = document.querySelector('#order-form');
   if (!form) return;
 
+  const shopSelect = form.querySelector('[name="shop_id"]');
+  const printerInput = form.querySelector('#selected-printer-id');
+  const destinationSummary = form.querySelector('#selected-destination-summary');
+
   const fileInput = form.querySelector('#pdfs');
   const dropZone = form.querySelector('#drop-zone');
   const list = form.querySelector('#document-list');
@@ -17,6 +21,7 @@
   let quoteRequestId = 0;
   let activeQuotePromise = null;
   let isSubmitting = false;
+  const externalListeners = [];
 
   const formatRupees = (paise) => (Number(paise || 0) / 100).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
@@ -160,6 +165,7 @@
       quoteTimer = null;
       requestQuote();
     }, delayMs);
+    externalListeners.forEach((cb) => cb());
   };
 
   const renderQuote = (result) => {
@@ -450,7 +456,10 @@
     syncFiles();
     renderFiles();
     if (files.length) scheduleQuote(100);
-    else resetQuotePlaceholder();
+    else {
+      resetQuotePlaceholder();
+      externalListeners.forEach((cb) => cb());
+    }
   };
 
   fileInput.addEventListener('change', () => {
@@ -472,17 +481,36 @@
 
   const quoteTriggers = new Set(['copies', 'mode', 'paper_size', 'sidedness', 'binding', 'shop_id']);
   form.addEventListener('input', (event) => {
-    if (event.target.name === 'copies') scheduleQuote(250);
+    if (event.target.name === 'copies') {
+      scheduleQuote(250);
+      if (!files.length) externalListeners.forEach((cb) => cb());
+    }
   });
   form.addEventListener('change', (event) => {
     if (event.target.name === 'payment_method') {
       updateSubmitLabel();
       return;
     }
+    if (event.target.name === 'shop_id' && !form.dataset.programmaticSelect && printerInput) {
+      printerInput.value = '';
+      if (destinationSummary) {
+        destinationSummary.replaceChildren();
+        destinationSummary.hidden = true;
+      }
+    }
     if (quoteTriggers.has(event.target.name)) {
       scheduleQuote(150);
+      if (!files.length) externalListeners.forEach((cb) => cb());
     }
   });
+
+  window.campusPrintOrderForm = {
+    buildFormData: buildOrderFormData,
+    hasFiles: () => files.length > 0,
+    hasPendingModeInput,
+    requestQuote,
+    onChange: (cb) => { if (typeof cb === 'function') externalListeners.push(cb); },
+  };
 
   quoteButton.addEventListener('click', () => {
     requestQuote();
