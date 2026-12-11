@@ -3944,6 +3944,118 @@ class CampusPrintWorkflowTests(unittest.TestCase):
                 self.assertEqual(self.post("/shop/pickup/verify-code", pin_code=wrong).status_code, 400)
             self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="000004").status_code, 429)
 
+    def test_pwa_manifest_service_worker_offline_privacy_and_shortcuts(self):
+        # 1. Web App Manifest validity, icons, maskable icons, theme colors & shortcuts
+        man_resp = self.client.get("/manifest.webmanifest")
+        self.assertEqual(man_resp.status_code, 200)
+        self.assertIn("application/manifest+json", man_resp.headers["Content-Type"])
+        manifest = json.loads(man_resp.data.decode("utf-8"))
+        self.assertEqual(manifest["short_name"], "CampusPrint")
+        self.assertEqual(manifest["start_url"], "/")
+        self.assertEqual(manifest["scope"], "/")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["theme_color"], "#087c66")
+        self.assertEqual(manifest["background_color"], "#f3f6f3")
+
+        icons_by_key = {(ic["sizes"], ic.get("purpose", "any")): ic for ic in manifest["icons"]}
+        for size in ("192x192", "512x512"):
+            for purpose in ("any", "maskable"):
+                self.assertIn((size, purpose), icons_by_key)
+                ic_resp = self.client.get(icons_by_key[(size, purpose)]["src"])
+                ic_data = ic_resp.data
+                ic_resp.close()
+                self.assertEqual(ic_resp.status_code, 200)
+                self.assertTrue(ic_data.startswith(b"\x89PNG\r\n\x1a\n"))
+                w = int.from_bytes(ic_data[16:20], "big")
+                h = int.from_bytes(ic_data[20:24], "big")
+                expected_px = int(size.split("x")[0])
+                self.assertEqual((w, h), (expected_px, expected_px))
+
+        apple_resp = self.client.get("/static/icons/apple-touch-icon.png")
+        apple_data = apple_resp.data
+        apple_resp.close()
+        self.assertEqual(apple_resp.status_code, 200)
+        self.assertTrue(apple_data.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual((int.from_bytes(apple_data[16:20], "big"), int.from_bytes(apple_data[20:24], "big")), (180, 180))
+        svg_resp = self.client.get("/static/icons/icon.svg")
+        svg_resp.close()
+        self.assertEqual(svg_resp.status_code, 200)
+
+        # 2. Root-scoped service worker headers & strict security/privacy rules
+        sw_resp = self.client.get("/sw.js")
+        sw_js = sw_resp.data.decode("utf-8")
+        sw_resp.close()
+        self.assertEqual(sw_resp.status_code, 200)
+        self.assertIn("javascript", sw_resp.headers["Content-Type"].lower())
+        self.assertEqual(sw_resp.headers.get("Service-Worker-Allowed"), "/")
+        self.assertIn("no-store", sw_resp.headers.get("Cache-Control", ""))
+        self.assertIn("CACHE_VERSION", sw_js)
+        self.assertIn("ALLOWED_STATIC_PATHS", sw_js)
+        self.assertIn("SKIP_WAITING", sw_js)
+        self.assertIn("request.method !== 'GET'", sw_js)
+        self.assertIn("url.origin !== self.location.origin", sw_js)
+        self.assertIn("request.mode === 'navigate'", sw_js)
+        self.assertIn("caches.match('/offline')", sw_js)
+        # Sensitive routes must NEVER appear in precache or static allowlist
+        for forbidden in ("/student", "/shop", "/admin", "/orders", "/queue/status", "/notifications/status", ".pdf"):
+            self.assertNotIn(f"'{forbidden}'", sw_js)
+
+        # 3. PWA controller script & offline fallback page are public, clean, and contain no private user state
+        pwa_js_resp = self.client.get("/static/pwa.js")
+        pwa_js = pwa_js_resp.data
+        pwa_js_resp.close()
+        self.assertEqual(pwa_js_resp.status_code, 200)
+        self.assertIn(b"beforeinstallprompt", pwa_js)
+        self.assertIn(b"navigator.serviceWorker.register('/sw.js', { scope: '/' })", pwa_js)
+        self.assertIn(b"SKIP_WAITING", pwa_js)
+
+        offline_resp = self.client.get("/offline")
+        self.assertEqual(offline_resp.status_code, 200)
+        self.assertIn(b"You are currently offline", offline_resp.data)
+        self.assertIn(b"Active internet connection required", offline_resp.data)
+        self.assertNotIn(b"csrf", offline_resp.data.lower())
+
+        # 4. Base template renders PWA tags & CSP allows self worker/manifest; authenticated responses remain non-cacheable
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn(b'rel="manifest" href="/manifest.webmanifest"', home.data)
+        self.assertIn(b'rel="apple-touch-icon"', home.data)
+        self.assertIn(b'name="apple-mobile-web-app-capable" content="yes"', home.data)
+        self.assertIn(b'name="theme-color" content="#087c66"', home.data)
+        self.assertIn(b"pwa-install-btn", home.data)
+        self.assertIn(b"pwa-update-banner", home.data)
+        self.assertIn(b"pwa-connection-banner", home.data)
+        self.assertIn(b"/static/pwa.js", home.data)
+        csp = home.headers.get("Content-Security-Policy", "")
+        self.assertIn("worker-src 'self'", csp)
+        self.assertIn("manifest-src 'self'", csp)
+
+        # 5. App shortcuts preserve strict RBAC & authenticated HTML stays private, no-store, never leaked into /offline
+        shortcut_urls = [s["url"] for s in manifest["shortcuts"]]
+        self.assertEqual(set(shortcut_urls), {"/student", "/notifications", "/shop/pickup", "/shop"})
+        for su in shortcut_urls:
+            self.assertEqual(self.client.get(su, follow_redirects=False).status_code, 302)
+
+        self.login("other@example.test", "other-password")
+        stu_resp = self.client.get("/student")
+        self.assertEqual(stu_resp.status_code, 200)
+        self.assertIn("no-store", stu_resp.headers.get("Cache-Control", ""))
+        self.assertEqual(self.client.get("/shop").status_code, 403)
+        self.assertEqual(self.client.get("/shop/pickup").status_code, 403)
+
+        # Even when logged in, /offline never exposes student identity, session, or CSRF tokens
+        auth_offline = self.client.get("/offline")
+        self.assertEqual(auth_offline.status_code, 200)
+        self.assertNotIn(b"Other Student", auth_offline.data)
+        self.assertNotIn(b"other@example.test", auth_offline.data)
+        self.assertNotIn(b'name="csrf"', auth_offline.data)
+
+        self.login("shop@example.test", "shop-password")
+        shop_resp = self.client.get("/shop/pickup")
+        self.assertEqual(shop_resp.status_code, 200)
+        self.assertIn("no-store", shop_resp.headers.get("Cache-Control", ""))
+        self.assertEqual(self.client.get("/student").status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#087c66">
+  <title>Offline — CampusPrint</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <a href="/" class="brand">Campus<span>Print</span></a>
+    <span class="tag">Offline mode</span>
+  </header>
+  <main id="main-content">
+    <section class="panel narrow" aria-live="polite">
+      <div class="offline-hero">
+        <img src="/static/icons/icon-192.png" alt="CampusPrint app icon" width="72" height="72">
+        <div>
+          <p class="eyebrow">CONNECTION REQUIRED</p>
+          <h1>You are currently offline</h1>
+        </div>
+      </div>
+      <p>CampusPrint could not reach the server. Your account data, orders, pickup codes, and uploaded PDFs are never stored offline for security reasons.</p>
+      <p class="notice"><strong>Active internet connection required:</strong> Uploading documents, calculating shop quotes, submitting UPI or Razorpay payments, viewing live queue positions, and verifying pickup codes all require a live connection to CampusPrint.</p>
+      <p id="pwa-connection-banner" class="pwa-banner pwa-conn-offline" role="status" aria-live="polite">Waiting for network connection…</p>
+      <div class="nav">
+        <a id="offline-retry-btn" class="button" href="/">Retry connection</a>
+      </div>
+    </section>
+  </main>
+  <footer>CampusPrint · Print smarter, skip the queue.</footer>
+  <script src="/static/pwa.js" defer></script>
+</body>
+</html>

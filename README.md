@@ -78,6 +78,17 @@ $env:SECRET_KEY="ReplaceWithALongRandomSecret"
 ```
 Open http://127.0.0.1:5000. For macOS/Linux use `python3 -m venv .venv`, `source .venv/bin/activate`, `pip install -r requirements.txt`, `export` for env vars, and `python app.py`.
 
+## Progressive Web App (PWA) Installation & HTTPS Guide
+CampusPrint ships as an installable Progressive Web App (`/manifest.webmanifest`, root-scoped `/sw.js`, and branded `/offline` fallback) while remaining a normal server-rendered website:
+- **Localhost development testing (PC):** `http://127.0.0.1:5000` and `http://localhost:5000` are treated as secure contexts by Chromium/Edge/Firefox/Safari, enabling service worker registration, offline fallback testing, and the **Install CampusPrint** button on the development machine.
+- **Mobile devices & LAN / Production access (HTTPS required):** Browsers require a valid **HTTPS** certificate for service workers and PWA installation on any non-localhost origin (such as a phone accessing your LAN IP or a public domain). Terminate TLS at a reverse proxy (Nginx/Caddy/Cloudflare) or local HTTPS tunnel in front of `wsgi:application`, and set `SESSION_COOKIE_SECURE=1` and `TRUST_PROXY_HEADERS=1`.
+- **Browser installation:**
+  - **Chrome / Edge (Desktop & Android):** Click **Install CampusPrint** in the top navigation bar (or the address-bar install icon -> **Install**).
+  - **iOS / iPadOS Safari:** Open Share menu -> **Add to Home Screen**.
+  - **macOS Safari:** File -> **Add to Dock**.
+  - **Standalone mode:** When launched as an installed app, install buttons and guides are hidden automatically.
+- **Security & cache boundaries:** The service worker (`static/sw.js`) caches only explicitly allowlisted public static assets (`style.css`, JS scripts, app icons, `/manifest.webmanifest`) and the static `/offline` fallback. Authenticated HTML, PDFs, student records, 6-digit/QR pickup codes, Razorpay Checkout requests, and state-changing POST requests are never cached or queued offline; orders, payments, and pickup confirmations require an active server connection.
+
 ## Production Deployment, Storage, Cleanup & Backups
 - **Configuration:** Copy [`.env.example`](.env.example) to `.env` (never commit `.env` or real secrets). Set `CAMPUSPRINT_ENV=production`, `SECRET_KEY` (>= 32 chars), `SESSION_COOKIE_SECURE=1`, and `TRUST_PROXY_HEADERS=1` behind HTTPS.
 - **WSGI entrypoint:** Run `wsgi:application` (`gunicorn -c gunicorn.conf.py wsgi:application` on Linux, or `waitress-serve --host=127.0.0.1 --port=8000 wsgi:application` on Windows).

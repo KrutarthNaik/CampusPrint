@@ -1,0 +1,133 @@
+/* CampusPrint Service Worker — public static assets & offline fallback only. */
+const CACHE_VERSION = 'campusprint-static-v1';
+
+const PRECACHE_ASSETS = [
+  '/offline',
+  '/manifest.webmanifest',
+  '/static/style.css',
+  '/static/pwa.js',
+  '/static/icons/icon.svg',
+  '/static/icons/icon-192.png',
+  '/static/icons/icon-512.png',
+  '/static/icons/apple-touch-icon.png',
+];
+
+const ALLOWED_STATIC_PATHS = new Set([
+  '/offline',
+  '/manifest.webmanifest',
+  '/static/style.css',
+  '/static/pwa.js',
+  '/static/confirm.js',
+  '/static/copy_code.js',
+  '/static/location_picker.js',
+  '/static/nearby.js',
+  '/static/notifications.js',
+  '/static/payment.js',
+  '/static/pickup.js',
+  '/static/queue.js',
+  '/static/receipt.js',
+  '/static/upload.js',
+  '/static/icons/icon.svg',
+  '/static/icons/icon-192.png',
+  '/static/icons/icon-512.png',
+  '/static/icons/icon-192-maskable.png',
+  '/static/icons/icon-512-maskable.png',
+  '/static/icons/apple-touch-icon.png',
+]);
+
+function isCacheablePublicResponse(response) {
+  if (!response || !response.ok || response.type !== 'basic') {
+    return false;
+  }
+  const cacheControl = (response.headers.get('Cache-Control') || '').toLowerCase();
+  if (cacheControl.includes('no-store') || cacheControl.includes('private')) {
+    return false;
+  }
+  return true;
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_VERSION).then(async (cache) => {
+      for (const assetUrl of PRECACHE_ASSETS) {
+        try {
+          const req = new Request(assetUrl, { credentials: 'omit', cache: 'reload' });
+          const res = await fetch(req);
+          if (isCacheablePublicResponse(res)) {
+            await cache.put(assetUrl, res);
+          }
+        } catch (_) {
+          // Ignore single-asset precache failures during offline installs
+        }
+      }
+    }),
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(
+        keys.filter((key) => key !== CACHE_VERSION).map((oldKey) => caches.delete(oldKey)),
+      ))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  // Never intercept or queue state-changing methods (orders, payments, cash, pickup confirm, auth).
+  if (request.method !== 'GET') {
+    return;
+  }
+
+  const url = new URL(request.url);
+  // Never intercept third-party hosts such as Razorpay Checkout / APIs.
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // Strictly allowlist public static assets & offline shell. Never cache authenticated HTML, PDFs, pickup codes, or JSON APIs.
+  if (ALLOWED_STATIC_PATHS.has(url.pathname)) {
+    event.respondWith(
+      caches.open(CACHE_VERSION).then(async (cache) => {
+        const cached = await cache.match(url.pathname);
+        const networkPromise = fetch(new Request(request, { credentials: 'omit' }))
+          .then((response) => {
+            if (isCacheablePublicResponse(response)) {
+              cache.put(url.pathname, response.clone());
+            }
+            return response;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(networkPromise);
+          return cached;
+        }
+        const live = await networkPromise;
+        return live || caches.match('/offline');
+      }),
+    );
+    return;
+  }
+
+  // HTML page navigations always hit the network so RBAC, session expiry, and live data stay authoritative.
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request).catch(async () => {
+        const offline = await caches.match('/offline');
+        return offline || new Response('Offline. Please reconnect to CampusPrint.', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }),
+    );
+  }
+});

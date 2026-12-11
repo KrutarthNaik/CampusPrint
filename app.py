@@ -391,7 +391,7 @@ def protect():
     if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))):
         g.csrf_failed = True
         abort(400, description='Your form session expired or changed in another tab. Refresh the page and submit again.')
-    if session.get('uid') and request.endpoint not in ('static','health','healthz'):
+    if session.get('uid') and request.endpoint not in ('static','health','healthz','manifest_json','service_worker','offline_page'):
         u=db().execute('SELECT id,name,role,status,password_changed_at FROM users WHERE id=?',(session['uid'],)).fetchone()
         if not u or u['status']!='active':
             status=u['status'] if u else 'missing'
@@ -431,7 +431,7 @@ def security_headers(response):
     response.headers.setdefault('X-Frame-Options','SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy','strict-origin-when-cross-origin')
     response.headers.setdefault('Permissions-Policy','geolocation=(self), microphone=(), camera=(self)')
-    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; object-src 'none'; base-uri 'self'; form-action 'self'")
+    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
     if session.get('uid'):
         response.headers.setdefault('Cache-Control','private, no-store')
     return response
@@ -4364,6 +4364,76 @@ def admin_process_deletion_request(uid):
     db().commit()
     flash(f'Approved deletion and anonymized profile for user #{uid}.')
     return redirect(url_for('admin_dashboard'))
+
+@app.get('/manifest.webmanifest')
+def manifest_json():
+    manifest={
+        'id':'/',
+        'name':'CampusPrint — Campus Print Hub',
+        'short_name':'CampusPrint',
+        'description':'Upload PDFs, compare nearby campus print shops, pay via UPI or Cash, and pick up with QR or 6-digit verification.',
+        'start_url':'/',
+        'scope':'/',
+        'display':'standalone',
+        'display_override':['standalone','minimal-ui'],
+        'orientation':'any',
+        'background_color':'#f3f6f3',
+        'theme_color':'#087c66',
+        'icons':[
+            {'src':url_for('static',filename='icons/icon-192.png'),'sizes':'192x192','type':'image/png','purpose':'any'},
+            {'src':url_for('static',filename='icons/icon-512.png'),'sizes':'512x512','type':'image/png','purpose':'any'},
+            {'src':url_for('static',filename='icons/icon-192-maskable.png'),'sizes':'192x192','type':'image/png','purpose':'maskable'},
+            {'src':url_for('static',filename='icons/icon-512-maskable.png'),'sizes':'512x512','type':'image/png','purpose':'maskable'},
+        ],
+        'shortcuts':[
+            {
+                'name':'Student Print Desk',
+                'short_name':'Print Desk',
+                'description':'Upload PDFs and track live print queue status.',
+                'url':'/student',
+                'icons':[{'src':url_for('static',filename='icons/icon-192.png'),'sizes':'192x192','type':'image/png'}],
+            },
+            {
+                'name':'Notifications',
+                'short_name':'Alerts',
+                'description':'Check ready-for-pickup alerts and 6-digit pickup codes.',
+                'url':'/notifications',
+                'icons':[{'src':url_for('static',filename='icons/icon-192.png'),'sizes':'192x192','type':'image/png'}],
+            },
+            {
+                'name':'Verify Pickup Code',
+                'short_name':'Pickup Counter',
+                'description':'Shopkeeper QR and 6-digit code pickup verification.',
+                'url':'/shop/pickup',
+                'icons':[{'src':url_for('static',filename='icons/icon-192.png'),'sizes':'192x192','type':'image/png'}],
+            },
+            {
+                'name':'Shop Dashboard',
+                'short_name':'Shop Ops',
+                'description':'Manage incoming orders, printers, and pickup settlements.',
+                'url':'/shop',
+                'icons':[{'src':url_for('static',filename='icons/icon-192.png'),'sizes':'192x192','type':'image/png'}],
+            },
+        ],
+    }
+    resp=make_response(json.dumps(manifest),200)
+    resp.headers['Content-Type']='application/manifest+json; charset=utf-8'
+    resp.headers['Cache-Control']='public, max-age=3600'
+    return resp
+
+@app.get('/sw.js')
+def service_worker():
+    resp=send_from_directory(Path(app.static_folder).resolve(),'sw.js',mimetype='application/javascript')
+    resp.headers['Content-Type']='application/javascript; charset=utf-8'
+    resp.headers['Service-Worker-Allowed']='/'
+    resp.headers['Cache-Control']='no-cache, no-store, must-revalidate'
+    return resp
+
+@app.get('/offline')
+def offline_page():
+    resp=make_response(render_template('offline.html'),200)
+    resp.headers['Cache-Control']='public, max-age=3600'
+    return resp
 
 @app.get('/health')
 @app.get('/healthz')

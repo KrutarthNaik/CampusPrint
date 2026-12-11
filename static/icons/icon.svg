@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="CampusPrint icon">
+  <rect width="128" height="128" rx="26" fill="#087c66"/>
+  <rect x="36" y="18" width="56" height="24" rx="4" fill="#ffffff"/>
+  <rect x="20" y="38" width="88" height="44" rx="8" fill="#ffffff"/>
+  <circle cx="94" cy="52" r="4.5" fill="#087c66"/>
+  <rect x="34" y="66" width="60" height="44" rx="4" fill="#e0f3e9" stroke="#055c4b" stroke-width="3"/>
+  <rect x="44" y="76" width="40" height="5" rx="2.5" fill="#172d2b"/>
+  <rect x="44" y="86" width="40" height="5" rx="2.5" fill="#172d2b"/>
+  <rect x="44" y="96" width="28" height="5" rx="2.5" fill="#087c66"/>
+</svg>
