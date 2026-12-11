@@ -1,15 +1,60 @@
 {% extends 'base.html' %}
 {% block content %}
-<section class="panel narrow">
-  <p class="eyebrow">ORDER COLLECTION</p><h1>Scan or enter pickup code</h1>
+<section class="panel narrow" id="verify-pin-section">
+  <p class="eyebrow">ORDER COLLECTION · NUMERIC VERIFICATION</p><h1>Verify 6-digit pickup code</h1>
+  <p>Enter the student's 6-digit pickup code from their ready order details or notification (valid {{ pin_ttl_minutes or 15 }} minutes, single use).</p>
+  <form method="post" action="{{ url_for('pickup_verify_code') }}" id="pickup-pin-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Six-digit pickup code
+      <input id="pickup-pin-code" name="pin_code" value="{{ pin_code or '' }}" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="off" placeholder="e.g. 004281" required>
+    </label>
+    <button>Verify Pickup Code</button>
+  </form>
+  {% if pin_review %}
+  <section class="panel" aria-live="polite">
+    <h2>Verified Order #{{ pin_review.id }}</h2>
+    <p>Student: <strong>{{ pin_review.student_name }}</strong> ({{ pin_review.student_email }})</p>
+    {% if review_shop %}<p>Shop: {{ review_shop.name }}{% if review_printer %} · Printer: {{ review_printer.name }}{% endif %}</p>{% endif %}
+    <p>Document: {{ pin_review.filename }} · {{ pin_review.copies }} copies · {{ pin_review.mode }} · {{ pin_review.paper_size }} · {{ pin_review.binding }}</p>
+    <p>Total order amount: <strong>₹{{ money(pin_review.total_paise) }}</strong></p>
+    <p>Payment: <strong>{{ pin_review.payment_method }} · {{ pin_review.payment }}</strong> · Order status: <strong>{{ pin_review.status }}</strong></p>
+    <p>Amount due at pickup: <strong>₹{{ money(amount_due_paise) }}</strong></p>
+    {% if pin_review.payment_method=='Cash' and pin_review.payment=='Unpaid' %}
+      <p class="notice">Cash payment must be settled and change calculated before confirming delivery.</p>
+      <form method="post" action="/shop/{{ pin_review.id }}/settle-cash">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="return_to" value="pickup_pin">
+        <input type="hidden" name="pin_code" value="{{ pin_code }}">
+        <label>Cash received (₹)<input type="number" name="cash_received" min="0" step="0.01" required></label>
+        <button>Confirm cash &amp; calculate change</button>
+      </form>
+    {% elif pin_review.payment_method=='Cash' and pin_review.cash_received_paise is not none %}
+      <p class="notice">Cash received: ₹{{ money(pin_review.cash_received_paise) }} · Change returned: ₹{{ money(pin_review.cash_change_paise or 0) }}</p>
+    {% endif %}
+    {% if delivery_ready %}
+      <form method="post" action="{{ url_for('pickup_confirm_code') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="order_id" value="{{ pin_review.id }}">
+        <input type="hidden" name="pin_code" value="{{ pin_code }}">
+        <button>Confirm Delivery</button>
+      </form>
+    {% else %}
+      <p class="muted">Confirm Delivery activates once payment verification is complete.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+</section>
+
+<section class="panel narrow" id="verify-qr-section">
+  <p class="eyebrow">QR &amp; TOKEN COLLECTION</p><h2>Scan or enter QR pickup token</h2>
   <p>Codes are single use and expire after 15 minutes. Camera scanning requires browser permission; manual entry is always available.</p>
   <button id="start-scan" type="button" class="secondary">Start QR scanner</button>
-  <p id="scan-status" class="muted" aria-live="polite">You can enter the code below.</p>
+  <p id="scan-status" class="muted" aria-live="polite">You can enter the QR pickup token below.</p>
   <video id="scan-video" playsinline hidden aria-label="Camera preview for pickup QR scanning"></video>
   <form method="post" action="{{ url_for('pickup_lookup') }}" id="pickup-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Pickup code<input id="pickup-code" name="code" autocomplete="off" maxlength="100" required></label>
-    <button>Validate pickup code</button>
+    <label>QR / pickup token<input id="pickup-code" name="code" autocomplete="off" maxlength="100" required></label>
+    <button class="secondary">Validate QR pickup token</button>
   </form>
   {% if review %}
   <section class="panel" aria-live="polite"><h2>Order #{{ review.id }}</h2>

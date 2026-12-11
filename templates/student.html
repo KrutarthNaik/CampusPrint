@@ -186,7 +186,31 @@
             </form>
           </details>
         {% endif %}
-        {% if o.status=='Ready' %}<p class="notice">Your prints are ready for collection!</p>{% endif %}
+        {% if o.status=='Ready' %}
+          {% set pin_info = pin_data.get(o.id) if pin_data is defined else None %}
+          {% set order_shop = shop_map.get(o.shop_id) if shop_map is defined else None %}
+          <section class="pickup-code" aria-label="Pickup verification for order {{ o.id }}">
+            <p class="notice">Your prints are ready for collection at <strong>{{ order_shop.name if order_shop else shop_names.get(o.shop_id, 'the shop') }}</strong>{% if o.printer_id and o.printer_id in printer_names %} (Printer: {{ printer_names[o.printer_id] }}){% endif %}!</p>
+            {% if pin_info and pin_info.code %}
+              <p>6-digit pickup code: <code id="student-pin-{{ o.id }}">{{ pin_info.code }}</code>
+                <button type="button" class="secondary copy-pin-btn" data-copy-target="student-pin-{{ o.id }}" data-copy-status="student-copy-status-{{ o.id }}">Copy code</button>
+              </p>
+              <p id="student-copy-status-{{ o.id }}" class="muted" aria-live="polite">Valid until <time data-eta="{{ pin_info.expires_at }}">{{ pin_info.expires_at }}</time>{% if o.payment_method=='Cash' and o.payment=='Unpaid' %} · Pay ₹{{ money(o.total_paise) }} cash at pickup before delivery confirmation{% endif %}.</p>
+              <div class="nav">
+                <a class="button secondary" href="{{ url_for('student_order_pickup', oid=o.id) }}">Ready pickup details</a>
+                <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Regenerate 6-digit code</button></form>
+              </div>
+            {% else %}
+              <p class="muted">Your 6-digit pickup code expired or has not been generated yet.</p>
+              <div class="nav">
+                <a class="button secondary" href="{{ url_for('student_order_pickup', oid=o.id) }}">Ready pickup details</a>
+                {% if o.payment in ['Verified','Partially refunded'] or (o.payment_method=='Cash' and o.cash_accepted and o.payment=='Unpaid') %}
+                  <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Generate 6-digit code</button></form>
+                {% endif %}
+              </div>
+            {% endif %}
+          </section>
+        {% endif %}
         {% if o.status=='Ready' and o.payment in ['Verified','Partially refunded'] %}
           {% if pickup_data.get(o.id) %}<section class="pickup-code"><h3>Pickup QR code</h3><img alt="Single-use pickup QR code for order {{ o.id }}" width="220" height="220" src="{{ pickup_data[o.id].qr }}"><p>Manual pickup code: <code>{{ pickup_data[o.id].code }}</code></p><p class="muted">Code expires in 15 minutes. Generating another code invalidates this one.</p></section>{% endif %}
           <form method="post" action="{{ url_for('regenerate_pickup_token',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>{{ 'Regenerate pickup QR/code' if pickup_data.get(o.id) else 'Generate pickup QR/code' }}</button></form>
@@ -196,4 +220,4 @@
   </section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='copy_code.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

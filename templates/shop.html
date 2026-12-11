@@ -3,7 +3,8 @@
 <p class="eyebrow">SHOP OPERATIONS · SHOP #{{ shop_info.id }}</p><h1>Print queue</h1>
 <p class="muted"><strong>{{ shop_info.name }}</strong>{% if shop_info.location %} · {{ shop_info.location }}{% endif %}{% if shop_info.address %} · {{ shop_info.address }}{% endif %}{% if shop_info.latitude is not none and shop_info.longitude is not none %} (<a href="https://www.openstreetmap.org/?mlat={{ shop_info.latitude }}&amp;mlon={{ shop_info.longitude }}#map=17/{{ shop_info.latitude }}/{{ shop_info.longitude }}" target="_blank" rel="noopener">{{ shop_info.latitude }}, {{ shop_info.longitude }}</a>){% endif %}{% if shop_info.contact_phone %} · {{ shop_info.contact_phone }}{% endif %}{% if shop_info.contact_email %} · {{ shop_info.contact_email }}{% endif %}</p>
 <div class="nav">
-  <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter pickup code</a>
+  <a class="button" href="{{ url_for('pickup_page') }}#verify-pin-section">Verify 6-digit pickup code</a>
+  <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter QR code</a>
   <a class="button secondary" href="{{ url_for('shop_account') }}">Shop &amp; account settings</a>
   <a class="button secondary" href="{{ url_for('export_shop_csv') }}">Export orders &amp; financials (CSV)</a>
   {% if has_filters %}

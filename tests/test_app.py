@@ -3745,6 +3745,205 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertNotIn(b"cash-turbo.pdf", s1_html)
         self.assertNotIn(b"second.pdf", s1_html)
 
+    def test_six_digit_pickup_generation_security_cash_settlement_and_delivery(self):
+        # 1. UPI order: Ready transition generates leading-zero 6-digit code via secrets, notifies student, preserves receipt & triggers PDF cleanup
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI", instructions="Call on arrival")
+        with campusprint.app.app_context():
+            upi_oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+            upi_stored = campusprint.db().execute("SELECT stored FROM orders WHERE id=?", (upi_oid,)).fetchone()["stored"]
+            self.assertTrue((self.upload_dir / upi_stored).is_file())
+        self.post(f"/orders/{upi_oid}/payment", reference="NUMERIC-UPI-1")
+
+        # Premature code check before Ready
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{upi_oid}/verify")
+        self.post(f"/shop/{upi_oid}/next")  # Printing
+        with patch.object(campusprint.secrets, "randbelow", return_value=4281):
+            ready_resp = self.post(f"/shop/{upi_oid}/next")  # -> Ready (auto-issues '004281')
+        self.assertEqual(ready_resp.status_code, 200)
+
+        # Verify DB stores HMAC hash & authenticated sealed blob, never plaintext '004281'
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            row = db.execute("SELECT shop_id, printer_id, pickup_pin_hash, pickup_pin_sealed, pickup_pin_expires_at FROM orders WHERE id=?", (upi_oid,)).fetchone()
+            expected_digest = campusprint.pickup_pin_digest(row["shop_id"], "004281")
+            self.assertEqual(row["pickup_pin_hash"], expected_digest)
+            self.assertNotIn("004281", row["pickup_pin_hash"])
+            self.assertNotIn("004281", row["pickup_pin_sealed"])
+            self.assertGreater(row["pickup_pin_expires_at"], int(time.time()))
+            audits = " ".join(r[0] for r in db.execute("SELECT details FROM order_audit_logs WHERE order_id=?", (upi_oid,)).fetchall())
+            self.assertNotIn("004281", audits)
+            notif = db.execute("SELECT title, message FROM notifications WHERE order_id=? AND event_key=?", (upi_oid, f"documents-ready:{upi_oid}")).fetchone()
+            self.assertIsNotNone(notif)
+            self.assertIn("004281", notif["message"])
+
+        # Student sees 6-digit leading-zero code, shop/printer/instructions, and copy button on dashboard + ready details page
+        self.login("other@example.test", "other-password")
+        dash = self.client.get("/student")
+        self.assertIn(b"004281", dash.data)
+        self.assertIn(b"copy-pin-btn", dash.data)
+        self.assertIn(b"copy_code.js", dash.data)
+        detail = self.client.get(f"/orders/{upi_oid}/pickup")
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(b"004281", detail.data)
+        self.assertIn(b"Print shop:</strong> Shopkeeper", detail.data)
+        self.assertIn(b"Primary Printer", detail.data)
+        self.assertIn(b"UPI \xc2\xb7 Verified", detail.data)
+        self.assertIn(b"Call on arrival", detail.data)
+        self.assertIn(b"Copy 6-digit code", detail.data)
+
+        # Student cannot confirm their own delivery or verify at shop endpoints
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="004281").status_code, 403)
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="004281", order_id=str(upi_oid)).status_code, 403)
+
+        # Unrelated student & admin cannot view student's ready pickup page or regenerate code
+        self.post("/register", name="Intruder Student", email="intruder.pin@example.test", password="intruder-password")
+        self.login("intruder.pin@example.test", "intruder-password")
+        self.assertEqual(self.client.get(f"/orders/{upi_oid}/pickup").status_code, 403)
+        self.assertEqual(self.post(f"/orders/{upi_oid}/pickup-pin").status_code, 403)
+
+        # Unauthorized shopkeeper (Shop 2) cannot verify or confirm Shop 1's 6-digit code
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin.pin@example.test", "ADMIN_PASSWORD": "AdminPinPass123!"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+        self.login("admin.pin@example.test", "AdminPinPass123!")
+        self.assertEqual(self.client.get(f"/orders/{upi_oid}/pickup").status_code, 403)
+        self.post("/admin/shopkeepers", name="Other Shop", email="shop2.pin@example.test", password="shop2-pin-password")
+        self.login("shop2.pin@example.test", "shop2-pin-password")
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="004281").status_code, 403)
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="004281", order_id=str(upi_oid)).status_code, 403)
+
+        # Wrong code fails cleanly; valid code on Shop 1 verifies details and confirms delivery
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="999999").status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="4281").status_code, 400)  # missing leading zero rejected
+        verified = self.post("/shop/pickup/verify-code", pin_code="004281")
+        self.assertEqual(verified.status_code, 200)
+        self.assertIn(f"Verified Order #{upi_oid}".encode(), verified.data)
+        self.assertIn(b"Confirm Delivery", verified.data)
+        confirmed = self.post("/shop/pickup/confirm-code", pin_code="004281", order_id=str(upi_oid))
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertIn(b"Pickup complete. Final payment receipt", confirmed.data)
+
+        # Repeated redemption blocked; PDF purged (default retention=0); receipt & collection audit preserved; collection notification delivered
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="004281", order_id=str(upi_oid)).status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="004281").status_code, 400)
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            final = db.execute("SELECT status, collected_by, collected_at, pickup_pin_hash, pickup_pin_sealed, files_deleted_at FROM orders WHERE id=?", (upi_oid,)).fetchone()
+            self.assertEqual(final["status"], "Collected")
+            self.assertEqual(final["collected_by"], 1)
+            self.assertTrue(final["collected_at"])
+            self.assertIsNone(final["pickup_pin_hash"])
+            self.assertIsNone(final["pickup_pin_sealed"])
+            self.assertTrue(final["files_deleted_at"])
+            self.assertFalse((self.upload_dir / upi_stored).exists())
+            audit = db.execute("SELECT actor_id, details FROM order_audit_logs WHERE order_id=? AND event_type='order_collected'", (upi_oid,)).fetchone()
+            self.assertEqual(audit["actor_id"], 1)
+            self.assertIn("6-digit numeric pickup code", audit["details"])
+            col_notif = db.execute("SELECT title, message FROM notifications WHERE order_id=? AND event_key=?", (upi_oid, f"order-collected:{upi_oid}")).fetchone()
+            self.assertIsNotNone(col_notif)
+
+        self.login("other@example.test", "other-password")
+        receipt_resp = self.client.get(f"/orders/{upi_oid}/receipt")
+        self.assertEqual(receipt_resp.status_code, 200)
+        self.assertIn(b"Collection confirmed", receipt_resp.data)
+
+        # 2. Cash at Pickup Ready workflow: 6-digit verifies order + amount due, blocks unpaid delivery, settles cash + change, then confirms delivery
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            cash_oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{cash_oid}/accept-cash")
+        self.post(f"/shop/{cash_oid}/next")  # Printing
+        with patch.object(campusprint.secrets, "randbelow", return_value=735912):
+            self.post(f"/shop/{cash_oid}/next")  # Ready -> '735912'
+
+        cash_verify = self.post("/shop/pickup/verify-code", pin_code="735912")
+        self.assertEqual(cash_verify.status_code, 200)
+        self.assertIn(b"Amount due at pickup", cash_verify.data)
+        self.assertIn(b"Confirm cash &amp; calculate change", cash_verify.data)
+        self.assertNotIn(b"Confirm Delivery</button>", cash_verify.data)
+
+        # Direct Confirm Delivery MUST fail before cash settlement
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="735912", order_id=str(cash_oid)).status_code, 400)
+        # Settle cash via integrated pickup workflow (₹10 tendered for ₹8 order -> ₹2.00 change)
+        settled = self.post(f"/shop/{cash_oid}/settle-cash", cash_received="10.00", return_to="pickup_pin", pin_code="735912")
+        self.assertEqual(settled.status_code, 200)
+        self.assertIn(b"Change returned: \xe2\x82\xb92.00", settled.data)
+        self.assertIn(b"Confirm Delivery</button>", settled.data)
+
+        cash_done = self.post("/shop/pickup/confirm-code", pin_code="735912", order_id=str(cash_oid))
+        self.assertEqual(cash_done.status_code, 200)
+        self.assertIn(b"Final payment receipt", cash_done.data)
+        self.assertIn(b"Cash received: \xe2\x82\xb910.00", cash_done.data)
+        self.assertIn(b"Change returned: \xe2\x82\xb92.00", cash_done.data)
+
+        # Admin & shop dashboards reflect collected orders
+        self.login("admin.pin@example.test", "AdminPinPass123!")
+        adm_dash = self.client.get("/admin")
+        self.assertIn(b"16.00", adm_dash.data)
+
+    def test_six_digit_pickup_expiry_regeneration_rate_limit_and_qr_cross_redemption(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id ASC").fetchall()]
+        oid_pin_first, oid_qr_first = oids
+
+        for oid, ref in ((oid_pin_first, "XRED-1"), (oid_qr_first, "XRED-2")):
+            self.post(f"/orders/{oid}/payment", reference=ref)
+
+        self.login("shop@example.test", "shop-password")
+        for oid, pin_num in ((oid_pin_first, 112233), (oid_qr_first, 445566)):
+            self.post(f"/shop/{oid}/verify")
+            self.post(f"/shop/{oid}/next")
+            with patch.object(campusprint.secrets, "randbelow", return_value=pin_num):
+                self.post(f"/shop/{oid}/next")
+
+        # Simulate expired code on oid_pin_first -> rejected -> student regenerates -> old rejected, new works
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET pickup_pin_expires_at=? WHERE id=?", (int(time.time()) - 10, oid_pin_first))
+            campusprint.db().commit()
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="112233").status_code, 400)
+
+        self.login("other@example.test", "other-password")
+        detail_expired = self.client.get(f"/orders/{oid_pin_first}/pickup")
+        self.assertIn(b"Generate new 6-digit pickup code", detail_expired.data)
+        with patch.object(campusprint.secrets, "randbelow", return_value=223344):
+            self.post(f"/orders/{oid_pin_first}/pickup-pin", next="detail")
+        # Also issue QR tokens for BOTH orders to verify cross-redemption invalidation in both directions
+        qr_tok_a = "qr-cross-token-order-a-123456"
+        qr_tok_b = "qr-cross-token-order-b-123456"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=qr_tok_a):
+            self.post(f"/orders/{oid_pin_first}/pickup-token")
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=qr_tok_b):
+            self.post(f"/orders/{oid_qr_first}/pickup-token")
+
+        self.login("shop@example.test", "shop-password")
+        # Old PIN (112233) invalidated by regeneration
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="112233").status_code, 400)
+        # Redeem Order A via 6-digit PIN ('223344') -> QR token A MUST be invalidated immediately
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="223344", order_id=str(oid_pin_first)).status_code, 200)
+        self.assertEqual(self.post("/shop/pickup/lookup", code=qr_tok_a).status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/confirm", code=qr_tok_a).status_code, 400)
+
+        # Redeem Order B via QR token B -> 6-digit PIN B ('445566') MUST be invalidated immediately
+        self.assertEqual(self.post("/shop/pickup/confirm", code=qr_tok_b).status_code, 200)
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="445566").status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="445566", order_id=str(oid_qr_first)).status_code, 400)
+
+        # Failed-attempt rate limiting blocks brute forcing after PICKUP_RATE_LIMIT failures
+        with patch.dict(campusprint.app.config, {"PICKUP_RATE_LIMIT": 3, "PICKUP_RATE_WINDOW": 300}):
+            with campusprint.app.app_context():
+                campusprint.db().execute("DELETE FROM rate_limits WHERE scope='pickup_fail'")
+                campusprint.db().commit()
+            for wrong in ("000001", "000002", "000003"):
+                self.assertEqual(self.post("/shop/pickup/verify-code", pin_code=wrong).status_code, 400)
+            self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="000004").status_code, 429)
+
 
 if __name__ == "__main__":
     unittest.main()

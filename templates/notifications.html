@@ -9,7 +9,12 @@
   <article class="notification{% if not item.read_at %} unread{% endif %}">
     <div class="split"><h2>{{ item.title }}</h2><time>{{ item.created }}</time></div>
     <p>{{ item.message }}</p>
-    <a href="{{ url_for('student') }}#order-{{ item.order_id }}">View order #{{ item.order_id }}</a>
+    <div class="nav">
+      {% if item.event_key and (item.event_key.startswith('documents-ready:') or item.event_key.startswith('pickup-pin-regenerated:')) %}
+        <a href="{{ url_for('student_order_pickup', oid=item.order_id) }}">Open pickup details</a>
+      {% endif %}
+      <a href="{{ url_for('student') }}#order-{{ item.order_id }}">View order #{{ item.order_id }}</a>
+    </div>
     {% if not item.read_at %}<form method="post" action="{{ url_for('mark_notification_read',notification_id=item.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Mark as read</button></form>{% else %}<p class="muted">Read</p>{% endif %}
   </article>
   {% else %}<p class="muted">No notifications yet. Order updates will appear here.</p>{% endfor %}

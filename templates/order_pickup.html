@@ -1,0 +1,84 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="panel narrow">
+  <p class="eyebrow">READY ORDER PICKUP · ORDER #{{ o.id }}</p>
+  <h1>Order #{{ o.id }} pickup details</h1>
+  <p><span class="tag">{{ o.status }}</span> · Payment: <strong>{{ o.payment_method }} · {{ o.payment }}</strong>{% if amount_due_paise > 0 %} · <strong>Amount due at counter: ₹{{ money(amount_due_paise) }}</strong>{% else %} · Total: ₹{{ money(o.total_paise) }}{% endif %}</p>
+  {% if order_shop %}
+    <p><strong>Print shop:</strong> {{ order_shop.name }}{% if order_shop.location %} · {{ order_shop.location }}{% endif %}{% if order_shop.address %} · {{ order_shop.address }}{% endif %}</p>
+  {% endif %}
+  {% if order_printer %}
+    <p><strong>Assigned printer:</strong> {{ order_printer.name }}</p>
+  {% endif %}
+  <h2>Documents &amp; print summary</h2>
+  {% if documents %}
+    <ul>
+      {% for doc in documents %}
+        <li>{{ doc.filename }} — {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p>{{ o.filename }} · {{ o.selected_pages or o.pages }} pages</p>
+  {% endif %}
+  <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+  {% if o.instructions %}<p><strong>Print instructions:</strong> {{ o.instructions }}</p>{% endif %}
+
+  <section class="pickup-code" aria-label="6-digit numerical pickup verification">
+    <h2>Six-digit pickup verification code</h2>
+    {% if o.status == 'Collected' %}
+      <p class="notice">This order was already collected{% if o.collected_at %} at {{ o.collected_at }}{% endif %}.</p>
+    {% elif o.status != 'Ready' %}
+      <p class="muted">Your 6-digit pickup code will be generated automatically once printing finishes and the shopkeeper marks this order Ready for Pickup.</p>
+    {% elif pin_info and pin_info.code %}
+      <p class="pin-display"><code id="detail-pin-{{ o.id }}">{{ pin_info.code }}</code></p>
+      <div class="nav">
+        <button type="button" class="secondary copy-pin-btn" data-copy-target="detail-pin-{{ o.id }}" data-copy-status="detail-copy-status-{{ o.id }}">Copy 6-digit code</button>
+      </div>
+      <p id="detail-copy-status-{{ o.id }}" class="muted" aria-live="polite"></p>
+      <p class="muted">Show or read this 6-digit code to the shopkeeper at {{ order_shop.name if order_shop else 'the counter' }}. Valid until <time data-eta="{{ pin_info.expires_at }}">{{ pin_info.expires_at }}</time>{% if amount_due_paise > 0 %} · Pay ₹{{ money(amount_due_paise) }} cash at the counter before delivery confirmation{% endif %}.</p>
+      {% if can_regenerate_pin %}
+        <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="next" value="detail">
+          <button class="secondary">Regenerate 6-digit code</button>
+        </form>
+      {% endif %}
+    {% else %}
+      <p class="notice">Your previous 6-digit pickup code expired or has not been issued yet.</p>
+      {% if can_regenerate_pin %}
+        <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="next" value="detail">
+          <button>Generate new 6-digit pickup code</button>
+        </form>
+      {% endif %}
+    {% endif %}
+    <p class="muted"><strong>Pickup instructions:</strong> Present either this single-use 6-digit numerical code or your QR token at the counter. Collection confirms delivery permanently and invalidates all other credentials for this order.</p>
+  </section>
+
+  {% if can_generate_qr %}
+    <section class="pickup-code" aria-label="Single-use QR pickup">
+      <h2>Single-use QR pickup</h2>
+      {% if qr_data and qr_data.get('qr') %}
+        <img alt="Single-use pickup QR code for order {{ o.id }}" width="220" height="220" src="{{ qr_data.qr }}">
+        <p>Manual QR token: <code>{{ qr_data.code }}</code></p>
+      {% endif %}
+      <form method="post" action="{{ url_for('regenerate_pickup_token', oid=o.id) }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="next" value="detail">
+        <button class="secondary">{{ 'Regenerate pickup QR/token' if qr_data and qr_data.get('qr') else 'Generate pickup QR/token' }}</button>
+      </form>
+    </section>
+  {% elif o.payment_method == 'Cash' and o.payment == 'Unpaid' and o.status == 'Ready' %}
+    <p class="muted">Single-use QR pickup becomes available once the shopkeeper records cash payment at the counter; you can already present your 6-digit code above for counter verification and cash settlement.</p>
+  {% endif %}
+
+  <div class="nav">
+    <a href="{{ url_for('student') }}#order-{{ o.id }}">Back to print desk</a>
+    {% if o.payment in ['Verified','Partially refunded','Refunded'] and o.payment_verified_at %}
+      <a href="{{ url_for('receipt', oid=o.id) }}">View / print receipt</a>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='copy_code.js') }}" defer></script><script src="{{ url_for('static', filename='queue.js') }}" defer></script>{% endblock %}

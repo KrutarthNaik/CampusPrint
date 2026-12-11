@@ -48,6 +48,7 @@ app.config.update(
     UPLOAD_RATE_WINDOW=int(os.getenv('UPLOAD_RATE_WINDOW','60')),
     PICKUP_RATE_LIMIT=int(os.getenv('PICKUP_RATE_LIMIT','10')),
     PICKUP_RATE_WINDOW=int(os.getenv('PICKUP_RATE_WINDOW','300')),
+    PICKUP_PIN_TTL_SECONDS=max(60,int(os.getenv('PICKUP_PIN_TTL_SECONDS','900'))),
 )
 MAX_DOCUMENTS=10
 MAX_PDF_BYTES=20*1024*1024
@@ -90,7 +91,7 @@ def init():
     columns={row['name'] for row in db().execute('PRAGMA table_info(orders)')}
     for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0'), ('payment_method', "TEXT NOT NULL DEFAULT 'UPI'"), ('cash_accepted', 'INTEGER NOT NULL DEFAULT 0'), ('payment_verified_at', 'TEXT'), ('payment_amount_paise', 'INTEGER'), ('payment_verified_by', 'INTEGER REFERENCES users(id)'), ('cash_received_paise', 'INTEGER'), ('cash_change_paise', 'INTEGER')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('pickup_token_hash','TEXT'), ('pickup_token_expires_at','INTEGER'), ('pickup_token_issued_at','INTEGER'), ('collected_at','TEXT'), ('collected_by','INTEGER REFERENCES users(id)')]:
+    for name, definition in [('pickup_token_hash','TEXT'), ('pickup_token_expires_at','INTEGER'), ('pickup_token_issued_at','INTEGER'), ('pickup_pin_hash','TEXT'), ('pickup_pin_sealed','TEXT'), ('pickup_pin_issued_at','INTEGER'), ('pickup_pin_expires_at','INTEGER'), ('collected_at','TEXT'), ('collected_by','INTEGER REFERENCES users(id)')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     for name, definition in [('page_charge_paise','INTEGER'), ('binding_charge_paise','INTEGER'), ('printing_started_at','TEXT'), ('ready_at','TEXT'), ('refund_paise','INTEGER NOT NULL DEFAULT 0'), ('refunded_at','TEXT'), ('refunded_by','INTEGER REFERENCES users(id)'), ('refund_reason','TEXT')]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
@@ -103,6 +104,7 @@ def init():
     if 'printer_id' not in columns:
         db().execute('ALTER TABLE orders ADD COLUMN printer_id INTEGER')
     db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
+    db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_pin ON orders(pickup_pin_hash) WHERE pickup_pin_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
     db().execute('''CREATE TABLE IF NOT EXISTS order_documents(
@@ -1237,9 +1239,11 @@ def render_student(pickup_data=None,form_prefill=None,order_error=None):
     active_orders_count=sum(1 for o in all_orders if o['status'] in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready'))
     open_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE user_id=? AND status IN ('Open','In review')",(session['uid'],)).fetchone()[0]
     shop_names={int(s['id']):s['name'] for s in shops}
+    shop_map={int(s['id']):s for s in shops}
     printer_names={int(p['id']):p['name'] for p in db().execute('SELECT id,name FROM printers').fetchall()}
+    pin_data={int(o['id']):student_pin_view(o) for o in orders if o['status']=='Ready'}
     submission_token=secrets.token_hex(16)
-    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},shops=shops,selected_shop=selected_shop,shop_names=shop_names,printer_names=printer_names,pricing=pricing_config(selected_sid))
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},pin_data=pin_data,shops=shops,selected_shop=selected_shop,shop_names=shop_names,shop_map=shop_map,printer_names=printer_names,pricing=pricing_config(selected_sid))
 
 def student_account_context(uid):
     user=db().execute('SELECT id,name,email,role,status,created,college,department,roll_number,deletion_status,deletion_reason,deletion_requested_at,deletion_decided_at,deletion_decision_note FROM users WHERE id=?',(uid,)).fetchone()
@@ -3037,8 +3041,135 @@ def export_shop_csv():
 def pickup_eligible(o):
     return o['status']=='Ready' and o['payment'] in ('Verified','Partially refunded') and (o['payment_method']=='UPI' or (o['payment_method']=='Cash' and o['cash_received_paise'] is not None))
 
+def pickup_pin_generatable(o):
+    return o['status']=='Ready' and (o['payment'] in ('Verified','Partially refunded') or (o['payment_method']=='Cash' and int(o['cash_accepted'] or 0)==1 and o['payment']=='Unpaid'))
+
 def pickup_digest(token):
     return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+def pickup_pin_ttl_seconds():
+    return max(60,int(app.config.get('PICKUP_PIN_TTL_SECONDS',900)))
+
+def generate_six_digit_pin():
+    return f'{secrets.randbelow(1_000_000):06d}'
+
+def pickup_pin_digest(shop_id,pin_code):
+    secret=str(app.config.get('SECRET_KEY') or '').encode('utf-8')
+    return hmac.new(secret,f'pickup-pin:{int(shop_id)}:{pin_code}'.encode('utf-8'),hashlib.sha256).hexdigest()
+
+def seal_pickup_pin(oid,pin_code):
+    secret=str(app.config.get('SECRET_KEY') or '').encode('utf-8')
+    nonce=secrets.token_bytes(16)
+    stream=hmac.new(secret,b'pin-enc:'+nonce+f':{int(oid)}'.encode('utf-8'),hashlib.sha256).digest()
+    raw=pin_code.encode('ascii')
+    cipher=bytes(raw[i]^stream[i] for i in range(6))
+    mac=hmac.new(secret,b'pin-mac:'+nonce+f':{int(oid)}:'.encode('utf-8')+cipher,hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(nonce+cipher+mac).decode('ascii')
+
+def unseal_pickup_pin(oid,sealed_value):
+    if not sealed_value:
+        return None
+    try:
+        blob=base64.urlsafe_b64decode(sealed_value.encode('ascii'))
+    except Exception:
+        return None
+    if len(blob)!=16+6+32:
+        return None
+    nonce,cipher,mac=blob[:16],blob[16:22],blob[22:]
+    secret=str(app.config.get('SECRET_KEY') or '').encode('utf-8')
+    expected=hmac.new(secret,b'pin-mac:'+nonce+f':{int(oid)}:'.encode('utf-8')+cipher,hashlib.sha256).digest()
+    if not hmac.compare_digest(expected,mac):
+        return None
+    stream=hmac.new(secret,b'pin-enc:'+nonce+f':{int(oid)}'.encode('utf-8'),hashlib.sha256).digest()
+    plain=bytes(cipher[i]^stream[i] for i in range(6)).decode('ascii',errors='ignore')
+    return plain if re.fullmatch(r'^\d{6}$',plain) else None
+
+def issue_order_pickup_pin(oid,shop_id,now=None):
+    now=int(time.time() if now is None else now)
+    expires=now+pickup_pin_ttl_seconds()
+    for _ in range(25):
+        pin_code=generate_six_digit_pin()
+        pin_hash=pickup_pin_digest(shop_id,pin_code)
+        collision=db().execute('SELECT 1 FROM orders WHERE pickup_pin_hash=? AND id<>? LIMIT 1',(pin_hash,oid)).fetchone()
+        if collision:
+            continue
+        sealed=seal_pickup_pin(oid,pin_code)
+        cur=db().execute(
+            "UPDATE orders SET pickup_pin_hash=?,pickup_pin_sealed=?,pickup_pin_issued_at=?,pickup_pin_expires_at=? WHERE id=? AND status='Ready'",
+            (pin_hash,sealed,now,expires,oid)
+        )
+        if cur.rowcount!=1:
+            raise ValueError('Order is not ready for pickup code generation.')
+        return pin_code,expires
+    raise ValueError('Could not allocate a unique pickup code.')
+
+def student_pin_view(o,now=None):
+    if not o or not pickup_pin_generatable(o):
+        return None
+    now=int(time.time() if now is None else now)
+    sealed=row_get(o,'pickup_pin_sealed','')
+    code=unseal_pickup_pin(o['id'],sealed) if sealed else None
+    expires_at=int(row_get(o,'pickup_pin_expires_at',0) or 0)
+    expired=bool(not code or not expires_at or expires_at<=now)
+    return {
+        'code':None if expired else code,
+        'expired':expired,
+        'expires_at':expires_at,
+        'has_record':bool(sealed),
+    }
+
+def render_order_pickup_detail(oid,qr_data=None):
+    o=order(oid)
+    if o['user_id']!=session['uid']: abort(403)
+    documents=documents_for([oid]).get(oid,[])
+    order_shop=shop_by_id(effective_shop_id(o))
+    assigned_pid=row_get(o,'printer_id',None)
+    order_printer=db().execute('SELECT * FROM printers WHERE id=?',(int(assigned_pid),)).fetchone() if assigned_pid else None
+    pin_info=student_pin_view(o)
+    amount_due_paise=int(o['total_paise']) if (o['payment_method']=='Cash' and o['payment']=='Unpaid') else 0
+    return render_template(
+        'order_pickup.html',
+        o=o,
+        documents=documents,
+        order_shop=order_shop,
+        order_printer=order_printer,
+        pin_info=pin_info,
+        qr_data=qr_data or {},
+        can_regenerate_pin=pickup_pin_generatable(o),
+        can_generate_qr=pickup_eligible(o),
+        amount_due_paise=amount_due_paise,
+    )
+
+@app.get('/orders/<int:oid>/pickup')
+@auth('student')
+def student_order_pickup(oid):
+    return render_order_pickup_detail(oid)
+
+@app.post('/orders/<int:oid>/pickup-pin')
+@auth('student')
+def regenerate_pickup_pin(oid):
+    o=order(oid)
+    if o['user_id']!=session['uid']: abort(403)
+    if not pickup_pin_generatable(o): abort(400)
+    db().execute('BEGIN IMMEDIATE')
+    o=order(oid)
+    if o['user_id']!=session['uid']: db().rollback(); abort(403)
+    if not pickup_pin_generatable(o): db().rollback(); abort(400)
+    new_pin,pin_expires=issue_order_pickup_pin(oid,effective_shop_id(o))
+    ttl_min=max(1,(pin_expires-int(time.time())+59)//60)
+    cash_note=f' Pay ₹{money(o["total_paise"])} in cash at pickup.' if (o['payment_method']=='Cash' and o['payment']=='Unpaid') else ''
+    notify_student(
+        oid,
+        f'pickup-pin-regenerated:{oid}:{int(time.time())}:{secrets.token_hex(3)}',
+        'Pickup code regenerated',
+        f'Your new 6-digit pickup code for order #{oid} is {new_pin} (valid for {ttl_min} min). Previous 6-digit codes are no longer valid.{cash_note}'
+    )
+    log_order_audit(oid,'pickup_pin_regenerated',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details='Student regenerated 6-digit pickup code')
+    db().commit()
+    flash(f'Generated a new 6-digit pickup code for order #{oid}. Previous 6-digit codes are no longer valid.')
+    if request.form.get('next')=='detail':
+        return redirect(url_for('student_order_pickup',oid=oid))
+    return redirect(url_for('student'))
 
 @app.post('/orders/<int:oid>/pickup-token')
 @auth('student')
@@ -3050,7 +3181,10 @@ def regenerate_pickup_token(oid):
     cur=db().execute("UPDATE orders SET pickup_token_hash=?,pickup_token_issued_at=?,pickup_token_expires_at=? WHERE id=? AND user_id=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(pickup_digest(token),now,expires,oid,session['uid']))
     if cur.rowcount!=1: db().rollback(); abort(400)
     db().commit()
-    return render_student({oid:{'code':token,'qr':pickup_qr_data(token),'expires':expires}})
+    qr_payload={'code':token,'qr':pickup_qr_data(token),'expires':expires}
+    if request.form.get('next')=='detail':
+        return render_order_pickup_detail(oid,qr_data=qr_payload)
+    return render_student({oid:qr_payload})
 
 def pickup_qr_data(token):
     import qrcode
@@ -3060,10 +3194,147 @@ def pickup_qr_data(token):
     output=io.BytesIO(); image.save(output)
     return 'data:image/svg+xml;base64,'+base64.b64encode(output.getvalue()).decode('ascii')
 
+def lookup_ready_order_by_pin(sid,pin_code,now=None):
+    now=int(time.time() if now is None else now)
+    if not re.fullmatch(r'^\d{6}$',pin_code or ''):
+        return None,'invalid'
+    pin_hash=pickup_pin_digest(sid,pin_code)
+    o=db().execute('SELECT orders.*,users.name AS student_name,users.email AS student_email FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_pin_hash=?',(pin_hash,)).fetchone()
+    if not o:
+        for other in db().execute('SELECT id FROM shops WHERE id<>?',(sid,)).fetchall():
+            other_hash=pickup_pin_digest(other['id'],pin_code)
+            if db().execute('SELECT 1 FROM orders WHERE pickup_pin_hash=? LIMIT 1',(other_hash,)).fetchone():
+                return None,'forbidden_shop'
+        return None,'invalid'
+    if effective_shop_id(o)!=int(sid):
+        return None,'forbidden_shop'
+    if o['status']!='Ready' or not pickup_pin_generatable(o):
+        return None,'not_ready'
+    expires_at=int(row_get(o,'pickup_pin_expires_at',0) or 0)
+    if not expires_at or expires_at<=now:
+        return None,'expired'
+    return o,None
+
+def render_pickup_page_context(review=None,code=None,pin_review=None,pin_code=None):
+    target=pin_review or review
+    review_shop=shop_by_id(effective_shop_id(target)) if target else None
+    assigned_pid=row_get(target,'printer_id',None) if target else None
+    review_printer=db().execute('SELECT * FROM printers WHERE id=?',(int(assigned_pid),)).fetchone() if assigned_pid else None
+    review_documents=documents_for([target['id']]).get(target['id'],[]) if target else []
+    amount_due_paise=int(target['total_paise']) if (target and target['payment_method']=='Cash' and target['payment']=='Unpaid') else 0
+    delivery_ready=pickup_eligible(target) if target else False
+    return render_template(
+        'pickup.html',
+        review=review,
+        code=code,
+        pin_review=pin_review,
+        pin_code=pin_code,
+        review_shop=review_shop,
+        review_printer=review_printer,
+        review_documents=review_documents,
+        amount_due_paise=amount_due_paise,
+        delivery_ready=delivery_ready,
+        pin_ttl_minutes=max(1,pickup_pin_ttl_seconds()//60),
+    )
+
+def complete_pickup_delivery(o,sid,credential_col,credential_digest,verification_method_label):
+    def_sid=default_shop_id()
+    cur=db().execute(
+        f"UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,pickup_pin_hash=NULL,pickup_pin_sealed=NULL,pickup_pin_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND COALESCE(shop_id,?)=? AND {credential_col}=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND payment_verified_at IS NOT NULL AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",
+        (session['uid'],o['id'],def_sid,sid,credential_digest)
+    )
+    if cur.rowcount!=1:
+        db().rollback()
+        abort(400)
+    collector_row=db().execute('SELECT name FROM users WHERE id=?',(session['uid'],)).fetchone()
+    collector=collector_row['name'] if collector_row else 'Shopkeeper'
+    notify_student(o['id'],f'order-collected:{o["id"]}','Order collected',f'Order #{o["id"]} collection was confirmed by the shop.')
+    log_order_audit(
+        o['id'],
+        'order_collected',
+        old_status=o['status'],
+        new_status='Collected',
+        old_payment=o['payment'],
+        new_payment=o['payment'],
+        amount_paise=o['total_paise'],
+        details=f'Verified via {verification_method_label} by {collector} (#{session["uid"]})'
+    )
+    log_shop_audit(sid,'order_delivery_confirmed',f'Order #{o["id"]} collected via {verification_method_label}')
+    db().commit()
+    purge_order_if_immediate(o['id'],'Collected order')
+    final=order(o['id'])
+    verifier=db().execute('SELECT name FROM users WHERE id=?',(final['payment_verified_by'],)).fetchone() if final['payment_verified_by'] else None
+    student_user=db().execute('SELECT name,email FROM users WHERE id=?',(final['user_id'],)).fetchone()
+    order_shop=shop_by_id(effective_shop_id(final))
+    assigned_pid=row_get(final,'printer_id',None)
+    order_printer=db().execute('SELECT * FROM printers WHERE id=?',(int(assigned_pid),)).fetchone() if assigned_pid else None
+    documents=documents_for([final['id']]).get(final['id'],[])
+    gross,refunded,net=order_financials(final)
+    if verifier:
+        verifier_label=verifier['name']
+    elif row_get(final,'gateway_provider','')=='razorpay':
+        verifier_label='Razorpay Automated Gateway (Test Mode)' if row_get(final,'gateway_mode','')=='test' else 'Razorpay Automated Gateway'
+    else:
+        verifier_label='Shopkeeper'
+    return render_template('receipt.html',o=final,documents=documents,student_user=student_user,order_shop=order_shop,order_printer=order_printer,amount=money(gross or final['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(final),verifier=verifier_label,collector=collector,pickup_confirmed=True)
+
 @app.get('/shop/pickup')
 @auth('shop')
 def pickup_page():
-    return render_template('pickup.html',review=None)
+    return render_pickup_page_context()
+
+@app.post('/shop/pickup/verify-code')
+@auth('shop')
+def pickup_verify_code():
+    actor=f"shop:{session['uid']}:{client_actor()}"
+    limit=max(1,int(app.config.get('PICKUP_RATE_LIMIT',10)))
+    window=max(1,int(app.config.get('PICKUP_RATE_WINDOW',300)))
+    if is_rate_limited('pickup_fail',actor,limit,window):
+        return abort_rate_limited(window,'Too many invalid pickup code attempts. Please wait before trying again.')
+    pin_code=request.form.get('pin_code','').strip()
+    sid=current_shop()['id']
+    o,err=lookup_ready_order_by_pin(sid,pin_code)
+    if err=='forbidden_shop':
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(403,description='This pickup code does not belong to your assigned shop.')
+    if err=='expired':
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='This 6-digit pickup code has expired. Ask the student to regenerate a new code.')
+    if err or not o:
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='Invalid, premature, expired, or already used 6-digit pickup code.')
+    return render_pickup_page_context(pin_review=o,pin_code=pin_code)
+
+@app.post('/shop/pickup/confirm-code')
+@auth('shop')
+def pickup_confirm_code():
+    actor=f"shop:{session['uid']}:{client_actor()}"
+    limit=max(1,int(app.config.get('PICKUP_RATE_LIMIT',10)))
+    window=max(1,int(app.config.get('PICKUP_RATE_WINDOW',300)))
+    if is_rate_limited('pickup_fail',actor,limit,window):
+        return abort_rate_limited(window,'Too many invalid pickup code attempts. Please wait before trying again.')
+    pin_code=request.form.get('pin_code','').strip()
+    raw_oid=(request.form.get('order_id') or '').strip()
+    sid=current_shop()['id']
+    db().execute('BEGIN IMMEDIATE')
+    o,err=lookup_ready_order_by_pin(sid,pin_code)
+    if err=='forbidden_shop':
+        db().rollback()
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(403,description='This pickup code does not belong to your assigned shop.')
+    if err=='expired':
+        db().rollback()
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='This 6-digit pickup code has expired. Ask the student to regenerate a new code.')
+    if err or not o or (raw_oid and str(o['id'])!=raw_oid):
+        db().rollback()
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='Invalid, premature, expired, or already used 6-digit pickup code.')
+    if not pickup_eligible(o):
+        db().rollback()
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(400,description='Payment must be settled and verified before confirming delivery.')
+    return complete_pickup_delivery(o,sid,'pickup_pin_hash',pickup_pin_digest(sid,pin_code),'6-digit numeric pickup code')
 
 @app.post('/shop/pickup/lookup')
 @auth('shop')
@@ -3077,7 +3348,7 @@ def pickup_lookup():
     if not 20<=len(token)<=100:
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400)
-    o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
+    o=db().execute('SELECT orders.*,users.name AS student_name,users.email AS student_email FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
     sid=current_shop()['id']
     if o and effective_shop_id(o)!=int(sid):
         record_rate_event('pickup_fail',actor,window); db().commit()
@@ -3085,7 +3356,7 @@ def pickup_lookup():
     if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
-    return render_template('pickup.html',review=o,code=token)
+    return render_pickup_page_context(review=o,code=token)
 
 @app.post('/shop/pickup/confirm')
 @auth('shop')
@@ -3100,9 +3371,8 @@ def pickup_confirm():
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400)
     sid=current_shop()['id']
-    def_sid=default_shop_id()
     db().execute('BEGIN IMMEDIATE')
-    o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
+    o=db().execute('SELECT orders.*,users.name AS student_name,users.email AS student_email FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
     if o and effective_shop_id(o)!=int(sid):
         db().rollback()
         record_rate_event('pickup_fail',actor,window); db().commit()
@@ -3111,19 +3381,7 @@ def pickup_confirm():
         db().rollback()
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
-    cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND COALESCE(shop_id,?)=? AND pickup_token_hash=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],def_sid,sid,pickup_digest(token)))
-    if cur.rowcount!=1: db().rollback(); abort(400)
-    notify_student(o['id'],f'order-collected:{o["id"]}','Order collected',f'Order #{o["id"]} was collected.')
-    log_order_audit(o['id'],'order_collected',old_status=o['status'],new_status='Collected',old_payment=o['payment'],new_payment=o['payment'],amount_paise=o['total_paise'],details='QR/pickup code redeemed')
-    db().commit()
-    purge_order_if_immediate(o['id'],'Collected order')
-    final=order(o['id']); verifier=db().execute('SELECT name FROM users WHERE id=?',(final['payment_verified_by'],)).fetchone() if final['payment_verified_by'] else None
-    collector=db().execute('SELECT name FROM users WHERE id=?',(session['uid'],)).fetchone()['name']
-    student_user=db().execute('SELECT name,email FROM users WHERE id=?',(final['user_id'],)).fetchone()
-    order_shop=shop_by_id(effective_shop_id(final))
-    documents=documents_for([final['id']]).get(final['id'],[])
-    gross,refunded,net=order_financials(final)
-    return render_template('receipt.html',o=final,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or final['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(final),verifier=verifier['name'] if verifier else 'Shopkeeper',collector=collector,pickup_confirmed=True)
+    return complete_pickup_delivery(o,sid,'pickup_token_hash',pickup_digest(token),'QR pickup token')
 
 @app.post('/shop/settings/cash-limit')
 @auth('shop')
@@ -3307,7 +3565,8 @@ def approve_cancel(oid):
     note=request.form.get('decision_note','').strip()
     if len(note)>250: db().rollback(); abort(400)
     cur=db().execute('''UPDATE orders SET status='Cancelled',cancel_status='Approved',cancel_decided_at=CURRENT_TIMESTAMP,
-        cancel_decided_by=?,cancel_decision_note=?,pickup_token_hash=NULL,pickup_token_expires_at=NULL
+        cancel_decided_by=?,cancel_decision_note=?,pickup_token_hash=NULL,pickup_token_expires_at=NULL,
+        pickup_pin_hash=NULL,pickup_pin_sealed=NULL,pickup_pin_expires_at=NULL
         WHERE id=? AND cancel_status='Pending approval' AND status IN ('Awaiting payment','Awaiting acceptance','Queued')''',
         (session['uid'],note,oid))
     if cur.rowcount!=1: db().rollback(); abort(400)
@@ -3394,9 +3653,12 @@ def refund_order(oid):
         '''UPDATE orders SET payment=?,refund_paise=?,refunded_at=CURRENT_TIMESTAMP,refunded_by=?,refund_reason=?,status=?,
            gateway_refund_id=?,gateway_status=?,
            pickup_token_hash=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_token_hash END,
-           pickup_token_expires_at=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_token_expires_at END
+           pickup_token_expires_at=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_token_expires_at END,
+           pickup_pin_hash=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_pin_hash END,
+           pickup_pin_sealed=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_pin_sealed END,
+           pickup_pin_expires_at=CASE WHEN ?='Refunded' THEN NULL ELSE pickup_pin_expires_at END
            WHERE id=? AND payment=? AND COALESCE(refund_paise,0)=?''',
-        (new_payment,new_refund,session['uid'],reason,new_status,gateway_refund_id,gateway_status,new_payment,new_payment,oid,o['payment'],int(o['refund_paise'] or 0))
+        (new_payment,new_refund,session['uid'],reason,new_status,gateway_refund_id,gateway_status,new_payment,new_payment,new_payment,new_payment,new_payment,oid,o['payment'],int(o['refund_paise'] or 0))
     )
     if cur.rowcount!=1: db().rollback(); abort(400)
     notify_student(oid,f'payment-refunded:{oid}:{new_refund}','Payment refunded',f'A refund of ₹{money(refund_add)} was confirmed for order #{oid}.')
@@ -3437,6 +3699,8 @@ def update(oid,action):
         notify_student(oid,f'order-rejected:{oid}','Order rejected',f'Cash at Pickup order #{oid} was rejected by the shop.')
         log_order_audit(oid,'cash_order_rejected',old_status=o['status'],new_status='Rejected',old_payment='Unpaid',new_payment='Unpaid',amount_paise=o['total_paise'])
     elif action=='settle-cash' and o['payment_method']=='Cash' and o['payment']=='Unpaid' and o['cash_accepted'] and o['status']=='Ready' and o['cash_received_paise'] is None and o['payment_verified_at'] is None:
+        return_to=(request.form.get('return_to') or '').strip()
+        pin_code=(request.form.get('pin_code') or '').strip()
         try:
             tendered=Decimal(request.form.get('cash_received','').strip())
             if not tendered.is_finite() or tendered<0 or tendered.as_tuple().exponent < -2: raise InvalidOperation
@@ -3446,12 +3710,24 @@ def update(oid,action):
             db().rollback(); abort(400)
         if received_paise<o['total_paise']:
             db().rollback()
-            flash(f"Insufficient cash. Amount due: ₹{money(o['total_paise'])}."); return redirect(url_for('shop'))
+            flash(f"Insufficient cash. Amount due: ₹{money(o['total_paise'])}.")
+            if return_to=='pickup_pin' and pin_code:
+                matched,err=lookup_ready_order_by_pin(sid,pin_code)
+                if matched and not err:
+                    return render_pickup_page_context(pin_review=matched,pin_code=pin_code),400
+                return redirect(url_for('pickup_page'))
+            return redirect(url_for('shop'))
         cur=db().execute("UPDATE orders SET payment='Verified',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=?,cash_received_paise=?,cash_change_paise=? WHERE id=? AND payment='Unpaid' AND payment_method='Cash' AND cash_accepted=1 AND status='Ready' AND cash_received_paise IS NULL AND payment_verified_at IS NULL",(session['uid'],received_paise,received_paise-o['total_paise'],oid))
         if cur.rowcount!=1: db().rollback(); abort(400)
         notify_student(oid,f'cash-payment-confirmed:{oid}','Cash payment confirmed',f'Cash payment for order #{oid} has been confirmed.')
         log_order_audit(oid,'cash_payment_settled',old_status=o['status'],new_status=o['status'],old_payment='Unpaid',new_payment='Verified',amount_paise=o['total_paise'],details=f'Tendered ₹{money(received_paise)}, change ₹{money(received_paise-o["total_paise"])}')
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
+        if return_to=='pickup_pin' and pin_code:
+            db().commit()
+            matched,err=lookup_ready_order_by_pin(sid,pin_code)
+            if matched and not err:
+                return render_pickup_page_context(pin_review=matched,pin_code=pin_code)
+            return redirect(url_for('pickup_page'))
     elif action=='next' and o['payment_method']=='UPI' and o['payment'] in ('Verified','Partially refunded') and o['status'] in STATES[:-2]:
         chosen_printer=ensure_print_can_start(oid) if o['status']=='Queued' else None
         next_status=STATES[STATES.index(o['status'])+1]
@@ -3495,8 +3771,14 @@ def update(oid,action):
         db().rollback(); abort(400)
     if action=='next':
         next_status=STATES[STATES.index(o['status'])+1]
-        if next_status=='Printing': notify_student(oid,f'printing-started:{oid}','Printing started',f'Printing has started for order #{oid}.')
-        elif next_status=='Ready': notify_student(oid,f'documents-ready:{oid}','Documents ready',f'Order #{oid} is ready for pickup.')
+        if next_status=='Printing':
+            notify_student(oid,f'printing-started:{oid}','Printing started',f'Printing has started for order #{oid}.')
+        elif next_status=='Ready':
+            issued_pin,pin_expires=issue_order_pickup_pin(oid,sid)
+            ttl_min=max(1,(pin_expires-int(time.time())+59)//60)
+            cash_note=f' Pay ₹{money(o["total_paise"])} in cash at pickup.' if (o['payment_method']=='Cash' and o['payment']=='Unpaid') else ''
+            notify_student(oid,f'documents-ready:{oid}','Documents ready',f'Order #{oid} is ready for pickup. Your 6-digit pickup code is {issued_pin} (valid for {ttl_min} min).{cash_note}')
+            log_order_audit(oid,'pickup_pin_issued',old_status='Ready',new_status='Ready',old_payment=o['payment'],new_payment=o['payment'],details='6-digit numeric pickup code issued on Ready')
     db().commit()
     if action=='reject-cash':
         purge_order_if_immediate(oid,'Rejected cash order')
