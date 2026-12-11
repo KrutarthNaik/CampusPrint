@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="panel narrow">
+  <p class="eyebrow">REQUEST COULD NOT BE COMPLETED</p>
+  <h1>{{ 'Session or form expired' if csrf_expired else 'Invalid request' }}</h1>
+  <p class="notice error-notice" role="alert">{{ error_message }}</p>
+  {% if csrf_expired %}
+    <p class="muted">Signing in or out in another browser tab updates your security token. Return to your dashboard to get a fresh form token.</p>
+  {% endif %}
+  <div class="nav">
+    <a class="button" href="{{ back_url }}">Return and refresh</a>
+  </div>
+</section>
+{% endblock %}

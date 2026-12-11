@@ -31,8 +31,9 @@
     <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Transaction reference<input name="reference" required minlength="6" maxlength="80"></label><button class="secondary">Submit for shop verification</button></form>
     <p class="muted">Submitting a reference does not confirm payment. The shop must check its actual payment receipt.</p>
   {% elif o.payment_method=='Cash' and o.payment=='Unpaid' %}
-    {% if o.status=='Awaiting acceptance' %}<p class="notice">Your Cash at Pickup request is waiting for shopkeeper acceptance.</p>
+    {% if o.status=='Awaiting acceptance' %}<p class="notice">Your Cash at Pickup request is waiting for shopkeeper acceptance. No UPI transaction reference is required.</p>
     {% elif o.cash_accepted %}<p class="notice">Accepted. Pay ₹{{ money(o.total_paise) }} in cash at pickup. Printing can begin before payment.</p>{% endif %}
+    <p class="muted"><a class="button" href="/student">View order on dashboard</a></p>
   {% elif o.payment=='Pending verification' %}<p class="notice">Your UPI transaction reference is waiting for shopkeeper verification.</p>
   {% elif o.payment=='Verified' %}<p class="notice">Payment confirmed at {{ o.payment_verified_at }}.</p><a href="{{ url_for('receipt',oid=o.id) }}">View receipt</a> · <a href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
   {% endif %}

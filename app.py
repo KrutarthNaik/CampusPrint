@@ -329,7 +329,9 @@ def log_shop_audit(shop_id,event_type,details='',actor_id=None):
 @app.before_request
 def protect():
     if request.endpoint=='razorpay_webhook': return
-    if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))): abort(400)
+    if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))):
+        g.csrf_failed = True
+        abort(400, description='Your form session expired or changed in another tab. Refresh the page and submit again.')
     if session.get('uid') and request.endpoint not in ('static','health','healthz'):
         u=db().execute('SELECT id,name,role,status,password_changed_at FROM users WHERE id=?',(session['uid'],)).fetchone()
         if not u or u['status']!='active':
@@ -345,6 +347,24 @@ def protect():
             return redirect(url_for('login'))
         session['name']=u['name']
         session['role']=u['role']
+
+@app.errorhandler(400)
+def handle_bad_request(err):
+    message=getattr(err,'description',None) or 'Invalid request. Check your form inputs and try again.'
+    csrf_expired=bool(getattr(g,'csrf_failed',False))
+    wants_json=(
+        request.path in ('/orders/quote',)
+        or request.path.endswith(('/gateway/order','/gateway/status'))
+        or request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']
+    )
+    if wants_json:
+        return {'error':message,'csrf_expired':csrf_expired},400
+    role=session.get('role') if session.get('uid') else None
+    if role=='admin': back_url=url_for('admin_dashboard')
+    elif role=='shop': back_url=url_for('shop')
+    elif role=='student': back_url=url_for('student')
+    else: back_url=url_for('login')
+    return render_template('bad_request.html',error_message=message,csrf_expired=csrf_expired,back_url=back_url),400
 
 @app.after_request
 def security_headers(response):
@@ -766,6 +786,55 @@ def order_options(form):
     if len(instructions)>MAX_INSTRUCTIONS_LENGTH: raise ValueError(f'Printing instructions must be {MAX_INSTRUCTIONS_LENGTH} characters or fewer.')
     return {'copies':copies,'mode':mode,'paper_size':paper_size,'sidedness':sidedness,'binding':binding,'instructions':instructions,'payment_method':payment_method}
 
+_ACTIVE_PDF_PATTERN=re.compile(rb'/(?:JavaScript|JS|Launch)(?![A-Za-z0-9_])')
+_STREAM_PAYLOAD_PATTERN=re.compile(rb'stream(?:\r\n|\r|\n).*?(?:\r\n|\r|\n)endstream',re.DOTALL)
+_ACTIVE_PDF_KEYS=('/JavaScript','/JS','/Launch')
+
+def pdf_has_active_actions(data,reader=None):
+    if data:
+        non_stream=_STREAM_PAYLOAD_PATTERN.sub(b' ',data)
+        if _ACTIVE_PDF_PATTERN.search(non_stream):
+            return True
+    if reader is None:
+        return False
+    stack=[]
+    try:
+        root=reader.trailer.get('/Root')
+        if root is not None: stack.append(root)
+        for idx in range(len(reader.pages)):
+            stack.append(reader.pages[idx])
+    except Exception:
+        pass
+    visited=set()
+    nodes=0
+    while stack and nodes<5000:
+        cur=stack.pop()
+        nodes+=1
+        try:
+            ref=getattr(cur,'indirect_reference',None)
+            if ref is not None:
+                key=(getattr(ref,'idnum',None),getattr(ref,'generation',None))
+                if key in visited: continue
+                visited.add(key)
+            if hasattr(cur,'get_object'):
+                cur=cur.get_object()
+        except Exception:
+            continue
+        if isinstance(cur,dict):
+            for k,v in cur.items():
+                ks=str(k)
+                if ks in _ACTIVE_PDF_KEYS:
+                    return True
+                if ks=='/S' and str(v) in _ACTIVE_PDF_KEYS:
+                    return True
+                stack.append(v)
+        elif isinstance(cur,list):
+            stack.extend(cur)
+        else:
+            if str(cur) in _ACTIVE_PDF_KEYS:
+                return True
+    return False
+
 def validate_documents(files,ranges):
     limits=platform_settings()
     max_docs=limits['max_upload_documents']
@@ -786,12 +855,20 @@ def validate_documents(files,ranges):
         if not data or len(data)>max_bytes: raise ValueError(f"Each PDF must be smaller than {limits['max_upload_mb']} MB.")
         total_bytes+=len(data)
         if total_bytes>max_bytes: raise ValueError(f"Combined PDF upload must be {limits['max_upload_mb']} MB or smaller.")
-        if not data.startswith(b'%PDF-'): raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.')
-        if re.search(rb'/(?:JavaScript|JS|Launch)\b',data):
+        if b'%PDF-' not in data[:1024]: raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.')
+        if pdf_has_active_actions(data):
             raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
         try:
             reader=PdfReader(io.BytesIO(data))
-            if reader.is_encrypted: raise ValueError('Encrypted PDFs are not supported.')
+            if reader.is_encrypted:
+                try:
+                    decrypted=reader.decrypt('')
+                except Exception as exc:
+                    raise ValueError('Encrypted PDFs are not supported.') from exc
+                if not decrypted:
+                    raise ValueError('Encrypted PDFs are not supported.')
+            if pdf_has_active_actions(b'',reader):
+                raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
             pages=len(reader.pages)
         except Exception as exc:
             if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges','PDF documents')): raise
@@ -859,14 +936,14 @@ def filter_student_orders(user_id,args):
 def student():
     return render_student()
 
-def render_student(pickup_data=None):
+def render_student(pickup_data=None,form_prefill=None,order_error=None):
     all_orders=db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC',(session['uid'],)).fetchall()
     all_documents=documents_for([o['id'] for o in all_orders])
     orders,filters,has_filters=filter_student_orders(session['uid'],request.args)
     reorder_raw=(request.args.get('reorder') or '').strip()
     reorder_prefill=db().execute('SELECT * FROM orders WHERE id=? AND user_id=?',(int(reorder_raw),session['uid'])).fetchone() if reorder_raw.isdigit() else None
     shops=active_shops_list()
-    requested_sid=(request.args.get('shop_id') or '').strip()
+    requested_sid=(request.args.get('shop_id') or (form_prefill.get('shop_id') if form_prefill else '') or '').strip()
     if requested_sid.isdigit():
         try: selected_shop=resolve_student_shop(requested_sid)
         except ValueError: selected_shop=default_shop()
@@ -881,7 +958,8 @@ def render_student(pickup_data=None):
     active_orders_count=sum(1 for o in all_orders if o['status'] in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready'))
     open_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE user_id=? AND status IN ('Open','In review')",(session['uid'],)).fetchone()[0]
     shop_names={int(s['id']):s['name'] for s in shops}
-    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},shops=shops,selected_shop=selected_shop,shop_names=shop_names,pricing=pricing_config(selected_sid))
+    submission_token=secrets.token_hex(16)
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},shops=shops,selected_shop=selected_shop,shop_names=shop_names,pricing=pricing_config(selected_sid))
 
 def student_account_context(uid):
     user=db().execute('SELECT id,name,email,role,status,created,college,department,roll_number,deletion_status,deletion_reason,deletion_requested_at,deletion_decided_at,deletion_decision_note FROM users WHERE id=?',(uid,)).fetchone()
@@ -1183,8 +1261,15 @@ def order_quote():
         cost_savings_paise=max(0,single_total-double_total)
         payload={'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
                 'shop_id':sid,'shop_name':target_shop['name'],
-                'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],'paper_size':options['paper_size'],
-                'sidedness':options['sidedness'],'binding':options['binding'],'page_charge_paise':page_charge,
+                'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],
+                'mode_label':'Color' if options['mode']=='color' else 'Black & white',
+                'paper_size':options['paper_size'],
+                'sidedness':options['sidedness'],
+                'sidedness_label':'Double-sided' if options['sidedness']=='double' else 'Single-sided',
+                'binding':options['binding'],
+                'binding_label':'Spiral binding' if options['binding']=='spiral' else 'No binding',
+                'payment_method':options['payment_method'],
+                'page_charge_paise':page_charge,
                 'binding_charge_paise':binding_charge,'total_paise':total_paise,'total':total_paise//100,
                 **paper,'recommend_double_sided':paper['sheets_saved']>0 and options['binding']!='spiral' and options['sidedness']!='double'}
         if cost_savings_paise>0:
@@ -1197,6 +1282,12 @@ def order_quote():
 def create_order():
     limited=enforce_upload_rate_limit()
     if limited: return limited
+    sub_tok=(request.form.get('submission_token') or '').strip()
+    if sub_tok:
+        used_tokens=list(session.get('used_order_tokens',[]))
+        if sub_tok in used_tokens:
+            flash('This order was already submitted.')
+            return redirect(url_for('student'))
     created=[]
     try:
         target_shop=resolve_student_shop(request.form.get('shop_id'))
@@ -1225,14 +1316,23 @@ def create_order():
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
         log_order_audit(cur.lastrowid,'order_created',old_status=None,new_status=initial_status,old_payment=None,new_payment='Unpaid',amount_paise=total_paise,details=f'{options["payment_method"]} · {len(stored_documents)} PDF(s)')
         db().commit()
+        if sub_tok:
+            used_tokens=list(session.get('used_order_tokens',[]))
+            used_tokens.append(sub_tok)
+            session['used_order_tokens']=used_tokens[-25:]
+        if options['payment_method']=='Cash':
+            flash(f'Cash at Pickup order #{cur.lastrowid} submitted and awaiting shopkeeper acceptance.')
     except ValueError as exc:
         db().rollback()
         for path in created: path.unlink(missing_ok=True)
-        flash(str(exc)); return redirect(url_for('student'))
+        flash(str(exc))
+        return render_student(form_prefill=request.form,order_error=str(exc)),400
     except Exception:
         db().rollback()
         for path in created: path.unlink(missing_ok=True)
-        flash('Could not save the order. Please try again.'); return redirect(url_for('student'))
+        err_msg='Could not save the order. Please try again.'
+        flash(err_msg)
+        return render_student(form_prefill=request.form,order_error=err_msg),400
     return redirect(url_for('payment',oid=cur.lastrowid))
 
 def order(oid):

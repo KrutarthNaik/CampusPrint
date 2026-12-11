@@ -11,10 +11,12 @@
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}">
     <h2>New print order</h2>
-    {% if reorder_prefill %}
+    {% set prefill = form_prefill or reorder_prefill %}
+    {% if reorder_prefill and not form_prefill %}
       <p class="notice">Reordering #{{ reorder_prefill.id }} ({{ reorder_prefill.filename }}) — preferences are pre-filled below. Upload a fresh PDF to calculate price at current rates.</p>
     {% endif %}
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="submission_token" value="{{ submission_token }}">
     {% if shops|length > 1 %}
     <label>Print shop
       <select name="shop_id">
@@ -33,18 +35,21 @@
     </label>
     <div id="document-list" class="document-list" aria-live="polite"></div>
     <div class="settings-grid">
-      <label>Copies<input type="number" name="copies" min="1" max="50" value="{{ reorder_prefill.copies if reorder_prefill else 1 }}" required></label>
-      <label>Print type<select name="mode"><option value="bw" {% if reorder_prefill and reorder_prefill.mode=='bw' %}selected{% endif %}>Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option><option value="color" {% if reorder_prefill and reorder_prefill.mode=='color' %}selected{% endif %}>Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option></select></label>
-      <label>Paper size<select name="paper_size"><option value="A4" {% if reorder_prefill and reorder_prefill.paper_size=='A4' %}selected{% endif %}>A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option><option value="A3" {% if reorder_prefill and reorder_prefill.paper_size=='A3' %}selected{% endif %}>A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option></select></label>
-      <label>Printing sides<select name="sidedness"><option value="single" {% if reorder_prefill and reorder_prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option><option value="double" {% if reorder_prefill and reorder_prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option></select></label>
-      <label>Binding<select name="binding"><option value="none" {% if reorder_prefill and reorder_prefill.binding=='none' %}selected{% endif %}>No binding</option><option value="spiral" {% if reorder_prefill and reorder_prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
+      <label>Copies<input type="number" name="copies" min="1" max="50" value="{{ prefill.copies if prefill and prefill.copies else 1 }}" required></label>
+      <label>Print type<select name="mode"><option value="bw" {% if not prefill or prefill.mode=='bw' %}selected{% endif %}>Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option><option value="color" {% if prefill and prefill.mode=='color' %}selected{% endif %}>Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option></select></label>
+      <label>Paper size<select name="paper_size"><option value="A4" {% if not prefill or prefill.paper_size=='A4' %}selected{% endif %}>A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option><option value="A3" {% if prefill and prefill.paper_size=='A3' %}selected{% endif %}>A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option></select></label>
+      <label>Printing sides<select name="sidedness"><option value="single" {% if not prefill or prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option><option value="double" {% if prefill and prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option></select></label>
+      <label>Binding<select name="binding"><option value="none" {% if not prefill or prefill.binding=='none' %}selected{% endif %}>No binding</option><option value="spiral" {% if prefill and prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
     </div>
-    <label>Payment method<select name="payment_method"><option value="UPI" {% if reorder_prefill and reorder_prefill.payment_method=='UPI' %}selected{% endif %}>UPI · verify transaction manually</option><option value="Cash" {% if reorder_prefill and reorder_prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
-    <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ reorder_prefill.instructions if reorder_prefill else '' }}</textarea></label>
-    <button id="quote-button" type="button">Update price breakdown</button>
-    <div id="quote" class="quote panel" aria-live="polite" hidden></div>
-    <p id="quote-error" class="notice" role="alert" hidden></p>
-    <button id="confirm-order" type="submit">Confirm order &amp; continue to payment</button>
+    <label>Payment method<select name="payment_method"><option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>UPI · verify transaction manually</option><option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
+    <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ prefill.instructions if prefill and prefill.instructions else '' }}</textarea></label>
+    <button id="quote-button" type="button" class="secondary">Update price breakdown</button>
+    <div id="quote" class="quote panel" aria-live="polite">
+      <h3>Price breakdown</h3>
+      <p class="muted">Upload one or more PDF files above to view page count, printing &amp; binding charges, paper savings, and the itemized total.</p>
+    </div>
+    <p id="quote-error" class="notice error-notice" role="alert"{% if not order_error %} hidden{% endif %}>{{ order_error or '' }}</p>
+    <button id="confirm-order" type="submit">{{ 'Confirm Cash at Pickup order' if prefill and prefill.payment_method=='Cash' else 'Confirm order & continue to payment' }}</button>
     <p class="muted">Price is recalculated and validated by the server when you confirm.</p>
   </form>
   <section class="panel" id="my-orders">

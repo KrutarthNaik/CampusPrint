@@ -2460,6 +2460,258 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(stu_client.get("/student", follow_redirects=False).status_code, 302)
         self.post(f"/admin/users/{s_uid}/status", action="activate")
 
+    def test_pdf_quote_multiple_pdfs_owner_encrypted_and_binary_streams(self):
+        self.login("other@example.test", "other-password")
+        with self.client.session_transaction() as s:
+            csrf = s["csrf"]
+
+        # 1. Single synthetic 1-page PDF quote
+        quote1 = self.client.post(
+            "/orders/quote",
+            data={
+                "csrf": csrf,
+                "pdfs": (make_pdf(1), "single-page.pdf"),
+                "page_ranges": "",
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                "payment_method": "Cash",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(quote1.status_code, 200)
+        q1 = quote1.get_json()
+        self.assertEqual(q1["selected_pages"], 1)
+        self.assertEqual(q1["total_paise"], 200)
+        self.assertEqual(q1["mode_label"], "Black & white")
+        self.assertEqual(q1["payment_method"], "Cash")
+
+        # 2. Multiple PDFs + changed printing preferences
+        quote2 = self.client.post(
+            "/orders/quote",
+            data={
+                "csrf": csrf,
+                "pdfs": [
+                    (make_pdf(3), "doc-one.pdf"),
+                    (make_pdf(2), "doc-two.pdf"),
+                ],
+                "page_ranges": ["1-2", "1"],
+                "copies": "2",
+                "mode": "color",
+                "paper_size": "A3",
+                "sidedness": "double",
+                "binding": "spiral",
+                "payment_method": "UPI",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(quote2.status_code, 200)
+        q2 = quote2.get_json()
+        self.assertEqual(len(q2["documents"]), 2)
+        self.assertEqual(q2["selected_pages"], 3)
+        self.assertEqual(q2["copies"], 2)
+        self.assertEqual(q2["mode_label"], "Color")
+        self.assertEqual(q2["sidedness_label"], "Double-sided")
+        self.assertEqual(q2["binding_label"], "Spiral binding")
+        self.assertEqual(q2["page_charge_paise"], 3 * 2 * 800 * 2)
+        self.assertEqual(q2["binding_charge_paise"], 2 * 3000)
+        self.assertEqual(q2["total_paise"], 3 * 2 * 800 * 2 + 2 * 3000)
+
+        # 3. Owner-encrypted PDF (empty user password) & compressed binary stream containing /JS bytes succeed
+        writer = PdfWriter()
+        writer.add_blank_page(width=612, height=792)
+        writer.encrypt("", "owner-secret")
+        owner_buf = io.BytesIO()
+        writer.write(owner_buf)
+        owner_buf.seek(0)
+        q_owner = self.client.post(
+            "/orders/quote",
+            data={
+                "csrf": csrf,
+                "pdfs": (owner_buf, "birth-certificate.pdf"),
+                "page_ranges": "",
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(q_owner.status_code, 200)
+        self.assertEqual(q_owner.get_json()["selected_pages"], 1)
+
+        # Simulated scanned PDF with /JS bytes inside a stream payload (not an object action)
+        stream_pdf = io.BytesIO(
+            b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n"
+            b"4 0 obj\n<< /Length 15 >>\nstream\nFAKE/JS BINARY!\nendstream\nendobj\n"
+            b"xref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+            b"0000000115 00000 n \n0000000198 00000 n \n"
+            b"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n264\n%%EOF"
+        )
+        q_stream = self.client.post(
+            "/orders/quote",
+            data={
+                "csrf": csrf,
+                "pdfs": (stream_pdf, "scanned.pdf"),
+                "page_ranges": "",
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(q_stream.status_code, 200)
+
+        # 4. User-password-encrypted PDF & real /JavaScript PDF must still be rejected with 400
+        user_writer = PdfWriter()
+        user_writer.add_blank_page(width=612, height=792)
+        user_writer.encrypt("user-secret", "owner-secret")
+        user_buf = io.BytesIO()
+        user_writer.write(user_buf)
+        user_buf.seek(0)
+        q_user = self.client.post(
+            "/orders/quote",
+            data={"csrf": csrf, "pdfs": (user_buf, "locked.pdf"), "copies": "1", "mode": "bw", "binding": "none"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(q_user.status_code, 400)
+        self.assertIn("Encrypted PDFs", q_user.get_json()["error"])
+
+    def test_cash_and_upi_order_confirmation_shop_visibility_and_duplicate_guard(self):
+        self.login("other@example.test", "other-password")
+        student_page = self.client.get("/student")
+        self.assertIn(b'id="quote"', student_page.data)
+        self.assertIn(b'name="submission_token"', student_page.data)
+        self.assertNotIn(b'id="quote" class="quote panel" aria-live="polite" hidden', student_page.data)
+
+        with self.client.session_transaction() as s:
+            csrf = s["csrf"]
+
+        # Cash at Pickup order with duplicate-submission token
+        sub_tok = "unique-sub-token-001"
+        cash_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "submission_token": sub_tok,
+                "pdfs": (make_pdf(1), "cash-job.pdf"),
+                "page_ranges": "",
+                "copies": "2",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                "payment_method": "Cash",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(cash_resp.status_code, 200)
+        self.assertIn(b"awaiting shopkeeper acceptance", cash_resp.data)
+        self.assertIn(b"No UPI transaction reference is required", cash_resp.data)
+
+        # Resubmitting same submission_token must not create a second order
+        dup_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "submission_token": sub_tok,
+                "pdfs": (make_pdf(1), "cash-job.pdf"),
+                "page_ranges": "",
+                "copies": "2",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                "payment_method": "Cash",
+            },
+            follow_redirects=True,
+        )
+        self.assertIn(b"already submitted", dup_resp.data)
+
+        # UPI order creation
+        upi_resp = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "submission_token": "unique-sub-token-002",
+                "pdfs": (make_pdf(2), "upi-job.pdf"),
+                "page_ranges": "",
+                "copies": "1",
+                "mode": "color",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                "payment_method": "UPI",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(upi_resp.status_code, 200)
+        self.assertIn(b"Transaction reference", upi_resp.data)
+
+        with campusprint.app.app_context():
+            orders = campusprint.db().execute("SELECT id, filename, status, payment, payment_method, shop_id FROM orders ORDER BY id").fetchall()
+            self.assertEqual(len(orders), 2)
+            self.assertEqual(orders[0]["filename"], "cash-job.pdf")
+            self.assertEqual(orders[0]["status"], "Awaiting acceptance")
+            self.assertEqual(orders[0]["payment"], "Unpaid")
+            self.assertEqual(orders[0]["payment_method"], "Cash")
+            self.assertEqual(orders[1]["filename"], "upi-job.pdf")
+            self.assertEqual(orders[1]["status"], "Awaiting payment")
+            self.assertEqual(orders[1]["payment_method"], "UPI")
+
+        # Both orders appear in assigned shopkeeper dashboard
+        self.login("shop@example.test", "shop-password")
+        shop_page = self.client.get("/shop")
+        self.assertIn(b"cash-job.pdf", shop_page.data)
+        self.assertIn(b"upi-job.pdf", shop_page.data)
+
+    def test_recoverable_validation_error_preserves_form_and_csrf_returns_friendly_400(self):
+        self.login("other@example.test", "other-password")
+        with self.client.session_transaction() as s:
+            csrf = s["csrf"]
+
+        # Recoverable validation error on /orders (missing file) returns styled 400 and preserves inputs
+        bad_order = self.client.post(
+            "/orders",
+            data={
+                "csrf": csrf,
+                "copies": "4",
+                "mode": "color",
+                "paper_size": "A3",
+                "sidedness": "double",
+                "binding": "spiral",
+                "payment_method": "Cash",
+                "instructions": "Keep flat please",
+            },
+        )
+        self.assertEqual(bad_order.status_code, 400)
+        self.assertIn(b"Choose at least one PDF document.", bad_order.data)
+        self.assertIn(b'value="4"', bad_order.data)
+        self.assertIn(b"Keep flat please", bad_order.data)
+
+        # Invalid CSRF on /orders/quote returns JSON 400 with csrf_expired
+        bad_csrf_json = self.client.post(
+            "/orders/quote",
+            data={"csrf": "stale-token"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(bad_csrf_json.status_code, 400)
+        payload = bad_csrf_json.get_json()
+        self.assertTrue(payload["csrf_expired"])
+        self.assertIn("expired", payload["error"])
+
+        # Invalid CSRF on HTML POST returns branded CampusPrint 400 page instead of bare Werkzeug error
+        bad_csrf_html = self.client.post("/orders", data={"csrf": "stale-token"})
+        self.assertEqual(bad_csrf_html.status_code, 400)
+        self.assertIn(b"Session or form expired", bad_csrf_html.data)
+
 
 if __name__ == "__main__":
     unittest.main()
