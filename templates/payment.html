@@ -1,27 +1,41 @@
 {% extends 'base.html' %}
+{% block title %}Order #{{ o.id }} Payment — CampusPrint{% endblock %}
 {% block content %}
 {% set gw = gateway if (gateway is defined and gateway) else {'enabled': False, 'mode': 'unconfigured', 'is_test': False} %}
 <section class="panel narrow">
-  <p class="eyebrow">ORDER #{{ o.id }}{% if order_shop %} · {{ order_shop.name }}{% endif %}{% if order_printer %} · Printer: {{ order_printer.name }}{% endif %}</p>
-  <h1>₹{{ money(o.total_paise) }}</h1>
-  {% for doc in documents %}<p>{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>{% else %}<p>{{ o.filename }} · {{ o.selected_pages }} selected pages</p>{% endfor %}
-  <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
-  {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
-  <p>Payment method: {{ o.payment_method }} · Payment status: {{ o.payment }} · Order status: {{ o.status }}{% if o.gateway_provider == 'razorpay' %} · <span class="tag">Razorpay{% if o.gateway_method %} · {{ o.gateway_method|upper }}{% endif %}{% if o.gateway_mode == 'test' %} · Test Mode{% endif %}</span>{% endif %}</p>
+  <div class="split">
+    <div>
+      <p class="eyebrow">ORDER #{{ o.id }}{% if order_shop %} · {{ order_shop.name }}{% endif %}{% if order_printer %} · Printer: {{ order_printer.name }}{% endif %}</p>
+      <h1 style="margin-bottom:6px">₹{{ money(o.total_paise) }}</h1>
+    </div>
+    <div class="nav">
+      <span class="tag {{ 'tag-success' if o.payment=='Verified' else 'tag-warn' }}">{{ o.payment_method }} · {{ o.payment }}</span>
+      <span class="tag">{{ o.status }}</span>
+    </div>
+  </div>
+
+  <div class="panel-subtle" style="margin:14px 0">
+    {% for doc in documents %}<p style="margin:4px 0">{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>{% else %}<p style="margin:4px 0">{{ o.filename }} · {{ o.selected_pages }} selected pages</p>{% endfor %}
+    <p class="muted" style="margin:6px 0 0">{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+    {% if o.instructions %}<p style="margin:6px 0 0"><strong>Instructions:</strong> {{ o.instructions }}</p>{% endif %}
+    {% if o.gateway_provider == 'razorpay' %}<p style="margin:8px 0 0"><span class="tag tag-info">Razorpay{% if o.gateway_method %} · {{ o.gateway_method|upper }}{% endif %}{% if o.gateway_mode == 'test' %} · Test Mode{% endif %}</span></p>{% endif %}
+  </div>
+
   {% if o.payment_method=='UPI' and o.payment=='Unpaid' and o.status=='Awaiting payment' %}
     {% if o.gateway_status == 'pending' %}
       <p class="notice">Automated payment is pending confirmation{% if o.gateway_mode == 'test' %} (Test Mode){% endif %}. Your order will enter the print queue once captured and verified by Razorpay.</p>
     {% elif o.gateway_status in ('failed', 'cancelled') %}
-      <p class="notice">Previous automated payment attempt ({{ o.gateway_status }}){% if o.gateway_error %}: {{ o.gateway_error }}{% endif %}. You can retry safely below.</p>
+      <p class="notice error-notice">Previous automated payment attempt ({{ o.gateway_status }}){% if o.gateway_error %}: {{ o.gateway_error }}{% endif %}. You can retry safely below.</p>
     {% endif %}
+
     {% if gw.enabled %}
       {% if gw.is_test %}
         <p class="notice" role="status"><strong>TEST MODE (Razorpay Sandbox):</strong> No real money will be charged. Use Razorpay test methods (UPI, QR, GPay, PhonePe, Paytm, BHIM, Cards, Netbanking, or Wallets).</p>
       {% endif %}
-      <div id="gateway-checkout-box" data-order-id="{{ o.id }}" data-order-url="{{ url_for('create_gateway_order', oid=o.id) }}" data-status-url="{{ url_for('update_gateway_checkout_status', oid=o.id) }}" data-csrf="{{ csrf }}" data-retry="{{ '1' if o.gateway_status in ('failed', 'cancelled') else '0' }}">
-        <button id="gateway-pay-button" type="button">{{ 'Retry Razorpay Checkout' if o.gateway_status in ('failed', 'cancelled') else ('Pay with Razorpay (Test Mode)' if gw.is_test else 'Pay with Razorpay Checkout') }}</button>
-        <p class="muted">Supported via Razorpay Standard Checkout: Google Pay · PhonePe · Paytm · BHIM · UPI QR · Cards · Netbanking · Wallets.</p>
-        <p id="gateway-status-message" class="muted" aria-live="polite">Mode: {{ 'Test Mode (Sandbox)' if gw.is_test else 'Live Mode' }}. Verified via Razorpay server signature &amp; webhook before queueing.</p>
+      <div id="gateway-checkout-box" class="qr-card-payment" data-order-id="{{ o.id }}" data-order-url="{{ url_for('create_gateway_order', oid=o.id) }}" data-status-url="{{ url_for('update_gateway_checkout_status', oid=o.id) }}" data-csrf="{{ csrf }}" data-retry="{{ '1' if o.gateway_status in ('failed', 'cancelled') else '0' }}">
+        <button id="gateway-pay-button" type="button" class="btn-block">{{ 'Retry Razorpay Checkout' if o.gateway_status in ('failed', 'cancelled') else ('Pay with Razorpay (Test Mode)' if gw.is_test else 'Pay with Razorpay Checkout') }}</button>
+        <p class="muted" style="margin-bottom:6px">Supported via Razorpay Standard Checkout: Google Pay · PhonePe · Paytm · BHIM · UPI QR · Cards · Netbanking · Wallets.</p>
+        <p id="gateway-status-message" class="muted" style="margin:0" aria-live="polite">Mode: {{ 'Test Mode (Sandbox)' if gw.is_test else 'Live Mode' }}. Verified via Razorpay server signature &amp; webhook before queueing.</p>
       </div>
       <form id="gateway-verify-form" method="post" action="{{ url_for('verify_gateway_payment', oid=o.id) }}" hidden>
         <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -32,19 +46,38 @@
     {% else %}
       <p class="notice">Automated UPI gateway checkout is unavailable until <code>RAZORPAY_KEY_ID</code> and <code>RAZORPAY_KEY_SECRET</code> are configured in the server environment.</p>
     {% endif %}
-    <details class="refund-box"{% if not gw.enabled %} open{% endif %}>
+
+    <details class="refund-box"{% if not gw.enabled %} open{% endif %} style="margin-top:16px">
       <summary>Manual UPI reference fallback</summary>
       {% if link %}<p><a class="button secondary" href="{{ link }}">Open UPI app</a></p>{% else %}<p class="muted">No shop UPI ID configured for deep link. Submit a manual transaction reference only if paid directly.</p>{% endif %}
-      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Transaction reference<input name="reference" required minlength="6" maxlength="80"></label><button class="secondary">Submit for shop verification</button></form>
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>Transaction reference<input name="reference" required minlength="6" maxlength="80" placeholder="Enter your UPI UTR / reference number"></label>
+        <button class="secondary">Submit for shop verification</button>
+      </form>
       <p class="muted">Submitting a reference does not confirm payment. The shop must check its actual payment receipt.</p>
     </details>
+
   {% elif o.payment_method=='Cash' and o.payment=='Unpaid' %}
-    {% if o.status=='Awaiting acceptance' %}<p class="notice">Your Cash at Pickup request is waiting for shopkeeper acceptance. No UPI transaction reference is required.</p>
-    {% elif o.cash_accepted %}<p class="notice">Accepted. Pay ₹{{ money(o.total_paise) }} in cash at pickup. Printing can begin before payment.</p>{% endif %}
-    <p class="muted"><a class="button" href="/student">View order on dashboard</a></p>
-  {% elif o.payment=='Pending verification' %}<p class="notice">Your UPI transaction reference is waiting for shopkeeper verification.</p>
-  {% elif o.payment=='Verified' %}<p class="notice">Payment confirmed at {{ o.payment_verified_at }}{% if o.gateway_mode == 'test' %} (Razorpay Test Mode){% endif %}.</p><a href="{{ url_for('receipt',oid=o.id) }}">View receipt</a> · <a href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
+    {% if o.status=='Awaiting acceptance' %}
+      <p class="notice">Your Cash at Pickup request is waiting for shopkeeper acceptance. No UPI transaction reference is required.</p>
+    {% elif o.cash_accepted %}
+      <p class="notice">Accepted. Pay ₹{{ money(o.total_paise) }} in cash at pickup. Printing can begin before payment.</p>
+    {% endif %}
+    <div class="nav"><a class="button" href="/student">View order on dashboard</a></div>
+
+  {% elif o.payment=='Pending verification' %}
+    <p class="notice">Your UPI transaction reference is waiting for shopkeeper verification.</p>
+
+  {% elif o.payment=='Verified' %}
+    <p class="notice">Payment confirmed at {{ o.payment_verified_at }}{% if o.gateway_mode == 'test' %} (Razorpay Test Mode){% endif %}.</p>
+    <div class="nav">
+      <a class="button" href="{{ url_for('receipt',oid=o.id) }}">View receipt</a>
+      <a class="button secondary" href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
+    </div>
   {% endif %}
+
+  <hr>
   <a href="/student">Back to orders</a>
 </section>
 {% endblock %}

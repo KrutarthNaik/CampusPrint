@@ -1,19 +1,47 @@
 {% extends 'base.html' %}
+{% block title %}Shopkeeper Operations — CampusPrint{% endblock %}
 {% block head %}<link rel="stylesheet" href="{{ url_for('static',filename='vendor/leaflet/leaflet.css') }}">{% endblock %}
 {% block content %}
-<p class="eyebrow">SHOP OPERATIONS · SHOP #{{ shop_info.id }}</p><h1>Print queue</h1>
-<p class="muted"><strong>{{ shop_info.name }}</strong>{% if shop_info.location %} · {{ shop_info.location }}{% endif %}{% if shop_info.address %} · {{ shop_info.address }}{% endif %}{% if shop_info.latitude is not none and shop_info.longitude is not none %} (<a href="https://www.openstreetmap.org/?mlat={{ shop_info.latitude }}&amp;mlon={{ shop_info.longitude }}#map=17/{{ shop_info.latitude }}/{{ shop_info.longitude }}" target="_blank" rel="noopener">{{ shop_info.latitude }}, {{ shop_info.longitude }}</a>){% endif %}{% if shop_info.contact_phone %} · {{ shop_info.contact_phone }}{% endif %}{% if shop_info.contact_email %} · {{ shop_info.contact_email }}{% endif %}</p>
-<div class="nav">
-  <a class="button" href="{{ url_for('pickup_page') }}#verify-qr-section">Scan Student QR</a>
-  <a class="button secondary" href="{{ url_for('pickup_page') }}#verify-pin-section">Verify 6-digit pickup code</a>
-  <a class="button secondary" href="{{ url_for('shop_qr_page') }}">Shop ID QR</a>
-  <a class="button secondary" href="{{ url_for('shop_account') }}">Shop &amp; account settings</a>
-  <a class="button secondary" href="{{ url_for('export_shop_csv') }}">Export orders &amp; financials (CSV)</a>
-  {% if has_filters %}
-    <a class="button secondary" href="{{ url_for('export_shop_csv', order_id=filters.order_id, student=filters.student, status=filters.status, payment_method=filters.payment_method, q=filters.q) }}">Export filtered CSV</a>
-  {% endif %}
+<div class="page-header">
+  <div>
+    <p class="eyebrow">SHOP OPERATIONS · SHOP #{{ shop_info.id }}</p>
+    <h1>Print queue</h1>
+    <p class="muted" style="margin:0">
+      <strong>{{ shop_info.name }}</strong>
+      {% if shop_info.location %} · {{ shop_info.location }}{% endif %}
+      {% if shop_info.address %} · {{ shop_info.address }}{% endif %}
+      {% if shop_info.latitude is not none and shop_info.longitude is not none %}
+        (<a href="https://www.openstreetmap.org/?mlat={{ shop_info.latitude }}&amp;mlon={{ shop_info.longitude }}#map=17/{{ shop_info.latitude }}/{{ shop_info.longitude }}" target="_blank" rel="noopener">{{ shop_info.latitude }}, {{ shop_info.longitude }}</a>)
+      {% endif %}
+      {% if shop_info.contact_phone %} · {{ shop_info.contact_phone }}{% endif %}
+      {% if shop_info.contact_email %} · {{ shop_info.contact_email }}{% endif %}
+    </p>
+  </div>
+  <div class="nav">
+    <a class="button" href="{{ url_for('pickup_page') }}#verify-qr-section">Scan Student QR</a>
+    <a class="button secondary" href="{{ url_for('pickup_page') }}#verify-pin-section">Verify 6-digit pickup code</a>
+    <a class="button secondary" href="{{ url_for('shop_qr_page') }}">Shop ID QR</a>
+    <a class="button secondary" href="{{ url_for('shop_account') }}">Shop &amp; account settings</a>
+    <a class="button secondary" href="{{ url_for('export_shop_csv') }}">Export orders &amp; financials (CSV)</a>
+    {% if has_filters %}
+      <a class="button secondary" href="{{ url_for('export_shop_csv', order_id=filters.order_id, student=filters.student, status=filters.status, payment_method=filters.payment_method, q=filters.q) }}">Export filtered CSV</a>
+    {% endif %}
+  </div>
 </div>
-<p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
+
+<div class="panel-subtle" style="margin-bottom:18px">
+  <div class="split">
+    <p id="shop-availability" style="margin:0"><strong>Shop availability:</strong> {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
+    <div class="nav">
+      <a class="nav-link" href="#orders-incoming">Incoming ({{ order_groups.incoming|length }})</a>
+      <a class="nav-link" href="#orders-queued">Queued ({{ order_groups.queued|length }})</a>
+      <a class="nav-link" href="#orders-printing">Printing ({{ order_groups.printing|length }})</a>
+      <a class="nav-link" href="#orders-ready">Ready ({{ order_groups.ready|length }})</a>
+      <a class="nav-link" href="#printers-panel">Printers ({{ printers_overview.counts.available }}/{{ printers_overview.counts.active }})</a>
+      <a class="nav-link" href="#shop-location">Shop location</a>
+    </div>
+  </div>
+</div>
 
 <section aria-label="Business analytics">
   <div class="metrics">
@@ -39,7 +67,7 @@
             <progress max="{{ analytics.max_hour_count or 1 }}" value="{{ item.count }}"></progress>
           </div>
         {% else %}
-          <p class="muted">No orders recorded yet.</p>
+          <div class="empty-state">No orders recorded yet.</div>
         {% endfor %}
       </div>
     </section>
@@ -57,10 +85,162 @@
         </div>
         <p class="muted">Printed sheets used: {{ analytics.actual_sheets }} of {{ analytics.baseline_sheets }} baseline. Potential extra savings on single-sided ready/collected jobs: {{ analytics.potential_extra_sheets }} sheets.</p>
       {% else %}
-        <p class="muted">No service demand recorded yet.</p>
+        <div class="empty-state">No service demand recorded yet.</div>
       {% endif %}
     </section>
   </div>
+</section>
+
+<section class="panel config-grid" id="orders-panel">
+  <h2>Order management</h2>
+  <form method="get" action="{{ url_for('shop') }}" class="filter-grid">
+    <label>Order ID<input type="text" name="order_id" value="{{ filters.order_id }}" placeholder="e.g. 12"></label>
+    <label>Student name or email<input type="text" name="student" value="{{ filters.student }}" placeholder="Name or email"></label>
+    <label>Status
+      <select name="status">
+        <option value="">All statuses</option>
+        <option value="Incoming" {% if filters.status=='Incoming' %}selected{% endif %}>Incoming (Awaiting payment / acceptance)</option>
+        <option value="Awaiting payment" {% if filters.status=='Awaiting payment' %}selected{% endif %}>Awaiting payment</option>
+        <option value="Awaiting acceptance" {% if filters.status=='Awaiting acceptance' %}selected{% endif %}>Awaiting acceptance</option>
+        <option value="Queued" {% if filters.status=='Queued' %}selected{% endif %}>Queued</option>
+        <option value="Cancellation requested" {% if filters.status=='Cancellation requested' %}selected{% endif %}>Cancellation requested</option>
+        <option value="Printing" {% if filters.status=='Printing' %}selected{% endif %}>Printing</option>
+        <option value="Ready" {% if filters.status=='Ready' %}selected{% endif %}>Ready</option>
+        <option value="Completed" {% if filters.status=='Completed' %}selected{% endif %}>Completed (Collected)</option>
+        <option value="Cancelled" {% if filters.status=='Cancelled' %}selected{% endif %}>Cancelled</option>
+        <option value="Rejected" {% if filters.status=='Rejected' %}selected{% endif %}>Rejected</option>
+      </select>
+    </label>
+    <label>Payment method
+      <select name="payment_method">
+        <option value="">All methods</option>
+        <option value="UPI" {% if filters.payment_method=='UPI' %}selected{% endif %}>UPI</option>
+        <option value="Cash" {% if filters.payment_method=='Cash' %}selected{% endif %}>Cash</option>
+      </select>
+    </label>
+    <div class="nav">
+      <button type="submit">Filter</button>
+      <a class="button secondary" href="{{ url_for('shop') }}">Reset</a>
+    </div>
+  </form>
+  <p class="muted">Showing {{ filtered_orders|length }} of {{ orders|length }} orders.</p>
+
+  {% macro render_order_group(title, section_id, items, empty_message, badge_cls) %}
+    <section id="{{ section_id }}" class="order-stage">
+      <h3><span>{{ title }}</span> <span class="tag {{ badge_cls }}">{{ items|length }}</span></h3>
+      {% if items %}
+        <div class="tablewrap">
+          <table>
+            <thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              {% for o in items %}
+              {% set fin = order_financials(o) %}
+              {% set status_cls = 'tag-success' if o.status in ('Ready','Collected') else ('tag-danger' if o.status in ('Cancelled','Rejected') else ('tag-info' if o.status in ('Queued','Printing') else 'tag-warn')) %}
+              <tr data-order-id="{{ o.id }}">
+                <td>
+                  <strong>#{{ o.id }} · {{ o.name }}</strong><br>
+                  <span class="muted">{{ o.email }}</span><br>
+                  {{ o.filename }}{% if o.files_deleted_at %} <span class="muted">(PDF purged)</span>{% endif %}
+                  {% for doc in order_documents[o.id] %}
+                    <br>{% if can_download_pdf(o) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">Download {{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}
+                  {% else %}
+                    <br>{{ o.pages }} pages
+                  {% endfor %}
+                </td>
+                <td>
+                  {{ o.copies }} copies<br>
+                  {{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>
+                  <strong>₹{{ money(o.total_paise) }}</strong>
+                  {% if o.instructions %}<br><span class="muted">Instructions: {{ o.instructions }}</span>{% endif %}
+                </td>
+                <td>
+                  <span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span>
+                  {% if o.gateway_provider == 'razorpay' %}<br><span class="tag tag-info">Razorpay{% if o.gateway_method %} · {{ o.gateway_method|upper }}{% endif %}{% if o.gateway_mode == 'test' %} · TEST MODE{% endif %}</span>{% endif %}
+                  {% if o.reference %}<br>{{ o.reference }}{% endif %}
+                  {% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}
+                  {% if fin[1] > 0 %}<br>Refunded: ₹{{ money(fin[1]) }} · Net: ₹{{ money(fin[2]) }}{% endif %}
+                  {% if refund_status(o) %}<br>{{ refund_status(o) }}{% endif %}
+                </td>
+                <td>
+                  <span class="tag {{ status_cls }}">{{ o.status }}</span>
+                  {% if o.printer_id and o.printer_id in printer_map %}<br><span class="muted">Printer: {{ printer_map[o.printer_id].name }}</span>{% endif %}
+                  {% if o.cancel_status == 'Pending approval' %}<br><span class="muted">Cancel requested: {{ o.cancel_reason }}</span>{% elif o.cancel_reason %}<br><span class="muted">Cancel note: {{ o.cancel_reason }}</span>{% endif %}
+                </td>
+                <td>
+                  {% if o.cancel_status == 'Pending approval' %}
+                    <p class="notice">Cancellation requested: {{ o.cancel_reason }}</p>
+                    <form method="post" action="{{ url_for('approve_cancel',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Decision note (optional)<input type="text" name="decision_note" maxlength="250"></label><button class="secondary btn-sm">Approve cancellation</button></form>
+                    <form method="post" action="{{ url_for('reject_cancel',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Decline reason (optional)<input type="text" name="decision_note" maxlength="250"></label><button class="secondary btn-sm">Decline cancellation</button></form>
+                  {% endif %}
+
+                  {% if o.payment_method=='UPI' and o.payment=='Pending verification' %}
+                    {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-sm">{{ action|capitalize }}</button></form>{% endfor %}
+                  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.status=='Awaiting acceptance' %}
+                    {% for action in ['accept-cash','reject-cash'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="{{ 'btn-sm' if action=='accept-cash' else 'btn-danger btn-sm' }}">{{ 'Accept cash order' if action=='accept-cash' else 'Reject cash order' }}</button></form>{% endfor %}
+                  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.cash_accepted and o.status=='Ready' %}
+                    <form method="post" action="/shop/{{ o.id }}/settle-cash" class="panel-subtle"><input type="hidden" name="csrf" value="{{ csrf }}"><label style="margin:0 0 8px">Cash received (₹)<input type="number" name="cash_received" min="0" step="0.01" required></label><button class="btn-sm">Confirm cash &amp; calculate change</button></form>
+                  {% endif %}
+
+                  {% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}
+                    {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue #{{ eta.position }} · Wait {{ eta.wait_minutes }} min · Pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% endif %}
+                    {% if not order_documents[o.id] and can_download_pdf(o) %}<a class="button secondary btn-sm" href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
+                    {% if o.status in states[:-2] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn-sm">Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
+                    {% if o.status=='Queued' %}
+                      <form method="post" action="{{ url_for('shop_assign_printer', oid=o.id) }}">
+                        <input type="hidden" name="csrf" value="{{ csrf }}">
+                        <label>Assign compatible printer
+                          <select name="printer_id">
+                            <option value="auto" {{ 'selected' if not o.printer_id }}>Auto-select compatible</option>
+                            {% for cp in compatible_printers_for_order(o) %}
+                              <option value="{{ cp.id }}" {{ 'selected' if o.printer_id==cp.id }}>{{ cp.name }} ({{ cp.bw_ppm if o.mode=='bw' else cp.color_ppm }} ppm)</option>
+                            {% endfor %}
+                          </select>
+                        </label>
+                        <button class="secondary btn-sm">Assign printer</button>
+                      </form>
+                      <form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary btn-sm">Adjust priority</button></form>
+                      <form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary btn-sm">Set delay</button></form>
+                    {% endif %}
+                  {% endif %}
+
+                  {% if o.payment in ['Verified','Partially refunded'] and o.status=='Ready' %}
+                    <form method="post" action="{{ url_for('shop_issue_collection_qr', oid=o.id) }}">
+                      <input type="hidden" name="csrf" value="{{ csrf }}">
+                      <button class="secondary btn-sm">Show collection QR for student</button>
+                    </form>
+                  {% endif %}
+
+                  {% if fin[2] > 0 %}
+                    <details class="refund-box">
+                      <summary>Confirm refund (max ₹{{ money(fin[2]) }})</summary>
+                      <form method="post" action="{{ url_for('refund_order',oid=o.id) }}">
+                        <input type="hidden" name="csrf" value="{{ csrf }}">
+                        <label>Refund amount (₹, blank = full ₹{{ money(fin[2]) }})<input type="number" name="refund_amount" min="0.01" max="{{ money(fin[2]) }}" step="0.01"></label>
+                        <label>Refund reason<input type="text" name="refund_reason" maxlength="250" placeholder="For example: Print issue or customer cancellation"></label>
+                        <button class="secondary btn-sm">Confirm refund</button>
+                      </form>
+                    </details>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <div class="empty-state">{{ empty_message }}</div>
+      {% endif %}
+    </section>
+  {% endmacro %}
+
+  {{ render_order_group('Incoming orders', 'orders-incoming', order_groups.incoming, 'No incoming orders awaiting payment or acceptance.', 'tag-warn') }}
+  {{ render_order_group('Queued orders', 'orders-queued', order_groups.queued, 'No orders currently queued.', 'tag-info') }}
+  {{ render_order_group('Printing orders', 'orders-printing', order_groups.printing, 'No orders currently printing.', 'tag-info') }}
+  {{ render_order_group('Ready for pickup', 'orders-ready', order_groups.ready, 'No orders ready for pickup.', 'tag-success') }}
+  {{ render_order_group('Completed orders', 'orders-completed', order_groups.completed, 'No collected orders yet.', 'tag-success') }}
+  {% if order_groups.closed or has_filters %}
+    {{ render_order_group('Cancelled & rejected orders', 'orders-closed', order_groups.closed, 'No cancelled or rejected orders.', 'tag-danger') }}
+  {% endif %}
 </section>
 
 <div class="layout config-grid">
@@ -109,59 +289,28 @@
   </section>
 
   <section class="panel">
-    <h2>Pending cash order limit</h2>
+    <h2>Pending cash order limit &amp; PDF retention</h2>
     <form method="post" action="{{ url_for('configure_cash_limit') }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>Maximum open unpaid cash orders per student<input type="number" name="pending_cash_limit" min="0" max="50" value="{{ pending_cash_limit }}" required></label>
       <button>Save limit</button>
       <p class="muted">Set to 0 to disable new Cash at Pickup orders.</p>
     </form>
+    <hr>
+    <h3>Document privacy &amp; PDF retention</h3>
+    <form method="post" action="{{ url_for('configure_retention') }}" class="settings-grid">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Completed/cancelled PDF retention (hours, 0 = immediate)<input type="number" name="pdf_retention_hours" min="0" max="720" value="{{ retention.pdf_retention_hours }}" required></label>
+      <label>Abandoned unpaid PDF retention (hours)<input type="number" name="abandoned_pdf_retention_hours" min="1" max="2160" value="{{ retention.abandoned_pdf_retention_hours }}" required></label>
+      <div><button>Save retention policy</button></div>
+    </form>
+    <form method="post" action="{{ url_for('run_pdf_cleanup') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="secondary">Run PDF cleanup now</button>
+      <span class="muted">Deletes expired PDFs while preserving order metadata, receipts, and financial records.</span>
+    </form>
   </section>
 </div>
-
-<section class="panel config-grid" id="shop-location">
-  <h2>Shop location, address &amp; map coordinates</h2>
-  <p class="muted">Configure your counter/campus address and pin latitude/longitude using the interactive map or direct coordinate fields.</p>
-  <form method="post" action="{{ url_for('shop_update_business_profile') }}" data-location-picker data-default-lat="{{ shop_info.latitude if shop_info.latitude is not none else '19.0760' }}" data-default-lng="{{ shop_info.longitude if shop_info.longitude is not none else '72.8777' }}" data-tile-url="{{ map_cfg.tile_url }}" data-map-attribution="{{ map_cfg.attribution }}" data-search-attribution="{{ map_cfg.search_attribution }}" data-external-enabled="{{ '1' if map_cfg.external_enabled else '0' }}">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="next" value="shop">
-    <input type="hidden" name="location_confirmation_required" value="1">
-    <div class="settings-grid">
-      <label>Shop name<input name="shop_name" maxlength="120" value="{{ shop_info.name }}" required></label>
-      <label>Campus counter / building<input name="location" maxlength="200" value="{{ shop_info.location }}" placeholder="e.g. Academic Block B, Ground Floor"></label>
-    </div>
-    <div class="location-search-bar">
-      <div class="location-search-row">
-        <label>Search shop address, building, landmark, or PIN code
-          <input type="search" data-address-query autocomplete="off" maxlength="200" placeholder="Search address or landmark to plot on map">
-        </label>
-        <button type="button" class="secondary" data-address-search>Search address</button>
-      </div>
-      <div class="search-results-box" data-search-results aria-live="polite" hidden></div>
-    </div>
-    <label>Full shop address<input name="address" maxlength="300" value="{{ shop_info.address or '' }}" placeholder="e.g. Room 104, Innovation Wing, Main Campus Road"></label>
-    <div class="notice" data-reverse-suggestion hidden></div>
-    <div class="settings-grid">
-      <label>Latitude (-90 to 90)<input type="number" step="0.000001" min="-90" max="90" name="latitude" value="{{ shop_info.latitude if shop_info.latitude is not none else '' }}" placeholder="e.g. 19.076000"></label>
-      <label>Longitude (-180 to 180)<input type="number" step="0.000001" min="-180" max="180" name="longitude" value="{{ shop_info.longitude if shop_info.longitude is not none else '' }}" placeholder="e.g. 72.877700"></label>
-    </div>
-    <div class="location-map">
-      <div class="split">
-        <span class="muted" data-location-readout>No coordinates pinned yet.</span>
-        <div class="nav">
-          <button type="button" class="secondary" data-toggle-zoom hidden>Switch to Global view</button>
-          <button type="button" class="secondary" data-geolocate>Use current location</button>
-          <button type="button" class="secondary" data-clear-coords>Clear coordinates</button>
-          <a class="button secondary" data-osm-link href="#" target="_blank" rel="noopener" hidden>Open in OpenStreetMap</a>
-        </div>
-      </div>
-      <div data-location-canvas></div>
-      <p class="muted">{{ map_cfg.search_attribution }} · Click map or drag the marker to refine coordinates.</p>
-    </div>
-    <label class="inline-check"><input type="checkbox" name="confirm_location" value="1" required data-confirm-location> I confirm the shop address and pinned map coordinates are accurate.</label>
-    <button type="submit">Confirm &amp; save shop location</button>
-  </form>
-</section>
 
 <section class="panel config-grid" id="printers-panel">
   <div class="split">
@@ -173,10 +322,11 @@
   <div class="layout" style="margin-top:14px">
     <div>
       {% for p in printers_list %}
+        {% set p_cls = 'tag-success' if p.status=='available' and p.is_active else ('tag-warn' if p.status=='busy' and p.is_active else 'tag-danger') %}
         <article class="printer-card" id="printer-{{ p.id }}">
           <div class="split">
             <strong>#{{ p.id }} · {{ p.name }}</strong>
-            <span class="tag">{{ p.status|upper }}{% if not p.is_active %} · DEACTIVATED{% endif %}</span>
+            <span class="tag {{ p_cls }}">{{ p.status|upper }}{% if not p.is_active %} · DEACTIVATED{% endif %}</span>
           </div>
           <p class="muted">Capabilities: {% if p.supports_bw %}B&amp;W{% endif %}{% if p.supports_bw and p.supports_color %} + {% endif %}{% if p.supports_color %}Color{% endif %} · {% if p.supports_a4 %}A4{% endif %}{% if p.supports_a4 and p.supports_a3 %}/{% endif %}{% if p.supports_a3 %}A3{% endif %} · {{ 'Duplex supported' if p.supports_duplex else 'Single-sided only' }} · Speed: {{ p.bw_ppm }} B&amp;W / {{ p.color_ppm }} Color ppm</p>
           {% if p.status_note %}<p class="muted">Status note: {{ p.status_note }}</p>{% endif %}
@@ -199,7 +349,7 @@
               </select>
             </label>
             <label>Status note<input name="status_note" maxlength="160" value="{{ p.status_note }}" placeholder="Optional note"></label>
-            <div><button class="secondary" type="submit">Update status</button></div>
+            <div><button class="secondary btn-sm" type="submit">Update status</button></div>
           </form>
           {% endif %}
           <div class="nav">
@@ -233,13 +383,13 @@
             <form method="post" action="{{ url_for('shop_toggle_printer', pid=p.id) }}"{% if p.is_active %} data-confirm="Deactivate printer {{ p.name }}? Historical orders remain preserved and queued jobs will return to auto-assignment."{% endif %}>
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <input type="hidden" name="action" value="{{ 'deactivate' if p.is_active else 'activate' }}">
-              <button class="secondary" type="submit">{{ 'Deactivate printer' if p.is_active else 'Reactivate printer' }}</button>
+              <button class="secondary btn-sm" type="submit">{{ 'Deactivate printer' if p.is_active else 'Reactivate printer' }}</button>
             </form>
           </div>
         </article>
       {% endfor %}
     </div>
-    <section class="panel" style="box-shadow:none">
+    <section class="panel-subtle">
       <h3>Add printer</h3>
       <form method="post" action="{{ url_for('shop_add_printer') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -270,182 +420,90 @@
   </div>
 </section>
 
-<section class="panel config-grid">
-  <h2>Document privacy &amp; PDF retention</h2>
-  <form method="post" action="{{ url_for('configure_retention') }}" class="settings-grid">
+<section class="panel config-grid" id="shop-location">
+  <h2>Shop location, address &amp; map coordinates</h2>
+  <p class="muted">Configure your counter/campus address and pin latitude/longitude using the interactive map or direct coordinate fields.</p>
+  <form method="post" action="{{ url_for('shop_update_business_profile') }}" data-location-picker data-default-lat="{{ shop_info.latitude if shop_info.latitude is not none else '19.0760' }}" data-default-lng="{{ shop_info.longitude if shop_info.longitude is not none else '72.8777' }}" data-tile-url="{{ map_cfg.tile_url }}" data-map-attribution="{{ map_cfg.attribution }}" data-search-attribution="{{ map_cfg.search_attribution }}" data-external-enabled="{{ '1' if map_cfg.external_enabled else '0' }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Completed/cancelled PDF retention (hours, 0 = delete immediately)<input type="number" name="pdf_retention_hours" min="0" max="720" value="{{ retention.pdf_retention_hours }}" required></label>
-    <label>Abandoned unpaid PDF retention (hours)<input type="number" name="abandoned_pdf_retention_hours" min="1" max="2160" value="{{ retention.abandoned_pdf_retention_hours }}" required></label>
-    <div><button>Save retention policy</button></div>
-  </form>
-  <form method="post" action="{{ url_for('run_pdf_cleanup') }}">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button class="secondary">Run PDF cleanup now</button>
-    <span class="muted">Deletes expired PDFs while preserving order metadata, receipts, and financial records.</span>
+    <input type="hidden" name="next" value="shop">
+    <input type="hidden" name="location_confirmation_required" value="1">
+    <div class="settings-grid">
+      <label>Shop name<input name="shop_name" maxlength="120" value="{{ shop_info.name }}" required></label>
+      <label>Campus counter / building<input name="location" maxlength="200" value="{{ shop_info.location }}" placeholder="e.g. Academic Block B, Ground Floor"></label>
+    </div>
+    <div class="location-search-bar">
+      <div class="location-search-row">
+        <label>Search shop address, building, landmark, or PIN code
+          <input type="search" data-address-query autocomplete="off" maxlength="200" placeholder="Search address or landmark to plot on map">
+        </label>
+        <button type="button" class="secondary" data-address-search>Search address</button>
+      </div>
+      <div class="search-results-box" data-search-results aria-live="polite" hidden></div>
+    </div>
+    <label>Full shop address<input name="address" maxlength="300" value="{{ shop_info.address or '' }}" placeholder="e.g. Room 104, Innovation Wing, Main Campus Road"></label>
+    <div class="notice" data-reverse-suggestion hidden></div>
+    <div class="settings-grid">
+      <label>Latitude (-90 to 90)<input type="number" step="0.000001" min="-90" max="90" name="latitude" value="{{ shop_info.latitude if shop_info.latitude is not none else '' }}" placeholder="e.g. 19.076000"></label>
+      <label>Longitude (-180 to 180)<input type="number" step="0.000001" min="-180" max="180" name="longitude" value="{{ shop_info.longitude if shop_info.longitude is not none else '' }}" placeholder="e.g. 72.877700"></label>
+    </div>
+    <div class="location-map">
+      <div class="split">
+        <span class="muted" data-location-readout>No coordinates pinned yet.</span>
+        <div class="nav">
+          <button type="button" class="secondary btn-sm" data-toggle-zoom hidden>Switch to Global view</button>
+          <button type="button" class="secondary btn-sm" data-geolocate>Use current location</button>
+          <button type="button" class="secondary btn-sm" data-clear-coords>Clear coordinates</button>
+          <a class="button secondary btn-sm" data-osm-link href="#" target="_blank" rel="noopener" hidden>Open in OpenStreetMap</a>
+        </div>
+      </div>
+      <div data-location-canvas></div>
+      <p class="muted">{{ map_cfg.search_attribution }} · Click map or drag the marker to refine coordinates.</p>
+    </div>
+    <label class="inline-check"><input type="checkbox" name="confirm_location" value="1" required data-confirm-location> I confirm the shop address and pinned map coordinates are accurate.</label>
+    <button type="submit">Confirm &amp; save shop location</button>
   </form>
 </section>
 
-<section class="panel">
-  <h2>Order management</h2>
-  <form method="get" action="{{ url_for('shop') }}" class="filter-grid">
-    <label>Order ID<input type="text" name="order_id" value="{{ filters.order_id }}" placeholder="e.g. 12"></label>
-    <label>Student name or email<input type="text" name="student" value="{{ filters.student }}" placeholder="Name or email"></label>
-    <label>Status
-      <select name="status">
-        <option value="">All statuses</option>
-        <option value="Incoming" {% if filters.status=='Incoming' %}selected{% endif %}>Incoming (Awaiting payment / acceptance)</option>
-        <option value="Awaiting payment" {% if filters.status=='Awaiting payment' %}selected{% endif %}>Awaiting payment</option>
-        <option value="Awaiting acceptance" {% if filters.status=='Awaiting acceptance' %}selected{% endif %}>Awaiting acceptance</option>
-        <option value="Queued" {% if filters.status=='Queued' %}selected{% endif %}>Queued</option>
-        <option value="Cancellation requested" {% if filters.status=='Cancellation requested' %}selected{% endif %}>Cancellation requested</option>
-        <option value="Printing" {% if filters.status=='Printing' %}selected{% endif %}>Printing</option>
-        <option value="Ready" {% if filters.status=='Ready' %}selected{% endif %}>Ready</option>
-        <option value="Completed" {% if filters.status=='Completed' %}selected{% endif %}>Completed (Collected)</option>
-        <option value="Cancelled" {% if filters.status=='Cancelled' %}selected{% endif %}>Cancelled</option>
-        <option value="Rejected" {% if filters.status=='Rejected' %}selected{% endif %}>Rejected</option>
-      </select>
-    </label>
-    <label>Payment method
-      <select name="payment_method">
-        <option value="">All methods</option>
-        <option value="UPI" {% if filters.payment_method=='UPI' %}selected{% endif %}>UPI</option>
-        <option value="Cash" {% if filters.payment_method=='Cash' %}selected{% endif %}>Cash</option>
-      </select>
-    </label>
-    <div class="nav">
-      <button type="submit">Filter</button>
-      <a class="button secondary" href="{{ url_for('shop') }}">Reset</a>
-    </div>
-  </form>
-  <p class="muted">Showing {{ filtered_orders|length }} of {{ orders|length }} orders.</p>
-
-  {% macro render_order_group(title, section_id, items, empty_message) %}
-    <section id="{{ section_id }}" class="order-stage">
-      <h3>{{ title }} ({{ items|length }})</h3>
-      {% if items %}
-        <div class="tablewrap">
-          <table>
-            <thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead>
-            <tbody>
-              {% for o in items %}
-              {% set fin = order_financials(o) %}
-              <tr data-order-id="{{ o.id }}">
-                <td>#{{ o.id }} · {{ o.name }}<br><span class="muted">{{ o.email }}</span><br>{{ o.filename }}{% if o.files_deleted_at %} <span class="muted">(PDF purged)</span>{% endif %}
-                  {% for doc in order_documents[o.id] %}<br>{% if can_download_pdf(o) %}<a href="{{ url_for('pdf_document',oid=o.id,document_id=doc.id) }}">Download {{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</a>{% else %}<span>{{ doc.filename }} · {{ doc.selected_pages }}/{{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</span>{% endif %}{% else %}<br>{{ o.pages }} pages{% endfor %}
-                </td>
-                <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
-                <td><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span>{% if o.gateway_provider == 'razorpay' %}<br><span class="tag">Razorpay{% if o.gateway_method %} · {{ o.gateway_method|upper }}{% endif %}{% if o.gateway_mode == 'test' %} · TEST MODE{% endif %}</span>{% endif %}{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}{% if fin[1] > 0 %}<br>Refunded: ₹{{ money(fin[1]) }} · Net: ₹{{ money(fin[2]) }}{% endif %}{% if refund_status(o) %}<br>{{ refund_status(o) }}{% endif %}</td>
-                <td><span class="tag">{{ o.status }}</span>{% if o.printer_id and o.printer_id in printer_map %}<br><span class="muted">Printer: {{ printer_map[o.printer_id].name }}</span>{% endif %}{% if o.cancel_status == 'Pending approval' %}<br><span class="muted">Cancel requested: {{ o.cancel_reason }}</span>{% elif o.cancel_reason %}<br><span class="muted">Cancel note: {{ o.cancel_reason }}</span>{% endif %}</td>
-                <td>
-                  {% if o.cancel_status == 'Pending approval' %}
-                    <p class="notice">Cancellation requested: {{ o.cancel_reason }}</p>
-                    <form method="post" action="{{ url_for('approve_cancel',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Decision note (optional)<input type="text" name="decision_note" maxlength="250"></label><button class="secondary">Approve cancellation</button></form>
-                    <form method="post" action="{{ url_for('reject_cancel',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Decline reason (optional)<input type="text" name="decision_note" maxlength="250"></label><button class="secondary">Decline cancellation</button></form>
-                  {% endif %}
-                  {% if o.payment_method=='UPI' and o.payment=='Pending verification' %}
-                    {% for action in ['verify','reject'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ action|capitalize }}</button></form>{% endfor %}
-                  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.status=='Awaiting acceptance' %}
-                    {% for action in ['accept-cash','reject-cash'] %}<form method="post" action="/shop/{{ o.id }}/{{ action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">{{ 'Accept cash order' if action=='accept-cash' else 'Reject cash order' }}</button></form>{% endfor %}
-                  {% elif o.payment_method=='Cash' and o.payment=='Unpaid' and o.cash_accepted and o.status=='Ready' %}
-                    <form method="post" action="/shop/{{ o.id }}/settle-cash"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Cash received (₹)<input type="number" name="cash_received" min="0" step="0.01" required></label><button>Confirm cash &amp; calculate change</button></form>
-                  {% endif %}
-                  {% if o.payment=='Verified' or (o.payment_method=='Cash' and o.cash_accepted) %}
-                    {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue #{{ eta.position }} · Wait {{ eta.wait_minutes }} min · Pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% endif %}
-                    {% if not order_documents[o.id] and can_download_pdf(o) %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
-                    {% if o.status in states[:-2] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
-                    {% if o.status=='Queued' %}
-                      <form method="post" action="{{ url_for('shop_assign_printer', oid=o.id) }}">
-                        <input type="hidden" name="csrf" value="{{ csrf }}">
-                        <label>Assign compatible printer
-                          <select name="printer_id">
-                            <option value="auto" {{ 'selected' if not o.printer_id }}>Auto-select compatible</option>
-                            {% for cp in compatible_printers_for_order(o) %}
-                              <option value="{{ cp.id }}" {{ 'selected' if o.printer_id==cp.id }}>{{ cp.name }} ({{ cp.bw_ppm if o.mode=='bw' else cp.color_ppm }} ppm)</option>
-                            {% endfor %}
-                          </select>
-                        </label>
-                        <button class="secondary">Assign printer</button>
-                      </form>
-                      <form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary">Adjust priority</button></form><form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary">Set delay</button></form>
-                    {% endif %}
-                  {% endif %}
-                  {% if o.payment in ['Verified','Partially refunded'] and o.status=='Ready' %}
-                    <form method="post" action="{{ url_for('shop_issue_collection_qr', oid=o.id) }}">
-                      <input type="hidden" name="csrf" value="{{ csrf }}">
-                      <button class="secondary">Show collection QR for student</button>
-                    </form>
-                  {% endif %}
-                  {% if fin[2] > 0 %}
-                    <details class="refund-box">
-                      <summary>Confirm refund (max ₹{{ money(fin[2]) }})</summary>
-                      <form method="post" action="{{ url_for('refund_order',oid=o.id) }}">
-                        <input type="hidden" name="csrf" value="{{ csrf }}">
-                        <label>Refund amount (₹, blank = full ₹{{ money(fin[2]) }})<input type="number" name="refund_amount" min="0.01" max="{{ money(fin[2]) }}" step="0.01"></label>
-                        <label>Refund reason<input type="text" name="refund_reason" maxlength="250" placeholder="For example: Print issue or customer cancellation"></label>
-                        <button class="secondary">Confirm refund</button>
-                      </form>
-                    </details>
-                  {% endif %}
-                </td>
-              </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-      {% else %}
-        <p class="muted">{{ empty_message }}</p>
-      {% endif %}
-    </section>
-  {% endmacro %}
-
-  {{ render_order_group('Incoming orders', 'orders-incoming', order_groups.incoming, 'No incoming orders awaiting payment or acceptance.') }}
-  {{ render_order_group('Queued orders', 'orders-queued', order_groups.queued, 'No orders currently queued.') }}
-  {{ render_order_group('Printing orders', 'orders-printing', order_groups.printing, 'No orders currently printing.') }}
-  {{ render_order_group('Ready for pickup', 'orders-ready', order_groups.ready, 'No orders ready for pickup.') }}
-  {{ render_order_group('Completed orders', 'orders-completed', order_groups.completed, 'No collected orders yet.') }}
-  {% if order_groups.closed or has_filters %}
-    {{ render_order_group('Cancelled & rejected orders', 'orders-closed', order_groups.closed, 'No cancelled or rejected orders.') }}
+<section class="panel config-grid">
+  <h2>Student complaints</h2>
+  {% if complaints %}
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Student</th><th>Order</th><th>Category &amp; Subject</th><th>Status</th><th>Update</th></tr></thead>
+      <tbody>
+      {% for c in complaints %}
+        <tr>
+          <td>#{{ c.id }}</td>
+          <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}</span></td>
+          <td>{% if c.order_id %}#{{ c.order_id }} ({{ c.order_filename }}){% else %}General{% endif %}</td>
+          <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span></td>
+          <td><span class="tag {{ 'tag-success' if c.status=='Resolved' else 'tag-warn' }}">{{ c.status }}</span></td>
+          <td>
+            <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <select name="status">
+                {% for st in complaint_statuses %}
+                  <option value="{{ st }}" {{ 'selected' if c.status==st }}>{{ st }}</option>
+                {% endfor %}
+              </select>
+              <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Resolution note">
+              <label class="inline-check"><input type="checkbox" name="escalate" value="1" {{ 'checked' if c.escalated }}><span>Escalate to admin</span></label>
+              <input name="escalation_note" maxlength="300" value="{{ c.escalation_note }}" placeholder="Escalation reason (optional)">
+              <button class="secondary btn-sm">Update complaint</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <div class="empty-state">No student complaints filed yet.</div>
   {% endif %}
 </section>
 
-<section class="panel"><h2>Student complaints</h2>
-{% if complaints %}
-<div class="tablewrap">
-  <table>
-    <thead><tr><th>ID</th><th>Student</th><th>Order</th><th>Category &amp; Subject</th><th>Status</th><th>Update</th></tr></thead>
-    <tbody>
-    {% for c in complaints %}
-      <tr>
-        <td>#{{ c.id }}</td>
-        <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}</span></td>
-        <td>{% if c.order_id %}#{{ c.order_id }} ({{ c.order_filename }}){% else %}General{% endif %}</td>
-        <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span></td>
-        <td><span class="tag">{{ c.status }}</span></td>
-        <td>
-          <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
-            <input type="hidden" name="csrf" value="{{ csrf }}">
-            <select name="status">
-              {% for st in complaint_statuses %}
-                <option value="{{ st }}" {{ 'selected' if c.status==st }}>{{ st }}</option>
-              {% endfor %}
-            </select>
-            <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Resolution note">
-            <label class="inline-check"><input type="checkbox" name="escalate" value="1" {{ 'checked' if c.escalated }}><span>Escalate to admin</span></label>
-            <input name="escalation_note" maxlength="300" value="{{ c.escalation_note }}" placeholder="Escalation reason (optional)">
-            <button class="secondary">Update complaint</button>
-          </form>
-        </td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-</div>
-{% else %}
-<p class="muted">No student complaints filed yet.</p>
-{% endif %}
-</section>
-<section class="panel"><h2>Payment &amp; order status audit log</h2>{% for log in order_audits %}<p class="order">#{{ log.order_id }} · {{ log.event_type }}{% if log.old_status != log.new_status %} · status: {{ log.old_status or 'None' }} → {{ log.new_status }}{% endif %}{% if log.old_payment != log.new_payment %} · payment: {{ log.old_payment or 'None' }} → {{ log.new_payment }}{% endif %}{% if log.amount_paise is not none %} · ₹{{ money(log.amount_paise) }}{% endif %} · {{ log.actor_name or log.actor_role }} ({{ log.actor_role }}){% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No payment or status audit events recorded yet.</p>{% endfor %}</section>
-<section class="panel"><h2>Shop operational audit history</h2>{% for log in shop_audits %}<p class="order"><span class="tag">{{ log.event_type }}</span> · {{ log.actor_name or 'Shopkeeper' }}{% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No shop operational changes recorded yet.</p>{% endfor %}</section>
-<section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<p class="muted">No priority changes recorded.</p>{% endfor %}</section>
+<section class="panel config-grid"><h2>Payment &amp; order status audit log</h2>{% for log in order_audits %}<p class="order">#{{ log.order_id }} · {{ log.event_type }}{% if log.old_status != log.new_status %} · status: {{ log.old_status or 'None' }} → {{ log.new_status }}{% endif %}{% if log.old_payment != log.new_payment %} · payment: {{ log.old_payment or 'None' }} → {{ log.new_payment }}{% endif %}{% if log.amount_paise is not none %} · ₹{{ money(log.amount_paise) }}{% endif %} · {{ log.actor_name or log.actor_role }} ({{ log.actor_role }}){% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<div class="empty-state">No payment or status audit events recorded yet.</div>{% endfor %}</section>
+<section class="panel config-grid"><h2>Shop operational audit history</h2>{% for log in shop_audits %}<p class="order"><span class="tag">{{ log.event_type }}</span> · {{ log.actor_name or 'Shopkeeper' }}{% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<div class="empty-state">No shop operational changes recorded yet.</div>{% endfor %}</section>
+<section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<div class="empty-state">No priority changes recorded.</div>{% endfor %}</section>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static',filename='vendor/leaflet/leaflet.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script><script src="{{ url_for('static',filename='location_picker.js') }}" defer></script>{% endblock %}

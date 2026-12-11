@@ -1,8 +1,11 @@
 {% extends 'base.html' %}
+{% block title %}Shop ID QR — CampusPrint{% endblock %}
 {% block content %}
-<p class="eyebrow">SHOPKEEPER PORTAL · SHOP #{{ shop_info.id }}</p>
-<div class="split no-print">
-  <h1>Shop identification QR code</h1>
+<div class="page-header no-print">
+  <div>
+    <p class="eyebrow">SHOPKEEPER PORTAL · SHOP #{{ shop_info.id }}</p>
+    <h1>Shop identification QR code</h1>
+  </div>
   <div class="nav">
     <a class="button secondary" href="{{ url_for('shop') }}">Back to dashboard</a>
     <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan Student QR</a>
@@ -10,7 +13,7 @@
   </div>
 </div>
 
-<section class="panel narrow shop-qr-poster">
+<section class="panel narrow shop-qr-poster qr-card-shop">
   <p class="eyebrow">CAMPUSPRINT REGISTERED SHOP QR</p>
   <h2>{{ shop_info.name }}</h2>
   <p class="muted">
@@ -21,9 +24,9 @@
   <div class="pickup-code">
     <img src="{{ shop_qr_uri }}" alt="Shop identification QR code for {{ shop_info.name }}" width="260" height="260">
     <p class="muted">Students can tap <strong>Scan Shop QR</strong> on their Student Print Desk to inspect live pricing, printer capabilities, and opening hours.</p>
-    <p class="muted">Format: Registered Shop ID QR (distinct from order pickup &amp; payment QRs).</p>
+    <p class="muted" style="margin-bottom:0">Format: Registered Shop ID QR (distinct from order pickup &amp; payment QRs).</p>
   </div>
-  <div class="nav no-print">
+  <div class="nav no-print" style="justify-content:center">
     <button id="print-shop-qr-btn" type="button">Print shop QR poster</button>
     <a class="button secondary" href="{{ url_for('shop_qr_download') }}">Download QR (SVG)</a>
     <form method="post" action="{{ url_for('shop_qr_regenerate') }}">

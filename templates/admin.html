@@ -1,11 +1,13 @@
-{% extends 'base.html' %}{% block content %}
-<div class="split">
+{% extends 'base.html' %}
+{% block title %}Admin Account &amp; Role Control — CampusPrint{% endblock %}
+{% block content %}
+<div class="page-header">
   <div>
     <p class="eyebrow">PLATFORM ADMINISTRATION</p>
     <h1>Account &amp; Role Control</h1>
   </div>
   <div class="nav">
-    <a class="button secondary" href="{{ url_for('admin_platform') }}">Platform &amp; ops</a>
+    <a class="button" href="{{ url_for('admin_platform') }}">Platform &amp; ops</a>
     <a class="button secondary" href="{{ url_for('admin_account') }}">Admin account</a>
     <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='orders') }}">Export orders CSV</a>
     <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='users') }}">Export users CSV</a>
@@ -51,13 +53,13 @@
             <td>
               <form method="post" action="{{ url_for('admin_approve_shopkeeper', uid=u.id) }}">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
-                <button>Approve</button>
+                <button class="btn-sm">Approve</button>
               </form>
               <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}" data-confirm="Reject and suspend shopkeeper request for {{ u.email }}?">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="action" value="suspend">
                 <input type="hidden" name="reason" value="Shopkeeper request rejected by administrator">
-                <button class="secondary">Reject</button>
+                <button class="btn-danger btn-sm">Reject</button>
               </form>
             </td>
           </tr>
@@ -66,12 +68,12 @@
       </table>
     </div>
     {% else %}
-      <p class="muted">No shopkeeper approval requests pending.</p>
+      <div class="empty-state">No shopkeeper approval requests pending.</div>
     {% endif %}
   </div>
 </section>
 
-<section class="panel" style="margin-top:24px">
+<section class="panel section-gap">
   <h2>User accounts, recovery &amp; status control</h2>
   <form class="filter-grid" method="get" action="{{ url_for('admin_dashboard') }}">
     <label>Search ID, name, email, roll or shop<input name="q" value="{{ filters.q }}" placeholder="e.g. CS24 or shop@campus.local"></label>
@@ -88,7 +90,7 @@
       <option value="suspended" {{ 'selected' if filters.status=='suspended' }}>Suspended</option>
       <option value="deleted" {{ 'selected' if filters.status=='deleted' }}>Deleted</option>
     </select></label>
-    <div>
+    <div class="nav">
       <button type="submit">Filter</button>
       {% if has_filters %}<a class="button secondary" href="{{ url_for('admin_dashboard') }}">Reset</a>{% endif %}
     </div>
@@ -99,6 +101,7 @@
       <thead><tr><th>ID</th><th>User</th><th>Role &amp; Shop / Profile</th><th>Status</th><th>Audit / Reason</th><th>Controls</th></tr></thead>
       <tbody>
       {% for u in users_list %}
+        {% set u_cls = 'tag-success' if u.status=='active' else ('tag-warn' if u.status=='pending_approval' else 'tag-danger') %}
         <tr>
           <td>#{{ u.id }}</td>
           <td><strong>{{ u.name }}</strong><br><span class="muted">{{ u.email }}</span></td>
@@ -107,7 +110,7 @@
             {% if u.role=='shop' and u.shop_name %}<br><span class="muted">Shop #{{ u.shop_id }} · {{ u.shop_name }} ({{ 'active' if u.shop_active else 'inactive' }})</span>
             {% elif u.role=='student' and (u.roll_number or u.department) %}<br><span class="muted">{{ u.roll_number or '—' }} · {{ u.department or u.college }}</span>{% endif %}
           </td>
-          <td><span class="tag">{{ u.status }}</span></td>
+          <td><span class="tag {{ u_cls }}">{{ u.status }}</span></td>
           <td>
             {% if u.status=='suspended' and u.suspended_reason %}{{ u.suspended_reason }}
             {% elif u.approver_name %}Approved by {{ u.approver_name }}
@@ -122,25 +125,25 @@
                   <input type="hidden" name="csrf" value="{{ csrf }}">
                   <input type="hidden" name="action" value="suspend">
                   <input name="reason" maxlength="200" placeholder="Suspension reason (optional)">
-                  <button class="secondary">Suspend</button>
+                  <button class="btn-danger btn-sm">Suspend</button>
                 </form>
               {% endif %}
             {% elif u.status=='pending_approval' and u.role=='shop' %}
               <form method="post" action="{{ url_for('admin_approve_shopkeeper', uid=u.id) }}">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
-                <button>Approve</button>
+                <button class="btn-sm">Approve</button>
               </form>
             {% elif u.status!='deleted' %}
               <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="action" value="activate">
-                <button>Activate</button>
+                <button class="btn-sm">Activate</button>
               </form>
             {% endif %}
             {% if u.id!=session.uid and u.status!='deleted' %}
               <form method="post" action="{{ url_for('admin_reset_user_password', uid=u.id) }}" data-confirm="Generate a new recovery password for {{ u.email }} and log out all active sessions?">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
-                <button class="secondary">Reset password</button>
+                <button class="secondary btn-sm">Reset password</button>
               </form>
             {% endif %}
           </td>
@@ -153,7 +156,7 @@
   </div>
 </section>
 
-<section class="panel" style="margin-top:24px">
+<section class="panel section-gap">
   <h2>Student account deletion requests</h2>
   {% if pending_deletions %}
   <div class="tablewrap">
@@ -170,8 +173,8 @@
             <form method="post" action="{{ url_for('admin_process_deletion_request', uid=u.id) }}" data-confirm="Approve deletion and permanently anonymize profile #{{ u.id }} ({{ u.email }})? Financial & order records are retained.">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <input name="note" maxlength="200" placeholder="Decision note (optional)">
-              <button name="decision" value="approve">Approve &amp; anonymize</button>
-              <button name="decision" value="reject" class="secondary">Decline</button>
+              <button name="decision" value="approve" class="btn-danger btn-sm">Approve &amp; anonymize</button>
+              <button name="decision" value="reject" class="secondary btn-sm">Decline</button>
             </form>
           </td>
         </tr>
@@ -180,11 +183,11 @@
     </table>
   </div>
   {% else %}
-    <p class="muted">No pending student account deletion requests.</p>
+    <div class="empty-state">No pending student account deletion requests.</div>
   {% endif %}
 </section>
 
-<section class="panel" style="margin-top:24px">
+<section class="panel section-gap">
   <h2>Student complaints overview</h2>
   {% if complaints %}
   <div class="tablewrap">
@@ -193,11 +196,11 @@
       <tbody>
       {% for c in complaints %}
         <tr>
-          <td>#{{ c.id }}{% if c.escalated %}<br><span class="tag">ESCALATED</span>{% endif %}</td>
+          <td>#{{ c.id }}{% if c.escalated %}<br><span class="tag tag-danger">ESCALATED</span>{% endif %}</td>
           <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}{% if c.shop_name %} · {{ c.shop_name }}{% endif %}</span></td>
           <td>{% if c.order_id %}#{{ c.order_id }}{% else %}General{% endif %}</td>
           <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span>{% if c.escalation_note %}<br><span class="muted">Escalation note: {{ c.escalation_note }}</span>{% endif %}</td>
-          <td><span class="tag">{{ c.status }}</span></td>
+          <td><span class="tag {{ 'tag-success' if c.status=='Resolved' else 'tag-warn' }}">{{ c.status }}</span></td>
           <td>
             <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -207,7 +210,7 @@
                 {% endfor %}
               </select>
               <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Resolution note">
-              <button class="secondary">Update</button>
+              <button class="secondary btn-sm">Update</button>
             </form>
           </td>
         </tr>
@@ -216,11 +219,11 @@
     </table>
   </div>
   {% else %}
-    <p class="muted">No student complaints filed yet.</p>
+    <div class="empty-state">No student complaints filed yet.</div>
   {% endif %}
 </section>
 
-<section class="panel" style="margin-top:24px">
+<section class="panel section-gap">
   <h2>Recent account audit log</h2>
   <div class="tablewrap">
     <table>

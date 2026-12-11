@@ -4481,11 +4481,11 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
 
     def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
-        # 1. Verify SW push + notificationclick handlers, version v4, & notifications.html controls
+        # 1. Verify SW push + notificationclick handlers, version v7, & notifications.html controls
         sw_resp = self.client.get("/sw.js")
         sw_js = sw_resp.data.decode("utf-8")
         sw_resp.close()
-        self.assertIn("campusprint-static-v4", sw_js)
+        self.assertIn("campusprint-static-v7", sw_js)
         self.assertIn("addEventListener('push'", sw_js)
         self.assertIn("addEventListener('notificationclick'", sw_js)
         self.assertIn("rawUrl.startsWith('/') && !rawUrl.startsWith('//')", sw_js)

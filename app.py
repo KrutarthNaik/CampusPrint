@@ -836,7 +836,7 @@ def map_client_config():
     tile_url=(os.getenv('MAP_TILE_URL','https://tile.openstreetmap.org/{z}/{x}/{y}.png') or 'https://tile.openstreetmap.org/{z}/{x}/{y}.png').strip()
     return {
         'tile_url':tile_url,
-        'attribution':'&copy; OpenStreetMap contributors',
+        'attribution':'© OpenStreetMap contributors',
         'search_attribution':cfg['attribution'],
         'external_enabled':cfg['enabled'],
         'external_autocomplete':cfg['allow_autocomplete'],

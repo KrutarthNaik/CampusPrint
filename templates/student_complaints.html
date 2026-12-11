@@ -1,8 +1,11 @@
 {% extends 'base.html' %}
+{% block title %}Student Complaints &amp; Support — CampusPrint{% endblock %}
 {% block content %}
-<p class="eyebrow">STUDENT SUPPORT</p>
-<div class="split">
-  <h1>Complaints &amp; Status Tracking</h1>
+<div class="page-header">
+  <div>
+    <p class="eyebrow">STUDENT SUPPORT</p>
+    <h1>Complaints &amp; Status Tracking</h1>
+  </div>
   <div class="nav">
     <a class="button secondary" href="{{ url_for('student') }}">Back to print desk</a>
     <a class="button secondary" href="{{ url_for('student_account') }}">Account &amp; profile</a>
@@ -13,7 +16,7 @@
 <section class="panel" style="margin-bottom:24px">
   <div class="split">
     <h2>Complaint #{{ selected_complaint.id }} · {{ selected_complaint.subject }}</h2>
-    <span class="tag">{{ selected_complaint.status }}</span>
+    <span class="tag {{ 'tag-success' if selected_complaint.status=='Resolved' else 'tag-warn' }}">{{ selected_complaint.status }}</span>
   </div>
   <p class="muted">Category: {{ selected_complaint.category }}{% if selected_complaint.order_id %} · Related order #{{ selected_complaint.order_id }} ({{ selected_complaint.order_filename }}){% endif %} · Submitted {{ selected_complaint.created }}</p>
   <p>{{ selected_complaint.description }}</p>
@@ -69,7 +72,7 @@
           {% endfor %}
         </select>
       </label>
-      <div>
+      <div class="nav">
         <button type="submit">Filter</button>
         {% if has_filters %}<a class="button secondary" href="{{ url_for('student_complaints') }}">Reset</a>{% endif %}
       </div>
@@ -78,7 +81,7 @@
       <article class="order" id="complaint-{{ c.id }}">
         <div class="split">
           <strong>#{{ c.id }} · {{ c.subject }}</strong>
-          <span class="tag">{{ c.status }}</span>
+          <span class="tag {{ 'tag-success' if c.status=='Resolved' else 'tag-warn' }}">{{ c.status }}</span>
         </div>
         <p class="muted">{{ c.category }}{% if c.order_id %} · Order #{{ c.order_id }} ({{ c.order_filename }}){% endif %} · Submitted {{ c.created }} · Updated {{ c.updated }}</p>
         <p>{{ c.description }}</p>
@@ -88,7 +91,7 @@
         <a href="{{ url_for('student_complaint_detail', cid=c.id) }}">View complaint details</a>
       </article>
     {% else %}
-      <p class="muted">No complaints match your current filter.</p>
+      <div class="empty-state">No complaints match your current filter.</div>
     {% endfor %}
   </section>
 </div>

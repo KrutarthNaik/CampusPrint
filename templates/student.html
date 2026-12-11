@@ -1,15 +1,43 @@
 {% extends 'base.html' %}
+{% block title %}Student Print Desk — CampusPrint{% endblock %}
 {% block head %}<link rel="stylesheet" href="{{ url_for('static',filename='vendor/leaflet/leaflet.css') }}">{% endblock %}
 {% block content %}
 {% set gw_info = gateway_info if (gateway_info is defined and gateway_info) else {'enabled': False, 'mode': 'unconfigured', 'is_test': False} %}
-<p class="eyebrow">STUDENT WORKSPACE</p>
-<h1>Your print desk</h1>
+
+<div class="page-header">
+  <div>
+    <p class="eyebrow">STUDENT WORKSPACE</p>
+    <h1>Your print desk</h1>
+  </div>
+  <div class="nav">
+    <a class="button secondary" href="#order-form">Upload &amp; order</a>
+    <a class="button secondary" href="#nearby-discovery">Nearby printers</a>
+    <a class="button secondary" href="#my-orders">Order history ({{ all_orders_count }})</a>
+  </div>
+</div>
+
+<nav class="flow-stepper" aria-label="Print ordering workflow">
+  <a class="flow-step" href="#drop-zone"><span class="flow-step-num">1</span><span>Upload PDF</span></a>
+  <a class="flow-step" href="#order-form"><span class="flow-step-num">2</span><span>Customize</span></a>
+  <a class="flow-step" href="#nearby-discovery"><span class="flow-step-num">3</span><span>Select printer</span></a>
+  <a class="flow-step" href="#quote"><span class="flow-step-num">4</span><span>Review price</span></a>
+  <a class="flow-step" href="#confirm-order"><span class="flow-step-num">5</span><span>Payment</span></a>
+  <a class="flow-step" href="#my-orders"><span class="flow-step-num">6</span><span>Track order</span></a>
+</nav>
+
 <section class="metrics" aria-label="Student portal overview">
   <div class="panel">Active print jobs<strong>{{ active_orders_count }} active</strong><span class="muted">{{ all_orders_count }} total orders · <a href="#my-orders">Jump to history</a></span></div>
   <div class="panel">Eco paper savings<strong>{{ paper_saved }} sheets</strong><span class="muted">Saved with double-sided printing</span></div>
   <div class="panel">Profile &amp; support<strong>{{ student_profile.roll_number or student_profile.department or 'Student profile' }}</strong><span class="muted"><a href="{{ url_for('student_account') }}">Edit profile &amp; password</a> · <a href="{{ url_for('student_complaints') }}">{{ open_complaints_count }} open complaints</a></span></div>
 </section>
-<p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}{% if selected_shop and (selected_shop.location or selected_shop.address) %}<br><span class="muted">{{ selected_shop.name }}{% if selected_shop.location %} · {{ selected_shop.location }}{% endif %}{% if selected_shop.address %} · {{ selected_shop.address }}{% endif %}{% if selected_shop.latitude is not none and selected_shop.longitude is not none %} · <a href="https://www.openstreetmap.org/?mlat={{ selected_shop.latitude }}&amp;mlon={{ selected_shop.longitude }}#map=17/{{ selected_shop.latitude }}/{{ selected_shop.longitude }}" target="_blank" rel="noopener">View shop location</a>{% endif %}</span>{% endif %}</p>
+
+<p class="notice" id="shop-availability">
+  <strong>Shop availability:</strong> {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}
+  {% if selected_shop and (selected_shop.location or selected_shop.address) %}
+    <br><span class="muted">{{ selected_shop.name }}{% if selected_shop.location %} · {{ selected_shop.location }}{% endif %}{% if selected_shop.address %} · {{ selected_shop.address }}{% endif %}{% if selected_shop.latitude is not none and selected_shop.longitude is not none %} · <a href="https://www.openstreetmap.org/?mlat={{ selected_shop.latitude }}&amp;mlon={{ selected_shop.longitude }}#map=17/{{ selected_shop.latitude }}/{{ selected_shop.longitude }}" target="_blank" rel="noopener">View shop location</a>{% endif %}</span>
+  {% endif %}
+</p>
+
 <section class="panel nearby-panel" id="nearby-discovery" aria-label="Smart nearby print shop and printer comparison" data-tile-url="{{ map_cfg.tile_url }}" data-map-attribution="{{ map_cfg.attribution }}" data-search-attribution="{{ map_cfg.search_attribution }}" data-external-enabled="{{ '1' if map_cfg.external_enabled else '0' }}" data-external-autocomplete="{{ '1' if map_cfg.external_autocomplete else '0' }}">
   <div class="split nearby-header">
     <div>
@@ -31,6 +59,7 @@
       </label>
     </div>
   </div>
+
   <div class="location-search-bar">
     <div class="location-search-row">
       <label>Search registered shop, address, college, area, landmark, or PIN code
@@ -41,14 +70,17 @@
     <p class="muted" id="student-search-hint">Registered CampusPrint shops appear instantly while typing. External address lookup runs on Search ({{ map_cfg.search_attribution }}).</p>
     <div id="student-search-results" class="search-results-box" aria-live="polite" hidden></div>
   </div>
+
   <p class="muted" id="nearby-location-status" aria-live="polite">Your location is optional and never stored. Use current location, search an address, click the map, or drag the blue pin to compare distances.</p>
+
   <div id="nearby-leaflet-wrap" class="location-map">
     <div class="split">
-      <span class="muted">Interactive map · Blue pin = your temporary reference point (draggable) · Green/Amber = registered shops</span>
+      <span class="muted">Interactive map · Blue pin = temporary reference (draggable) · Green/Amber = registered shops</span>
       <span class="muted">{{ map_cfg.attribution }}</span>
     </div>
     <div id="nearby-leaflet-map" class="leaflet-map-canvas" aria-label="Interactive nearby print shops and reference location map"></div>
   </div>
+
   <details id="manual-location-box" class="refund-box">
     <summary>Manual coordinates &amp; offline grid fallback (optional)</summary>
     <div class="filter-grid">
@@ -63,12 +95,15 @@
       <svg id="nearby-map-svg" class="location-svg" viewBox="0 0 360 190" role="img" aria-label="Interactive temporary campus printer distance map"></svg>
     </div>
   </details>
+
   <p id="nearby-status" class="muted" aria-live="polite"></p>
   <div id="nearby-results" class="compare-grid" aria-live="polite"></div>
+
   <details id="nearby-unavailable-wrap" class="refund-box" hidden>
     <summary id="nearby-unavailable-summary">Unavailable or incompatible printers</summary>
     <div id="nearby-unavailable" class="compare-unavailable-list"></div>
   </details>
+
   <section id="student-qr-scanner" class="qr-scanner-panel" data-qr-scanner="student" data-scan-url="{{ url_for('student_scan_qr') }}" data-csrf="{{ csrf }}" aria-label="Student camera QR scanner">
     <div class="split">
       <div>
@@ -97,6 +132,7 @@
     <div data-qr-result aria-live="polite" hidden></div>
   </section>
 </section>
+
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}">
     <h2>New print order</h2>
@@ -107,6 +143,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="submission_token" value="{{ submission_token }}">
     <input id="selected-printer-id" type="hidden" name="printer_id" value="{{ prefill.printer_id if prefill and prefill.printer_id else '' }}">
+
     {% if shops|length > 1 %}
     <label>Print shop
       <select id="shop-select" name="shop_id">
@@ -118,38 +155,76 @@
     {% elif selected_shop %}
       <input id="shop-select" type="hidden" name="shop_id" value="{{ selected_shop.id }}">
     {% endif %}
+
     <div id="selected-destination-summary" class="notice" {% if not (prefill and prefill.printer_id and prefill.printer_id|int in printer_names) %}hidden{% endif %}>
       {% if prefill and prefill.printer_id and prefill.printer_id|int in printer_names %}
         Selected printer: <strong>{{ printer_names[prefill.printer_id|int] }}</strong>
       {% endif %}
     </div>
+
     <label class="drop-zone" id="drop-zone" for="pdfs">
       <strong>Drop PDF files here or browse</strong>
       <span>Up to {{ platform_cfg.max_upload_documents }} PDFs · {{ platform_cfg.max_upload_mb }} MB total · {{ platform_cfg.max_pdf_pages }} pages per PDF</span>
       <input id="pdfs" type="file" name="pdfs" accept="application/pdf,.pdf" multiple>
     </label>
+
     <div id="document-list" class="document-list" aria-live="polite"></div>
+
     <div class="settings-grid">
       <label>Copies<input type="number" name="copies" min="1" max="50" value="{{ prefill.copies if prefill and prefill.copies else 1 }}" required></label>
-      <label>Print type<select name="mode"><option value="bw" {% if not prefill or prefill.mode=='bw' %}selected{% endif %}>Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option><option value="color" {% if prefill and prefill.mode=='color' %}selected{% endif %}>Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option></select></label>
-      <label>Paper size<select name="paper_size"><option value="A4" {% if not prefill or prefill.paper_size=='A4' %}selected{% endif %}>A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option><option value="A3" {% if prefill and prefill.paper_size=='A3' %}selected{% endif %}>A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option></select></label>
-      <label>Printing sides<select name="sidedness"><option value="single" {% if not prefill or prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option><option value="double" {% if prefill and prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option></select></label>
-      <label>Binding<select name="binding"><option value="none" {% if not prefill or prefill.binding=='none' %}selected{% endif %}>No binding</option><option value="spiral" {% if prefill and prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
+      <label>Print type
+        <select name="mode">
+          <option value="bw" {% if not prefill or prefill.mode=='bw' %}selected{% endif %}>Black &amp; white · ₹{{ rate_label(pricing.bw_page_price_paise) }}/page</option>
+          <option value="color" {% if prefill and prefill.mode=='color' %}selected{% endif %}>Color · ₹{{ rate_label(pricing.color_page_price_paise) }}/page</option>
+        </select>
+      </label>
+      <label>Paper size
+        <select name="paper_size">
+          <option value="A4" {% if not prefill or prefill.paper_size=='A4' %}selected{% endif %}>A4{% if pricing.a4_surcharge_paise %} · +₹{{ rate_label(pricing.a4_surcharge_paise) }}/page{% endif %}</option>
+          <option value="A3" {% if prefill and prefill.paper_size=='A3' %}selected{% endif %}>A3 · {{ multiplier_label(pricing.a3_multiplier_bps) }}× page rate</option>
+        </select>
+      </label>
+      <label>Printing sides
+        <select name="sidedness">
+          <option value="single" {% if not prefill or prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option>
+          <option value="double" {% if prefill and prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option>
+        </select>
+      </label>
+      <label>Binding
+        <select name="binding">
+          <option value="none" {% if not prefill or prefill.binding=='none' %}selected{% endif %}>No binding</option>
+          <option value="spiral" {% if prefill and prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option>
+        </select>
+      </label>
     </div>
-    <label>Payment method<select name="payment_method"><option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gw_info.enabled %}Online · Razorpay (UPI, QR, GPay, PhonePe, Paytm, Cards, Netbanking, Wallets){% if gw_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option><option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
-    <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ prefill.instructions if prefill and prefill.instructions else '' }}</textarea></label>
+
+    <label>Payment method
+      <select name="payment_method">
+        <option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gw_info.enabled %}Online · Razorpay (UPI, QR, GPay, PhonePe, Paytm, Cards, Netbanking, Wallets){% if gw_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option>
+        <option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option>
+      </select>
+    </label>
+
+    <label>Optional printing instructions
+      <textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ prefill.instructions if prefill and prefill.instructions else '' }}</textarea>
+    </label>
+
     <button id="quote-button" type="button" class="secondary">Update price breakdown</button>
+
     <div id="quote" class="quote panel" aria-live="polite">
       <h3>Price breakdown</h3>
       <p class="muted">Upload one or more PDF files above to view page count, printing &amp; binding charges, paper savings, and the itemized total.</p>
     </div>
+
     <p id="quote-error" class="notice error-notice" role="alert"{% if not order_error %} hidden{% endif %}>{{ order_error or '' }}</p>
-    <button id="confirm-order" type="submit">{{ 'Confirm Cash at Pickup order' if prefill and prefill.payment_method=='Cash' else 'Confirm order & continue to payment' }}</button>
+    <button id="confirm-order" type="submit" class="btn-block">{{ 'Confirm Cash at Pickup order' if prefill and prefill.payment_method=='Cash' else 'Confirm order & continue to payment' }}</button>
     <p class="muted">Price is recalculated and validated by the server when you confirm.</p>
   </form>
+
   <section class="panel" id="my-orders">
     <h2>My orders</h2>
     <p class="notice">Your completed orders have saved {{ paper_saved }} sheets through double-sided printing.</p>
+
     <form method="get" action="{{ url_for('student') }}" class="filter-grid">
       <label>Search orders<input type="text" name="q" value="{{ filters.q }}" placeholder="Order #id, filename, or reference"></label>
       <label>Status
@@ -190,23 +265,49 @@
         {% if has_filters %}<a class="button secondary" href="{{ url_for('student') }}">Reset</a>{% endif %}
       </div>
     </form>
+
     <p class="muted">Showing {{ orders|length }} of {{ all_orders_count }} orders. Refresh to see the latest shop updates.</p>
+
     {% for o in orders %}
       {% set rstatus = refund_status(o) %}
+      {% set status_cls = 'tag-success' if o.status in ('Ready', 'Collected') else ('tag-danger' if o.status in ('Cancelled', 'Rejected') else ('tag-info' if o.status in ('Queued', 'Printing') else 'tag-warn')) %}
       <article class="order" id="order-{{ o.id }}" data-order-id="{{ o.id }}">
-        <div class="split"><strong>#{{ o.id }} · {{ o.filename }}</strong><span class="tag">{{ o.status }}</span></div>
-        {% if (shops|length > 1 and o.shop_id in shop_names) or (o.printer_id and o.printer_id in printer_names) %}<p class="muted">{% if o.shop_id in shop_names %}Shop: {{ shop_names[o.shop_id] }}{% endif %}{% if o.printer_id and o.printer_id in printer_names %}{% if o.shop_id in shop_names %} · {% endif %}Printer: {{ printer_names[o.printer_id] }}{% endif %}</p>{% endif %}
+        <div class="split">
+          <strong>#{{ o.id }} · {{ o.filename }}</strong>
+          <span class="tag {{ status_cls }}">{{ o.status }}</span>
+        </div>
+        {% if (shops|length > 1 and o.shop_id in shop_names) or (o.printer_id and o.printer_id in printer_names) %}
+          <p class="muted">{% if o.shop_id in shop_names %}Shop: {{ shop_names[o.shop_id] }}{% endif %}{% if o.printer_id and o.printer_id in printer_names %}{% if o.shop_id in shop_names %} · {% endif %}Printer: {{ printer_names[o.printer_id] }}{% endif %}</p>
+        {% endif %}
         {% if o.reordered_from_id %}<p class="muted">Reordered from #{{ o.reordered_from_id }}</p>{% endif %}
-        <div class="order-progress"><p>Order progress: <strong data-progress-label>{{ o.status }}</strong></p><progress data-order-progress max="{{ states|length }}" value="{{ states.index(o.status)+1 if o.status in states else 0 }}" aria-label="Order {{ o.id }} progress"></progress></div>
-        {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue position {{ eta.position }} · Estimated wait before printing {{ eta.wait_minutes }} min · Estimated pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% elif o.status=='Ready' %}<p class="notice" data-queue-estimate>Ready for pickup</p>{% elif o.status=='Awaiting acceptance' %}<p class="muted" data-queue-estimate>Waiting for shopkeeper acceptance</p>{% endif %}
+
+        <div class="order-progress">
+          <p style="margin:0 0 6px">Order progress: <strong data-progress-label>{{ o.status }}</strong></p>
+          <progress data-order-progress max="{{ states|length }}" value="{{ states.index(o.status)+1 if o.status in states else 0 }}" aria-label="Order {{ o.id }} progress"></progress>
+        </div>
+
+        {% if o.id in queue_estimates %}
+          {% set eta=queue_estimates[o.id] %}
+          <p class="muted" data-queue-estimate>Queue position {{ eta.position }} · Estimated wait before printing {{ eta.wait_minutes }} min · Estimated pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>
+        {% elif o.status=='Ready' %}
+          <p class="notice" data-queue-estimate>Ready for pickup</p>
+        {% elif o.status=='Awaiting acceptance' %}
+          <p class="muted" data-queue-estimate>Waiting for shopkeeper acceptance</p>
+        {% endif %}
+
         {% for doc in order_documents[o.id] %}
-          <p>{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>
+          <p style="margin:4px 0">{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>
         {% else %}
-          <p>{{ o.pages }} pages</p>
+          <p style="margin:4px 0">{{ o.pages }} pages</p>
         {% endfor %}
-        <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+        <p class="muted" style="margin:4px 0">{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
         {% if o.instructions %}<p>Instructions: {{ o.instructions }}</p>{% endif %}
-        <div class="split"><strong>₹{{ o.total if o.total_paise % 100 == 0 else money(o.total_paise) }}</strong><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}{% if o.gateway_provider == 'razorpay' %} · Razorpay{% if o.gateway_method %} ({{ o.gateway_method|upper }}){% endif %}{% endif %}{% if o.gateway_mode == 'test' %} <span class="tag">Test Mode</span>{% endif %}</span></div>
+
+        <div class="split" style="margin:8px 0">
+          <strong>₹{{ o.total if o.total_paise % 100 == 0 else money(o.total_paise) }}</strong>
+          <span data-payment-status>{{ o.payment_method }} · {{ o.payment }}{% if o.gateway_provider == 'razorpay' %} · Razorpay{% if o.gateway_method %} ({{ o.gateway_method|upper }}){% endif %}{% endif %}{% if o.gateway_mode == 'test' %} <span class="tag tag-info">Test Mode</span>{% endif %}</span>
+        </div>
+
         {% if o.cancel_status == 'Pending approval' %}
           <p class="notice">Cancellation requested — awaiting shopkeeper approval. Reason: {{ o.cancel_reason }}</p>
         {% elif o.cancel_status == 'Rejected' %}
@@ -217,52 +318,64 @@
         {% if rstatus %}
           <p class="notice">Refund status: {{ rstatus }}</p>
         {% endif %}
+
         <div class="nav">
-          {% if o.payment in ['Unpaid','Pending verification'] and o.status in ['Awaiting payment','Awaiting acceptance'] %}<a href="/orders/{{ o.id }}/payment">View payment details</a>{% endif %}
-          {% if o.payment in ['Verified','Partially refunded','Refunded'] and o.payment_verified_at %}<a href="/orders/{{ o.id }}/receipt">View / print receipt</a> · <a href="/orders/{{ o.id }}/receipt?download=1">Download receipt</a>{% endif %}
-          <form method="post" action="{{ url_for('reorder_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Reorder at current rates</button></form>
+          {% if o.payment in ['Unpaid','Pending verification'] and o.status in ['Awaiting payment','Awaiting acceptance'] %}<a class="button btn-sm" href="/orders/{{ o.id }}/payment">View payment details</a>{% endif %}
+          {% if o.payment in ['Verified','Partially refunded','Refunded'] and o.payment_verified_at %}<a class="button secondary btn-sm" href="/orders/{{ o.id }}/receipt">View / print receipt</a> <a class="button secondary btn-sm" href="/orders/{{ o.id }}/receipt?download=1">Download receipt</a>{% endif %}
+          <form method="post" action="{{ url_for('reorder_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-sm">Reorder at current rates</button></form>
         </div>
+
         {% if o.status in ['Awaiting payment','Awaiting acceptance','Queued'] and o.cancel_status != 'Pending approval' %}
           <details class="refund-box">
             <summary>{{ 'Request cancellation' if o.payment in ['Pending verification','Verified','Partially refunded'] else 'Cancel order' }}</summary>
             <form method="post" action="{{ url_for('cancel_order',oid=o.id) }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <label>Cancellation reason<input type="text" name="reason" minlength="3" maxlength="250" required placeholder="For example: Uploaded wrong file"></label>
-              <button class="secondary">{{ 'Submit cancellation request' if o.payment in ['Pending verification','Verified','Partially refunded'] else 'Confirm cancellation' }}</button>
+              <button class="btn-danger btn-sm">{{ 'Submit cancellation request' if o.payment in ['Pending verification','Verified','Partially refunded'] else 'Confirm cancellation' }}</button>
             </form>
           </details>
         {% endif %}
+
         {% if o.status=='Ready' %}
           {% set pin_info = pin_data.get(o.id) if pin_data is defined else None %}
           {% set order_shop = shop_map.get(o.shop_id) if shop_map is defined else None %}
           <section class="pickup-code" aria-label="Pickup verification for order {{ o.id }}">
             <p class="notice">Your prints are ready for collection at <strong>{{ order_shop.name if order_shop else shop_names.get(o.shop_id, 'the shop') }}</strong>{% if o.printer_id and o.printer_id in printer_names %} (Printer: {{ printer_names[o.printer_id] }}){% endif %}!</p>
             {% if pin_info and pin_info.code %}
-              <p>6-digit pickup code: <code id="student-pin-{{ o.id }}">{{ pin_info.code }}</code>
-                <button type="button" class="secondary copy-pin-btn" data-copy-target="student-pin-{{ o.id }}" data-copy-status="student-copy-status-{{ o.id }}">Copy code</button>
-              </p>
-              <p id="student-copy-status-{{ o.id }}" class="muted" aria-live="polite">Valid until <time data-eta="{{ pin_info.expires_at }}">{{ pin_info.expires_at }}</time>{% if o.payment_method=='Cash' and o.payment=='Unpaid' %} · Pay ₹{{ money(o.total_paise) }} cash at pickup before delivery confirmation{% endif %}.</p>
-              <div class="nav">
-                <a class="button secondary" href="{{ url_for('student_order_pickup', oid=o.id) }}">Ready pickup details</a>
-                <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Regenerate 6-digit code</button></form>
+              <p class="pin-display">6-digit pickup code:<br><code id="student-pin-{{ o.id }}">{{ pin_info.code }}</code></p>
+              <div class="nav" style="justify-content:center">
+                <button type="button" class="secondary btn-sm copy-pin-btn" data-copy-target="student-pin-{{ o.id }}" data-copy-status="student-copy-status-{{ o.id }}">Copy code</button>
+                <a class="button secondary btn-sm" href="{{ url_for('student_order_pickup', oid=o.id) }}">Ready pickup details</a>
+                <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-sm">Regenerate 6-digit code</button></form>
               </div>
+              <p id="student-copy-status-{{ o.id }}" class="muted" aria-live="polite">Valid until <time data-eta="{{ pin_info.expires_at }}">{{ pin_info.expires_at }}</time>{% if o.payment_method=='Cash' and o.payment=='Unpaid' %} · Pay ₹{{ money(o.total_paise) }} cash at pickup before delivery confirmation{% endif %}.</p>
             {% else %}
               <p class="muted">Your 6-digit pickup code expired or has not been generated yet.</p>
-              <div class="nav">
-                <a class="button secondary" href="{{ url_for('student_order_pickup', oid=o.id) }}">Ready pickup details</a>
+              <div class="nav" style="justify-content:center">
+                <a class="button secondary btn-sm" href="{{ url_for('student_order_pickup', oid=o.id) }}">Ready pickup details</a>
                 {% if o.payment in ['Verified','Partially refunded'] or (o.payment_method=='Cash' and o.cash_accepted and o.payment=='Unpaid') %}
-                  <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary">Generate 6-digit code</button></form>
+                  <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-sm">Generate 6-digit code</button></form>
                 {% endif %}
               </div>
             {% endif %}
           </section>
         {% endif %}
+
         {% if o.status=='Ready' and o.payment in ['Verified','Partially refunded'] %}
-          {% if pickup_data.get(o.id) %}<section class="pickup-code"><h3>Pickup QR code</h3><img alt="Single-use pickup QR code for order {{ o.id }}" width="220" height="220" src="{{ pickup_data[o.id].qr }}"><p>Manual pickup code: <code>{{ pickup_data[o.id].code }}</code></p><p class="muted">Code expires in 15 minutes. Generating another code invalidates this one.</p></section>{% endif %}
-          <form method="post" action="{{ url_for('regenerate_pickup_token',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>{{ 'Regenerate pickup QR/code' if pickup_data.get(o.id) else 'Generate pickup QR/code' }}</button></form>
+          {% if pickup_data.get(o.id) %}
+            <section class="pickup-code">
+              <h3>Pickup QR code</h3>
+              <img alt="Single-use pickup QR code for order {{ o.id }}" width="220" height="220" src="{{ pickup_data[o.id].qr }}">
+              <p>Manual pickup code: <code>{{ pickup_data[o.id].code }}</code></p>
+              <p class="muted">Code expires in 15 minutes. Generating another code invalidates this one.</p>
+            </section>
+          {% endif %}
+          <form method="post" action="{{ url_for('regenerate_pickup_token',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary btn-sm">{{ 'Regenerate pickup QR/code' if pickup_data.get(o.id) else 'Generate pickup QR/code' }}</button></form>
         {% endif %}
       </article>
-    {% else %}<p>No matching orders.</p>{% endfor %}
+    {% else %}
+      <div class="empty-state">No matching orders.</div>
+    {% endfor %}
   </section>
 </div>
 {% endblock %}

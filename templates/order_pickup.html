@@ -1,27 +1,41 @@
 {% extends 'base.html' %}
+{% block title %}Order #{{ o.id }} Pickup — CampusPrint{% endblock %}
 {% block content %}
 <section class="panel narrow">
-  <p class="eyebrow">READY ORDER PICKUP · ORDER #{{ o.id }}</p>
-  <h1>Order #{{ o.id }} pickup details</h1>
-  <p><span class="tag">{{ o.status }}</span> · Payment: <strong>{{ o.payment_method }} · {{ o.payment }}</strong>{% if amount_due_paise > 0 %} · <strong>Amount due at counter: ₹{{ money(amount_due_paise) }}</strong>{% else %} · Total: ₹{{ money(o.total_paise) }}{% endif %}</p>
-  {% if order_shop %}
-    <p><strong>Print shop:</strong> {{ order_shop.name }}{% if order_shop.location %} · {{ order_shop.location }}{% endif %}{% if order_shop.address %} · {{ order_shop.address }}{% endif %}</p>
-  {% endif %}
-  {% if order_printer %}
-    <p><strong>Assigned printer:</strong> {{ order_printer.name }}</p>
-  {% endif %}
-  <h2>Documents &amp; print summary</h2>
-  {% if documents %}
-    <ul>
-      {% for doc in documents %}
-        <li>{{ doc.filename }} — {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</li>
-      {% endfor %}
-    </ul>
-  {% else %}
-    <p>{{ o.filename }} · {{ o.selected_pages or o.pages }} pages</p>
-  {% endif %}
-  <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
-  {% if o.instructions %}<p><strong>Print instructions:</strong> {{ o.instructions }}</p>{% endif %}
+  <div class="split">
+    <div>
+      <p class="eyebrow">READY ORDER PICKUP · ORDER #{{ o.id }}</p>
+      <h1 style="margin-bottom:6px">Order #{{ o.id }} pickup details</h1>
+    </div>
+    <span class="tag {{ 'tag-success' if o.status in ('Ready','Collected') else 'tag-info' }}">{{ o.status }}</span>
+  </div>
+
+  <p>
+    Payment: <strong>{{ o.payment_method }} · {{ o.payment }}</strong>
+    {% if amount_due_paise > 0 %} · <span class="tag tag-warn">Amount due at counter: ₹{{ money(amount_due_paise) }}</span>
+    {% else %} · Total: <strong>₹{{ money(o.total_paise) }}</strong>{% endif %}
+  </p>
+
+  <div class="panel-subtle" style="margin:12px 0">
+    {% if order_shop %}
+      <p style="margin:4px 0"><strong>Print shop:</strong> {{ order_shop.name }}{% if order_shop.location %} · {{ order_shop.location }}{% endif %}{% if order_shop.address %} · {{ order_shop.address }}{% endif %}</p>
+    {% endif %}
+    {% if order_printer %}
+      <p style="margin:4px 0"><strong>Assigned printer:</strong> {{ order_printer.name }}</p>
+    {% endif %}
+    <h2 style="font-size:16px;margin:10px 0 6px">Documents &amp; print summary</h2>
+    {% if documents %}
+      <ul style="margin:4px 0;padding-left:18px">
+        {% for doc in documents %}
+          <li>{{ doc.filename }} — {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p style="margin:4px 0">{{ o.filename }} · {{ o.selected_pages or o.pages }} pages</p>
+    {% endif %}
+    <p class="muted" style="margin:6px 0 0">{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+    {% if o.instructions %}<p style="margin:6px 0 0"><strong>Print instructions:</strong> {{ o.instructions }}</p>{% endif %}
+  </div>
 
   <section class="pickup-code" aria-label="6-digit numerical pickup verification">
     <h2>Six-digit pickup verification code</h2>
@@ -31,7 +45,7 @@
       <p class="muted">Your 6-digit pickup code will be generated automatically once printing finishes and the shopkeeper marks this order Ready for Pickup.</p>
     {% elif pin_info and pin_info.code %}
       <p class="pin-display"><code id="detail-pin-{{ o.id }}">{{ pin_info.code }}</code></p>
-      <div class="nav">
+      <div class="nav" style="justify-content:center">
         <button type="button" class="secondary copy-pin-btn" data-copy-target="detail-pin-{{ o.id }}" data-copy-status="detail-copy-status-{{ o.id }}">Copy 6-digit code</button>
       </div>
       <p id="detail-copy-status-{{ o.id }}" class="muted" aria-live="polite"></p>
@@ -44,7 +58,7 @@
         </form>
       {% endif %}
     {% else %}
-      <p class="notice">Your previous 6-digit pickup code expired or has not been issued yet.</p>
+      <p class="notice error-notice">Your previous 6-digit pickup code expired or has not been issued yet.</p>
       {% if can_regenerate_pin %}
         <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}">
           <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -53,7 +67,7 @@
         </form>
       {% endif %}
     {% endif %}
-    <p class="muted"><strong>Pickup instructions:</strong> Present either this single-use 6-digit numerical code or your QR token at the counter. Collection confirms delivery permanently and invalidates all other credentials for this order.</p>
+    <p class="muted" style="margin-bottom:0"><strong>Pickup instructions:</strong> Present either this single-use 6-digit numerical code or your QR token at the counter. Collection confirms delivery permanently and invalidates all other credentials for this order.</p>
   </section>
 
   {% if can_generate_qr %}
@@ -74,9 +88,9 @@
   {% endif %}
 
   <div class="nav">
-    <a href="{{ url_for('student') }}#order-{{ o.id }}">Back to print desk</a>
+    <a class="button secondary" href="{{ url_for('student') }}#order-{{ o.id }}">Back to print desk</a>
     {% if o.payment in ['Verified','Partially refunded','Refunded'] and o.payment_verified_at %}
-      <a href="{{ url_for('receipt', oid=o.id) }}">View / print receipt</a>
+      <a class="button secondary" href="{{ url_for('receipt', oid=o.id) }}">View / print receipt</a>
     {% endif %}
   </div>
 </section>

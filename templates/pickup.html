@@ -1,9 +1,23 @@
 {% extends 'base.html' %}
+{% block title %}Pickup Scanner &amp; Verification — CampusPrint{% endblock %}
 {% block content %}
-<section class="panel narrow" id="verify-qr-section" data-qr-scanner="shopkeeper" data-scan-url="{{ url_for('shop_scan_student_qr') }}" data-csrf="{{ csrf }}">
-  <p class="eyebrow">ORDER COLLECTION · CAMERA QR SCANNER</p>
-  <div class="split">
+<div class="page-header">
+  <div>
+    <p class="eyebrow">SHOPKEEPER PICKUP DESK</p>
     <h1>Scan or verify student pickup</h1>
+  </div>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('shop') }}">Back to print queue</a>
+    <a class="button secondary" href="{{ url_for('shop_qr_page') }}">Shop ID QR</a>
+  </div>
+</div>
+
+<section class="panel narrow" id="verify-qr-section" data-qr-scanner="shopkeeper" data-scan-url="{{ url_for('shop_scan_student_qr') }}" data-csrf="{{ csrf }}">
+  <div class="split">
+    <div>
+      <p class="eyebrow">ORDER COLLECTION · CAMERA QR SCANNER</p>
+      <h2>Scan student pickup QR</h2>
+    </div>
     <div class="nav">
       <button type="button" data-qr-start>Scan Student QR</button>
       <button type="button" class="secondary" data-qr-close hidden>Close camera</button>
@@ -29,20 +43,21 @@
 </section>
 
 {% if collection_qr_data %}
-<section class="panel narrow" id="collection-qr-display">
+<section class="panel narrow section-gap qr-card-shop" id="collection-qr-display">
   <p class="eyebrow">SHOPKEEPER-AUTHORIZED COLLECTION QR · ORDER #{{ collection_qr_data.order.id }}</p>
   <h2>Student confirmation QR ready</h2>
   <p>Show this QR to <strong>{{ collection_qr_data.order.student_name }}</strong> ({{ collection_qr_data.order.student_email }}) to let them scan &amp; confirm collection on their own device.</p>
   <div class="pickup-code">
     <img src="{{ collection_qr_data.qr }}" alt="Authorized collection QR for order {{ collection_qr_data.order.id }}" width="220" height="220">
-    <p class="muted">Single-use collection QR (authorized by shopkeeper · valid until <time data-eta="{{ collection_qr_data.expires }}">{{ collection_qr_data.expires }}</time>). Payment status: <strong>{{ collection_qr_data.order.payment_method }} · {{ collection_qr_data.order.payment }}</strong>.</p>
+    <p class="muted" style="margin-bottom:0">Single-use collection QR (authorized by shopkeeper · valid until <time data-eta="{{ collection_qr_data.expires }}">{{ collection_qr_data.expires }}</time>). Payment status: <strong>{{ collection_qr_data.order.payment_method }} · {{ collection_qr_data.order.payment }}</strong>.</p>
   </div>
 </section>
 {% endif %}
 
-<section class="panel narrow" id="verify-pin-section">
-  <p class="eyebrow">NUMERIC VERIFICATION FALLBACK</p><h2>Verify 6-digit pickup code</h2>
-  <p>Enter the student's 6-digit pickup code from their ready order details or notification (valid {{ pin_ttl_minutes or 15 }} minutes, single use).</p>
+<section class="panel narrow section-gap" id="verify-pin-section">
+  <p class="eyebrow">NUMERIC VERIFICATION FALLBACK</p>
+  <h2>Verify 6-digit pickup code</h2>
+  <p class="muted">Enter the student's 6-digit pickup code from their ready order details or notification (valid {{ pin_ttl_minutes or 15 }} minutes, single use).</p>
   <form method="post" action="{{ url_for('pickup_verify_code') }}" id="pickup-pin-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Six-digit pickup code
@@ -50,15 +65,19 @@
     </label>
     <button>Verify Pickup Code</button>
   </form>
+
   {% if pin_review %}
-  <section class="panel" aria-live="polite">
-    <h2>Verified Order #{{ pin_review.id }}</h2>
-    <p>Student: <strong>{{ pin_review.student_name }}</strong> ({{ pin_review.student_email }})</p>
-    {% if review_shop %}<p>Shop: {{ review_shop.name }}{% if review_printer %} · Printer: {{ review_printer.name }}{% endif %}</p>{% endif %}
-    <p>Document: {{ pin_review.filename }} · {{ pin_review.copies }} copies · {{ pin_review.mode }} · {{ pin_review.paper_size }} · {{ pin_review.binding }}</p>
-    <p>Total order amount: <strong>₹{{ money(pin_review.total_paise) }}</strong></p>
-    <p>Payment: <strong>{{ pin_review.payment_method }} · {{ pin_review.payment }}</strong> · Order status: <strong>{{ pin_review.status }}</strong></p>
-    <p>Amount due at pickup: <strong>₹{{ money(amount_due_paise) }}</strong></p>
+  <section class="panel-subtle section-gap" aria-live="polite">
+    <div class="split">
+      <h2 style="margin:0">Verified Order #{{ pin_review.id }}</h2>
+      <span class="tag {{ 'tag-success' if delivery_ready else 'tag-warn' }}">{{ pin_review.payment_method }} · {{ pin_review.payment }}</span>
+    </div>
+    <p style="margin:10px 0 4px">Student: <strong>{{ pin_review.student_name }}</strong> ({{ pin_review.student_email }})</p>
+    {% if review_shop %}<p style="margin:4px 0">Shop: {{ review_shop.name }}{% if review_printer %} · Printer: {{ review_printer.name }}{% endif %}</p>{% endif %}
+    <p class="muted" style="margin:4px 0">Document: {{ pin_review.filename }} · {{ pin_review.copies }} copies · {{ pin_review.mode }} · {{ pin_review.paper_size }} · {{ pin_review.binding }}</p>
+    <p style="margin:6px 0">Total order amount: <strong>₹{{ money(pin_review.total_paise) }}</strong> · Order status: <strong>{{ pin_review.status }}</strong></p>
+    <p style="margin:6px 0">Amount due at pickup: <strong>₹{{ money(amount_due_paise) }}</strong></p>
+
     {% if pin_review.payment_method=='Cash' and pin_review.payment=='Unpaid' %}
       <p class="notice">Cash payment must be settled and change calculated before confirming delivery.</p>
       <form method="post" action="/shop/{{ pin_review.id }}/settle-cash">
@@ -71,12 +90,13 @@
     {% elif pin_review.payment_method=='Cash' and pin_review.cash_received_paise is not none %}
       <p class="notice">Cash received: ₹{{ money(pin_review.cash_received_paise) }} · Change returned: ₹{{ money(pin_review.cash_change_paise or 0) }}</p>
     {% endif %}
+
     {% if delivery_ready %}
       <form method="post" action="{{ url_for('pickup_confirm_code') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="order_id" value="{{ pin_review.id }}">
         <input type="hidden" name="pin_code" value="{{ pin_code }}">
-        <button>Confirm Delivery</button>
+        <button class="btn-block">Confirm Delivery</button>
       </form>
     {% else %}
       <p class="muted">Confirm Delivery activates once payment verification is complete.</p>
@@ -85,17 +105,21 @@
   {% endif %}
 </section>
 
-<section class="panel narrow" id="verify-qr-manual-section">
-  <p class="eyebrow">MANUAL QR TOKEN FALLBACK</p><h2>Enter pickup QR token manually</h2>
+<section class="panel narrow section-gap" id="verify-qr-manual-section">
+  <p class="eyebrow">MANUAL QR TOKEN FALLBACK</p>
+  <h2>Enter pickup QR token manually</h2>
   <form method="post" action="{{ url_for('pickup_lookup') }}" id="pickup-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>QR / pickup token<input id="pickup-code" name="code" autocomplete="off" maxlength="140" required></label>
     <button class="secondary">Validate QR pickup token</button>
   </form>
   {% if review %}
-  <section class="panel" aria-live="polite"><h2>Order #{{ review.id }}</h2>
-    <p>Student: {{ review.student_name }}</p><p>Document: {{ review.filename }}</p>
-    <p>Amount: ₹{{ money(review.total_paise) }}</p><p>Payment: {{ review.payment_method }} · {{ review.payment }}</p>
+  <section class="panel-subtle section-gap" aria-live="polite">
+    <h2>Order #{{ review.id }}</h2>
+    <p>Student: {{ review.student_name }}</p>
+    <p>Document: {{ review.filename }}</p>
+    <p>Amount: ₹{{ money(review.total_paise) }}</p>
+    <p>Payment: {{ review.payment_method }} · {{ review.payment }}</p>
     {% if review.payment_method=='Cash' and review.cash_received_paise is not none %}<p>Cash received: ₹{{ money(review.cash_received_paise) }} · Change: ₹{{ money(review.cash_change_paise or 0) }}</p>{% endif %}
     <p>Order status: {{ review.status }}</p>
     <form method="post" action="{{ url_for('pickup_confirm') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="code" value="{{ code }}"><button>Confirm Delivery</button></form>

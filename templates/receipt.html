@@ -1,47 +1,59 @@
 {% extends 'base.html' %}
+{% block title %}Receipt #{{ o.id }} — CampusPrint{% endblock %}
 {% block content %}
-<style>
-  @media print {
-    header, footer, .no-print { display: none !important; }
-    body, main, .panel { background: #fff !important; box-shadow: none !important; border-color: #ccc !important; margin: 0 !important; }
-  }
-</style>
 <section class="panel narrow">
-  <p class="eyebrow">PAYMENT RECEIPT</p>
-  <h1>Receipt for order #{{ o.id }}</h1>
-  {% if order_shop %}<p>Print shop: {{ order_shop.name }}</p>{% endif %}
-  {% if order_printer %}<p>Assigned printer: {{ order_printer.name }}</p>{% endif %}
-  {% if student_user %}<p>Student: {{ student_user.name }} ({{ student_user.email }})</p>{% endif %}
-  <p>Order placed: {{ o.created }}</p>
-  <p>Order status: {{ o.status }}</p>
-  <p>Print specification: {{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
-  {% if documents %}
-    <ul>
-      {% for doc in documents %}
-        <li>{{ doc.filename }} — {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</li>
-      {% endfor %}
-    </ul>
-  {% else %}
-    <p>Document: {{ o.filename }} ({{ o.selected_pages or o.pages }} pages)</p>
-  {% endif %}
-  <p>Payment method: {{ o.payment_method }}{% if o.gateway_provider == 'razorpay' %} · Razorpay{% if o.gateway_method %} ({{ o.gateway_method|upper }}){% endif %}{% endif %}</p>
-  <p>Payment status: {{ o.payment }}{% if o.gateway_mode == 'test' %} <span class="tag">TEST MODE</span>{% endif %}</p>
+  <div class="split">
+    <div>
+      <p class="eyebrow">PAYMENT RECEIPT</p>
+      <h1 style="margin-bottom:4px">Receipt for order #{{ o.id }}</h1>
+    </div>
+    <span class="tag {{ 'tag-info' if o.gateway_mode == 'test' else 'tag-success' }}">{{ o.payment }}{% if o.gateway_mode == 'test' %} · TEST MODE{% endif %}</span>
+  </div>
+
   {% if o.gateway_mode == 'test' %}<p class="notice"><strong>Test Mode transaction:</strong> Verified in Razorpay Test Mode. No real payment was charged.</p>{% endif %}
-  <p>Amount paid: ₹{{ amount }}</p>
-  {% if refunded_paise %}<p>Refund confirmed: ₹{{ money(refunded_paise) }}{% if o.refund_reason %} ({{ o.refund_reason }}){% endif %}</p><p>Net paid: ₹{{ net_amount }}</p>{% endif %}
-  {% if refund_state %}<p class="notice">Refund status: {{ refund_state }}</p>{% endif %}
-  {% if o.cancel_reason %}<p>Cancellation reason: {{ o.cancel_reason }}</p>{% endif %}
-  <p>Confirmed at: {{ o.payment_verified_at }}</p>
-  <p>{% if o.gateway_provider == 'razorpay' %}Confirmed by{% else %}Confirmed by shopkeeper{% endif %}: {{ verifier }}</p>
-  {% if o.gateway_order_id %}<p>Gateway order ID: {{ o.gateway_order_id }}</p>{% endif %}
-  {% if o.reference %}<p>Transaction / payment ID: {{ o.reference }}</p>{% endif %}
-  {% if o.payment_method=='Cash' %}<p>Cash received: ₹{{ money(o.cash_received_paise or 0) }}</p><p>Change returned: ₹{{ money(o.cash_change_paise or 0) }}</p>{% endif %}
-  {% if o.status=='Collected' %}<p>Collection confirmed: {{ o.collected_at }}{% if collector %} · {{ collector }}{% endif %}</p>{% endif %}
   {% if pickup_confirmed %}<p class="notice" role="status">Pickup complete. Final payment receipt</p>{% endif %}
-  <div class="nav no-print">
+
+  <div class="panel-subtle" style="margin:14px 0">
+    {% if order_shop %}<p style="margin:4px 0">Print shop: <strong>{{ order_shop.name }}</strong></p>{% endif %}
+    {% if order_printer %}<p style="margin:4px 0">Assigned printer: {{ order_printer.name }}</p>{% endif %}
+    {% if student_user %}<p style="margin:4px 0">Student: {{ student_user.name }} ({{ student_user.email }})</p>{% endif %}
+    <p style="margin:4px 0">Order placed: {{ o.created }}</p>
+    <p style="margin:4px 0">Order status: <strong>{{ o.status }}</strong></p>
+    <p style="margin:4px 0">Print specification: {{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
+  </div>
+
+  <div class="panel-subtle" style="margin:14px 0">
+    <strong>Documents</strong>
+    {% if documents %}
+      <ul style="margin:8px 0 0;padding-left:18px">
+        {% for doc in documents %}
+          <li>{{ doc.filename }} — {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p style="margin:6px 0 0">{{ o.filename }} ({{ o.selected_pages or o.pages }} pages)</p>
+    {% endif %}
+  </div>
+
+  <div class="quote" style="margin-top:14px">
+    <p style="margin:4px 0">Payment method: {{ o.payment_method }}{% if o.gateway_provider == 'razorpay' %} · Razorpay{% if o.gateway_method %} ({{ o.gateway_method|upper }}){% endif %}{% endif %}</p>
+    <p style="margin:4px 0">Payment status: {{ o.payment }}{% if o.gateway_mode == 'test' %} <span class="tag tag-info">TEST MODE</span>{% endif %}</p>
+    <p style="margin:4px 0"><strong>Amount paid: ₹{{ amount }}</strong></p>
+    {% if refunded_paise %}<p style="margin:4px 0">Refund confirmed: ₹{{ money(refunded_paise) }}{% if o.refund_reason %} ({{ o.refund_reason }}){% endif %}</p><p style="margin:4px 0"><strong>Net paid: ₹{{ net_amount }}</strong></p>{% endif %}
+    {% if refund_state %}<p class="notice">Refund status: {{ refund_state }}</p>{% endif %}
+    {% if o.cancel_reason %}<p style="margin:4px 0">Cancellation reason: {{ o.cancel_reason }}</p>{% endif %}
+    <p style="margin:4px 0">Confirmed at: {{ o.payment_verified_at }}</p>
+    <p style="margin:4px 0">{% if o.gateway_provider == 'razorpay' %}Confirmed by{% else %}Confirmed by shopkeeper{% endif %}: {{ verifier }}</p>
+    {% if o.gateway_order_id %}<p style="margin:4px 0">Gateway order ID: {{ o.gateway_order_id }}</p>{% endif %}
+    {% if o.reference %}<p style="margin:4px 0">Transaction / payment ID: {{ o.reference }}</p>{% endif %}
+    {% if o.payment_method=='Cash' %}<p style="margin:4px 0">Cash received: ₹{{ money(o.cash_received_paise or 0) }}</p><p style="margin:4px 0">Change returned: ₹{{ money(o.cash_change_paise or 0) }}</p>{% endif %}
+    {% if o.status=='Collected' %}<p style="margin:4px 0">Collection confirmed: {{ o.collected_at }}{% if collector %} · {{ collector }}{% endif %}</p>{% endif %}
+  </div>
+
+  <div class="nav no-print" style="margin-top:18px">
     <button id="print-receipt-button" type="button">Print receipt</button>
     <a class="button secondary" href="{{ url_for('receipt',oid=o.id,download=1) }}">Download receipt</a>
-    <a href="{{ url_for('shop' if pickup_confirmed else 'student') }}">Back to orders</a>
+    <a class="button secondary" href="{{ url_for('shop' if pickup_confirmed else 'student') }}">Back to orders</a>
   </div>
 </section>
 {% endblock %}
