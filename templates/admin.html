@@ -14,7 +14,7 @@
 
 <section class="metrics" aria-label="Platform statistics">
   <div class="panel">Students &amp; shopkeepers<strong>{{ summary.students_count or 0 }} / {{ summary.active_shopkeepers_count or 0 }}</strong><span class="muted">{{ summary.active_students_count or 0 }} active students · {{ summary.pending_shops_count or 0 }} shop approvals pending</span></div>
-  <div class="panel">Printing shops<strong>{{ shop_stats.active_shops or 0 }} / {{ shop_stats.registered_shops or 0 }}</strong><span class="muted">Active vs. registered campus print shops</span></div>
+  <div class="panel">Printing shops<strong>{{ shop_stats.active_shops or 0 }} / {{ shop_stats.registered_shops or 0 }}</strong><span class="muted">Active shops · Printers: {{ printer_stats.available if printer_stats is defined else 0 }} available / {{ printer_stats.active if printer_stats is defined else 0 }} active</span></div>
   <div class="panel">Orders status<strong>{{ order_summary.total_orders or 0 }} total</strong><span class="muted">{{ order_summary.pending_orders or 0 }} pending · {{ order_summary.completed_orders or 0 }} completed</span></div>
   <div class="panel">Aggregate net revenue<strong>₹{{ money(platform_analytics.net_revenue_paise) }}</strong><span class="muted">UPI: ₹{{ money(platform_analytics.upi_revenue_paise) }} · Cash: ₹{{ money(platform_analytics.cash_revenue_paise) }} · Refunds: ₹{{ money(platform_analytics.refunded_total_paise) }}</span></div>
   <div class="panel">Complaints &amp; refunds<strong>{{ order_summary.pending_complaints_count or 0 }} / {{ order_summary.pending_refunds_count or 0 }}</strong><span class="muted">{{ order_summary.escalated_complaints_count or 0 }} escalated · ₹{{ money(order_summary.pending_refunds_paise) }} pending refund</span></div>

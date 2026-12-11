@@ -63,6 +63,7 @@ UPI=os.getenv('SHOP_UPI_ID','')
 STATES=['Queued','Printing','Ready','Collected']
 COMPLAINT_CATEGORIES=('Print quality','Payment / refund','Queue / delay','Missing pages / binding','Pickup / QR issue','Other')
 COMPLAINT_STATUSES=('Open','In review','Resolved','Closed')
+PRINTER_STATUSES=('available','busy','offline','maintenance')
 DUMMY_PASSWORD_HASH=generate_password_hash('campusprint-dummy-password-check')
 
 def db():
@@ -99,6 +100,8 @@ def init():
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     if 'shop_id' not in columns:
         db().execute('ALTER TABLE orders ADD COLUMN shop_id INTEGER REFERENCES shops(id)')
+    if 'printer_id' not in columns:
+        db().execute('ALTER TABLE orders ADD COLUMN printer_id INTEGER')
     db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
@@ -153,6 +156,18 @@ def init():
     shop_columns={row['name'] for row in db().execute('PRAGMA table_info(shops)')}
     if 'is_active' not in shop_columns:
         db().execute('ALTER TABLE shops ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1')
+    for name, definition in [('address',"TEXT NOT NULL DEFAULT ''"), ('latitude','REAL'), ('longitude','REAL')]:
+        if name not in shop_columns:
+            db().execute(f'ALTER TABLE shops ADD COLUMN {name} {definition}')
+    db().execute('''CREATE TABLE IF NOT EXISTS printers(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,supports_bw INTEGER NOT NULL DEFAULT 1,supports_color INTEGER NOT NULL DEFAULT 1,
+        supports_a4 INTEGER NOT NULL DEFAULT 1,supports_a3 INTEGER NOT NULL DEFAULT 1,
+        supports_duplex INTEGER NOT NULL DEFAULT 1,bw_ppm INTEGER NOT NULL DEFAULT 30,color_ppm INTEGER NOT NULL DEFAULT 12,
+        status TEXT NOT NULL DEFAULT 'available',status_note TEXT NOT NULL DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_printers_shop_id ON printers(shop_id,is_active,id)')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_orders_printer_id ON orders(printer_id,status)')
     db().execute('''CREATE TABLE IF NOT EXISTS announcements(
         id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,message TEXT NOT NULL,
         audience TEXT NOT NULL DEFAULT 'all',is_active INTEGER NOT NULL DEFAULT 1,
@@ -214,6 +229,8 @@ def init():
         db().execute('UPDATE complaints SET shop_id=COALESCE((SELECT o.shop_id FROM orders o WHERE o.id=complaints.order_id),?) WHERE shop_id IS NULL',(default_sid,))
     db().execute('CREATE INDEX IF NOT EXISTS idx_orders_shop_id ON orders(shop_id,id DESC)')
     db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_shop_id ON complaints(shop_id,id DESC)')
+    for srow in db().execute('SELECT id FROM shops ORDER BY id ASC').fetchall():
+        ensure_default_printer(int(srow['id']))
     db().commit()
 
 def normalize_role(raw):
@@ -246,8 +263,26 @@ def log_account_audit(target_user_id,action,details='',actor_id=None,actor_role=
         actor_role=(session.get('role') if has_request_context() else None) or 'system'
     db().execute('INSERT INTO account_audit_logs(target_user_id,actor_id,actor_role,action,details) VALUES(?,?,?,?,?)',(target_user_id,actor_id,actor_role,action,(details or '')[:250]))
 
+def ensure_default_printer(shop_id):
+    if not shop_id: return None
+    existing=db().execute('SELECT * FROM printers WHERE shop_id=? ORDER BY id ASC LIMIT 1',(shop_id,)).fetchone()
+    if existing: return existing
+    bw_ppm=30; color_ppm=12
+    row_bw=db().execute("SELECT value FROM shop_settings WHERE shop_id=? AND name='printer_bw_ppm'",(shop_id,)).fetchone()
+    row_col=db().execute("SELECT value FROM shop_settings WHERE shop_id=? AND name='printer_color_ppm'",(shop_id,)).fetchone()
+    try:
+        if row_bw: bw_ppm=min(200,max(1,int(row_bw['value'])))
+    except (TypeError,ValueError): pass
+    try:
+        if row_col: color_ppm=min(200,max(1,int(row_col['value'])))
+    except (TypeError,ValueError): pass
+    cur=db().execute('''INSERT INTO printers(shop_id,name,supports_bw,supports_color,supports_a4,supports_a3,supports_duplex,bw_ppm,color_ppm,status,status_note,is_active)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,1)''',(shop_id,'Primary Printer',1,1,1,1,1,bw_ppm,color_ppm,'available',''))
+    return db().execute('SELECT * FROM printers WHERE id=?',(cur.lastrowid,)).fetchone()
+
 def seed_shop_settings(shop_id):
     db().execute('INSERT OR IGNORE INTO shop_settings(shop_id,name,value) SELECT ?,name,value FROM app_settings',(shop_id,))
+    ensure_default_printer(shop_id)
 
 def ensure_shop_for_owner(uid):
     existing=db().execute('SELECT * FROM shops WHERE owner_id=?',(uid,)).fetchone()
@@ -393,7 +428,7 @@ def security_headers(response):
     response.headers.setdefault('X-Content-Type-Options','nosniff')
     response.headers.setdefault('X-Frame-Options','SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy','strict-origin-when-cross-origin')
-    response.headers.setdefault('Permissions-Policy','geolocation=(), microphone=(), camera=(self)')
+    response.headers.setdefault('Permissions-Policy','geolocation=(self), microphone=(), camera=(self)')
     response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; object-src 'none'; base-uri 'self'; form-action 'self'")
     if session.get('uid'):
         response.headers.setdefault('Cache-Control','private, no-store')
@@ -700,20 +735,143 @@ def queue_config(shop_id=None):
     config['printer_note']=(setting('printer_note','',shop_id=shop_id) or '').strip()
     return config
 
-def calculate_queue_estimates(rows,config,now=None):
+def parse_coordinates(lat_raw,lng_raw):
+    lat_s=(lat_raw or '').strip()
+    lng_s=(lng_raw or '').strip()
+    if not lat_s and not lng_s:
+        return None,None
+    if not lat_s or not lng_s:
+        raise ValueError('Provide both latitude and longitude, or leave both blank.')
+    try:
+        lat=float(lat_s); lng=float(lng_s)
+    except ValueError as exc:
+        raise ValueError('Latitude and longitude must be valid decimal numbers.') from exc
+    if not (-90.0<=lat<=90.0) or not (-180.0<=lng<=180.0) or lat!=lat or lng!=lng:
+        raise ValueError('Latitude must be between -90 and 90 and longitude between -180 and 180.')
+    return round(lat,6),round(lng,6)
+
+def parse_printer_form(form):
+    name=clean_profile_text(form.get('name',''),100)
+    if not name:
+        raise ValueError('Enter a valid printer name (1–100 characters).')
+    supports_bw=1 if form.get('supports_bw') in ('1','on','true','yes') else 0
+    supports_color=1 if form.get('supports_color') in ('1','on','true','yes') else 0
+    supports_a4=1 if form.get('supports_a4') in ('1','on','true','yes') else 0
+    supports_a3=1 if form.get('supports_a3') in ('1','on','true','yes') else 0
+    supports_duplex=1 if form.get('supports_duplex') in ('1','on','true','yes') else 0
+    if not supports_bw and not supports_color:
+        raise ValueError('Select at least B&W or Color capability for the printer.')
+    if not supports_a4 and not supports_a3:
+        raise ValueError('Select at least A4 or A3 paper support for the printer.')
+    try:
+        bw_ppm=int(form.get('bw_ppm','30'))
+        color_ppm=int(form.get('color_ppm','12'))
+    except (TypeError,ValueError) as exc:
+        raise ValueError('Printer speed must be a whole number (1–200 pages/min).') from exc
+    if not 1<=bw_ppm<=200 or not 1<=color_ppm<=200:
+        raise ValueError('Printer speeds must be between 1 and 200 pages/min.')
+    status=(form.get('status') or 'available').strip().lower()
+    if status not in PRINTER_STATUSES:
+        raise ValueError('Choose available, busy, offline, or maintenance printer status.')
+    status_note=clean_profile_text(form.get('status_note',''),160)
+    if status_note is None:
+        raise ValueError('Printer status note cannot contain control characters or exceed 160 characters.')
+    return {
+        'name':name,'supports_bw':supports_bw,'supports_color':supports_color,
+        'supports_a4':supports_a4,'supports_a3':supports_a3,'supports_duplex':supports_duplex,
+        'bw_ppm':bw_ppm,'color_ppm':color_ppm,'status':status,'status_note':status_note,
+    }
+
+def printer_compatibility_error(printer,ord_row):
+    if ord_row['mode']=='bw' and not printer['supports_bw']:
+        return f'Printer "{printer["name"]}" does not support black-and-white printing.'
+    if ord_row['mode']=='color' and not printer['supports_color']:
+        return f'Printer "{printer["name"]}" does not support color printing.'
+    if ord_row['paper_size']=='A4' and not printer['supports_a4']:
+        return f'Printer "{printer["name"]}" does not support A4 paper.'
+    if ord_row['paper_size']=='A3' and not printer['supports_a3']:
+        return f'Printer "{printer["name"]}" does not support A3 paper.'
+    if ord_row['sidedness']=='double' and not printer['supports_duplex']:
+        return f'Printer "{printer["name"]}" does not support double-sided printing.'
+    return None
+
+def compatible_printers_for_order(printers_list,ord_row):
+    return [
+        p for p in printers_list
+        if p['is_active'] and p['status']=='available' and printer_compatibility_error(p,ord_row) is None
+    ]
+
+def shop_printers_overview(shop_id):
+    ensure_default_printer(shop_id)
+    rows=db().execute('SELECT * FROM printers WHERE shop_id=? ORDER BY is_active DESC, id ASC',(shop_id,)).fetchall()
+    config=queue_config(shop_id)
+    active_orders=db().execute('''SELECT o.id, o.filename, o.status, o.mode, o.paper_size, o.sidedness, o.binding,
+        o.pages, o.selected_pages, o.copies, o.printer_id, u.name AS student_name
+        FROM orders o JOIN users u ON u.id=o.user_id
+        WHERE o.shop_id=? AND o.printer_id IS NOT NULL AND o.status IN ('Queued','Printing')
+        ORDER BY CASE WHEN o.status='Printing' THEN 0 ELSE 1 END, o.id ASC''',(shop_id,)).fetchall()
+    hist_counts={
+        int(r['printer_id']):int(r['cnt'])
+        for r in db().execute('SELECT printer_id, COUNT(*) AS cnt FROM orders WHERE shop_id=? AND printer_id IS NOT NULL GROUP BY printer_id',(shop_id,)).fetchall()
+    }
+    by_printer={int(p['id']):[] for p in rows}
+    for ord_row in active_orders:
+        pid=int(ord_row['printer_id'])
+        if pid in by_printer:
+            by_printer[pid].append(ord_row)
+    enriched=[]
+    counts={'total':len(rows),'active':0,'available':0,'busy':0,'offline':0,'maintenance':0,'deactivated':0}
+    for p in rows:
+        pid=int(p['id'])
+        assigned=by_printer.get(pid,[])
+        total_seconds=0; total_pages=0
+        for ord_row in assigned:
+            pages=int(ord_row['selected_pages'] or ord_row['pages'])*int(ord_row['copies'])
+            total_pages+=pages
+            speed=int(p['color_ppm']) if ord_row['mode']=='color' else int(p['bw_ppm'])
+            total_seconds+=(pages*60+max(1,speed)-1)//max(1,speed)
+            if ord_row['binding']=='spiral':
+                total_seconds+=config['binding_minutes']*60
+        item=dict(p)
+        item['assigned_orders']=assigned
+        item['assigned_count']=len(assigned)
+        item['assigned_pages']=total_pages
+        item['estimated_minutes']=(total_seconds+59)//60
+        item['historical_orders_count']=hist_counts.get(pid,0)
+        enriched.append(item)
+        if p['is_active']:
+            counts['active']+=1
+            st=p['status'] if p['status'] in PRINTER_STATUSES else 'offline'
+            counts[st]+=1
+        else:
+            counts['deactivated']+=1
+    return {'printers':enriched,'counts':counts}
+
+def calculate_queue_estimates(rows,config,now=None,printers=None):
     now=int(time.time() if now is None else now)
     rows=sorted(rows,key=lambda row:(0 if row['status']=='Printing' else 1,-int(row['priority']),int(row['queue_id'])))
     printer_ready=max(now,int(config['printer_paused_until']))
+    per_printer_ready={}
     estimates={}
     for position,row in enumerate(rows,1):
-        start=max(printer_ready,now,int(row['available_at']))
-        speed=config['printer_color_ppm'] if row['mode']=='color' else config['printer_bw_ppm']
+        assigned_pid=row['printer_id'] if (printers and 'printer_id' in row.keys() and row['printer_id'] is not None) else None
+        assigned_p=printers.get(int(assigned_pid)) if assigned_pid is not None else None
+        if assigned_p:
+            lane_ready=per_printer_ready.get(int(assigned_pid),max(now,int(config['printer_paused_until'])))
+            start=max(lane_ready,now,int(row['available_at']))
+            speed=int(assigned_p['color_ppm']) if row['mode']=='color' else int(assigned_p['bw_ppm'])
+        else:
+            start=max(printer_ready,now,int(row['available_at']))
+            speed=config['printer_color_ppm'] if row['mode']=='color' else config['printer_bw_ppm']
         pages=int(row['selected_pages'] or row['pages'])*int(row['copies'])
-        print_seconds=(pages*60+speed-1)//speed
+        print_seconds=(pages*60+max(1,speed)-1)//max(1,speed)
         binding_seconds=config['binding_minutes']*60 if row['binding']=='spiral' else 0
         finish=start+print_seconds+binding_seconds
         estimates[int(row['order_id'])]={'position':position,'priority':int(row['priority']),'status':row['status'],'wait_minutes':(max(0,start-now)+59)//60,'pickup_epoch':finish,'completion_minutes':(finish-now+59)//60}
-        printer_ready=finish
+        if assigned_p:
+            per_printer_ready[int(assigned_pid)]=finish
+        else:
+            printer_ready=finish
     return estimates
 
 def shop_availability_state(shop_id,now=None,has_active_rows=None):
@@ -726,6 +884,11 @@ def shop_availability_state(shop_id,now=None,has_active_rows=None):
     if not config['printer_available']:
         state=f"Temporarily unavailable · {config['printer_note']}" if config['printer_note'] else 'Temporarily unavailable · printer offline'
         return {'state':state,'until':paused_until if paused_until>now else None}
+    total_printers=db().execute('SELECT COUNT(*) FROM printers WHERE shop_id=?',(shop_id,)).fetchone()[0]
+    if total_printers>0:
+        usable=db().execute("SELECT COUNT(*) FROM printers WHERE shop_id=? AND is_active=1 AND status IN ('available','busy')",(shop_id,)).fetchone()[0]
+        if usable==0:
+            return {'state':'Temporarily unavailable · no active printers ready','until':paused_until if paused_until>now else None}
     if paused_until>now:
         return {'state':'Temporarily unavailable','until':paused_until}
     if has_active_rows is None:
@@ -739,11 +902,12 @@ def queue_snapshot(user_id=None,now=None,shop_id=None):
     def_sid=default_shop_id()
     if user_id is None:
         sid=int(shop_id) if shop_id is not None else def_sid
-        rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding
+        rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding,o.printer_id
             FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing') AND COALESCE(o.shop_id,?)=?
             ORDER BY q.priority DESC,q.id''',(def_sid,sid)).fetchall()
         config=queue_config(sid)
-        estimates=calculate_queue_estimates(rows,config,now)
+        printers={int(p['id']):p for p in db().execute('SELECT * FROM printers WHERE shop_id=? AND is_active=1',(sid,)).fetchall()}
+        estimates=calculate_queue_estimates(rows,config,now,printers=printers)
         availability=shop_availability_state(sid,now=now,has_active_rows=bool(rows))
         statuses={int(row['id']):row['status'] for row in db().execute('SELECT id,status FROM orders WHERE COALESCE(shop_id,?)=?',(def_sid,sid)).fetchall()}
         return availability,estimates,statuses
@@ -751,10 +915,11 @@ def queue_snapshot(user_id=None,now=None,shop_id=None):
     active_shop_ids={effective_shop_id(row) for row in own if row['status'] in ('Queued','Printing')}
     all_estimates={}
     for sid in active_shop_ids:
-        shop_rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding
+        shop_rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding,o.printer_id
             FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing') AND COALESCE(o.shop_id,?)=?
             ORDER BY q.priority DESC,q.id''',(def_sid,sid)).fetchall()
-        all_estimates.update(calculate_queue_estimates(shop_rows,queue_config(sid),now))
+        shop_printers={int(p['id']):p for p in db().execute('SELECT * FROM printers WHERE shop_id=? AND is_active=1',(sid,)).fetchall()}
+        all_estimates.update(calculate_queue_estimates(shop_rows,queue_config(sid),now,printers=shop_printers))
     estimates={int(row['id']):all_estimates[int(row['id'])] for row in own if int(row['id']) in all_estimates}
     for row in own:
         if row['status']=='Ready':
@@ -772,11 +937,36 @@ def ensure_print_can_start(oid,now=None,shop_id=None):
     config=queue_config(sid)
     if not config['printer_available']: abort(400)
     if ord_row['cancel_status']=='Pending approval': abort(400)
-    first=db().execute("SELECT q.order_id,q.available_at FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' AND COALESCE(o.shop_id,?)=? ORDER BY q.priority DESC,q.id LIMIT 1",(def_sid,sid)).fetchone()
-    if not first or int(first['order_id'])!=oid: abort(400)
-    entry=first
-    if not entry or config['printer_paused_until']>now or int(entry['available_at'])>now: abort(400)
-    if db().execute("SELECT 1 FROM orders WHERE status='Printing' AND COALESCE(shop_id,?)=? AND id<>? LIMIT 1",(def_sid,sid,oid)).fetchone(): abort(400)
+    if config['printer_paused_until']>now: abort(400)
+    ensure_default_printer(sid)
+    entry=db().execute("SELECT q.order_id,q.available_at FROM print_queue q WHERE q.order_id=?",(oid,)).fetchone()
+    if not entry or int(entry['available_at'])>now: abort(400)
+
+    assigned_pid=row_get(ord_row,'printer_id',None)
+    if assigned_pid is not None:
+        printer=db().execute('SELECT * FROM printers WHERE id=? AND shop_id=?',(int(assigned_pid),sid)).fetchone()
+        if not printer or not printer['is_active'] or printer['status']!='available':
+            abort(400)
+        if printer_compatibility_error(printer,ord_row) is not None:
+            abort(400)
+        if db().execute("SELECT 1 FROM orders WHERE status='Printing' AND COALESCE(shop_id,?)=? AND printer_id=? AND id<>? LIMIT 1",(def_sid,sid,int(assigned_pid),oid)).fetchone():
+            abort(400)
+        first=db().execute("SELECT q.order_id FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' AND COALESCE(o.shop_id,?)=? AND o.printer_id=? ORDER BY q.priority DESC,q.id LIMIT 1",(def_sid,sid,int(assigned_pid))).fetchone()
+        if not first or int(first['order_id'])!=oid:
+            abort(400)
+        return printer
+
+    first_unassigned=db().execute("SELECT q.order_id FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' AND COALESCE(o.shop_id,?)=? AND o.printer_id IS NULL ORDER BY q.priority DESC,q.id LIMIT 1",(def_sid,sid)).fetchone()
+    if not first_unassigned or int(first_unassigned['order_id'])!=oid:
+        abort(400)
+    candidates=db().execute("SELECT * FROM printers WHERE shop_id=? AND is_active=1 AND status='available' ORDER BY id ASC",(sid,)).fetchall()
+    for cand in candidates:
+        if printer_compatibility_error(cand,ord_row) is not None:
+            continue
+        in_use=db().execute("SELECT 1 FROM orders WHERE status='Printing' AND COALESCE(shop_id,?)=? AND printer_id=? AND id<>? LIMIT 1",(def_sid,sid,int(cand['id']),oid)).fetchone()
+        if not in_use:
+            return cand
+    abort(400)
 
 def notify_student(oid,event_key,title,message):
     row=db().execute('SELECT user_id FROM orders WHERE id=?',(oid,)).fetchone()
@@ -2250,6 +2440,9 @@ def shop():
         FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id
         WHERE COALESCE(c.shop_id,?)=?
         ORDER BY CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''',(def_sid,sid)).fetchall()
+    printers_overview=shop_printers_overview(sid)
+    printers_list=printers_overview['printers']
+    printer_map={int(p['id']):p for p in printers_list}
     return render_template(
         'shop.html',
         shop_info=cur_shop,
@@ -2272,6 +2465,11 @@ def shop():
         shop_hours=shop_hours_config(sid),
         retention=retention_config(sid),
         downtime_minutes=downtime_minutes,
+        printers_overview=printers_overview,
+        printers_list=printers_list,
+        printer_map=printer_map,
+        printer_statuses=PRINTER_STATUSES,
+        compatible_printers_for_order=lambda ord_row: compatible_printers_for_order(printers_list,ord_row),
         audits=audits,
         order_audits=order_audits,
         shop_audits=shop_audits,
@@ -2290,7 +2488,7 @@ def shop_account_context(uid):
     docs=documents_for([o['id'] for o in shop_orders])
     analytics=compute_shop_analytics(shop_orders,docs)
     shop_audits=db().execute('SELECT l.*,u.name AS actor_name FROM shop_audit_logs l LEFT JOIN users u ON u.id=l.actor_id WHERE l.shop_id=? ORDER BY l.id DESC LIMIT 25',(sid,)).fetchall()
-    return dict(user=user,shop_info=shop_row,shop_hours=shop_hours_config(sid),analytics=analytics,shop_audits=shop_audits)
+    return dict(user=user,shop_info=shop_row,shop_hours=shop_hours_config(sid),analytics=analytics,shop_audits=shop_audits,printers_overview=shop_printers_overview(sid))
 
 @app.get('/shop/account')
 @auth('shop')
@@ -2325,21 +2523,193 @@ def shop_update_profile():
 @auth('shop')
 def shop_update_business_profile():
     cur_shop=current_shop()
-    shop_name=clean_profile_text(request.form.get('shop_name',''),120)
-    contact_phone=clean_profile_text(request.form.get('contact_phone',''),30)
-    contact_email=(request.form.get('contact_email','') or '').strip().lower()
-    location=clean_profile_text(request.form.get('location',''),200)
-    upi_id=(request.form.get('upi_id','') or '').strip()
+    sid=cur_shop['id']
+    dest_shop=(request.form.get('next')=='shop')
+    shop_name=clean_profile_text(request.form.get('shop_name') if 'shop_name' in request.form else cur_shop['name'],120)
+    contact_phone=clean_profile_text(request.form.get('contact_phone') if 'contact_phone' in request.form else cur_shop['contact_phone'],30)
+    contact_email=((request.form.get('contact_email') if 'contact_email' in request.form else cur_shop['contact_email']) or '').strip().lower()
+    location=clean_profile_text(request.form.get('location') if 'location' in request.form else cur_shop['location'],200)
+    upi_id=((request.form.get('upi_id') if 'upi_id' in request.form else cur_shop['upi_id']) or '').strip()
+    address=clean_profile_text(request.form.get('address') if 'address' in request.form else row_get(cur_shop,'address',''),300)
     valid_email=(contact_email=='') or (len(contact_email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',contact_email) is not None)
     valid_upi=(upi_id=='') or (len(upi_id)<=100 and not any(ch.isspace() or ord(ch)<32 for ch in upi_id))
-    if not shop_name or contact_phone is None or not valid_email or location is None or not valid_upi:
-        flash('Enter a valid shop name, contact email/phone, location, and optional UPI ID.')
-        return render_template('shop_account.html',**shop_account_context(session['uid'])),400
-    db().execute('UPDATE shops SET name=?,contact_phone=?,contact_email=?,location=?,upi_id=? WHERE id=?',(shop_name,contact_phone,contact_email,location,upi_id,cur_shop['id']))
-    log_shop_audit(cur_shop['id'],'shop_profile_updated',f'{shop_name} | {contact_phone or "no phone"} | {location or "no location"}')
+    try:
+        if 'latitude' in request.form or 'longitude' in request.form:
+            lat,lng=parse_coordinates(request.form.get('latitude',''),request.form.get('longitude',''))
+        else:
+            lat=row_get(cur_shop,'latitude',None)
+            lng=row_get(cur_shop,'longitude',None)
+    except ValueError as exc:
+        flash(str(exc))
+        return (shop(),400) if dest_shop else (render_template('shop_account.html',**shop_account_context(session['uid'])),400)
+    if not shop_name or contact_phone is None or not valid_email or location is None or not valid_upi or address is None:
+        flash('Enter a valid shop name, contact email/phone, address, location, and optional UPI ID.')
+        return (shop(),400) if dest_shop else (render_template('shop_account.html',**shop_account_context(session['uid'])),400)
+    hours_note=''
+    if 'open_time' in request.form and 'close_time' in request.form:
+        time_re=re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
+        open_time=request.form.get('open_time','00:00').strip()
+        close_time=request.form.get('close_time','23:59').strip()
+        temporarily_closed='1' if request.form.get('temporarily_closed') in ('1','on','true') else '0'
+        closure_reason=request.form.get('closure_reason','').strip()
+        if not time_re.fullmatch(open_time) or not time_re.fullmatch(close_time) or open_time==close_time or len(closure_reason)>200:
+            flash('Enter valid opening and closing times (HH:MM) and keep any closure note within 200 characters.')
+            return (shop(),400) if dest_shop else (render_template('shop_account.html',**shop_account_context(session['uid'])),400)
+        for k,v in [('shop_open_time',open_time),('shop_close_time',close_time),('shop_temporarily_closed',temporarily_closed),('shop_closure_reason',closure_reason)]:
+            set_shop_setting(sid,k,v)
+        hours_note=f' | {open_time}-{close_time}'
+    db().execute('UPDATE shops SET name=?,contact_phone=?,contact_email=?,location=?,upi_id=?,address=?,latitude=?,longitude=? WHERE id=?',(shop_name,contact_phone,contact_email,location,upi_id,address,lat,lng,sid))
+    coord_note=f' | ({lat},{lng})' if (lat is not None and lng is not None) else ''
+    log_shop_audit(sid,'shop_profile_updated',f'{shop_name} | {location or address or "no location"}{coord_note}{hours_note}')
     db().commit()
     flash('Shop details updated.')
-    return redirect(url_for('shop_account'))
+    return redirect(url_for('shop' if dest_shop else 'shop_account'))
+
+@app.post('/shop/printers')
+@auth('shop')
+def shop_add_printer():
+    sid=current_shop()['id']
+    try:
+        data=parse_printer_form(request.form)
+    except ValueError as exc:
+        flash(str(exc))
+        return shop(),400
+    cur=db().execute('''INSERT INTO printers(shop_id,name,supports_bw,supports_color,supports_a4,supports_a3,supports_duplex,bw_ppm,color_ppm,status,status_note,is_active)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,1)''',(sid,data['name'],data['supports_bw'],data['supports_color'],data['supports_a4'],data['supports_a3'],data['supports_duplex'],data['bw_ppm'],data['color_ppm'],data['status'],data['status_note']))
+    log_shop_audit(sid,'printer_added',f"Printer #{cur.lastrowid}: {data['name']} ({data['status']}, B&W {data['bw_ppm']} ppm, Color {data['color_ppm']} ppm)")
+    db().commit()
+    flash(f'Added printer "{data["name"]}".')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/printers/<int:pid>/update')
+@auth('shop')
+def shop_update_printer(pid):
+    sid=current_shop()['id']
+    p=db().execute('SELECT * FROM printers WHERE id=?',(pid,)).fetchone()
+    if not p: abort(404)
+    if int(p['shop_id'])!=int(sid): abort(403)
+    try:
+        data=parse_printer_form(request.form)
+    except ValueError as exc:
+        flash(str(exc))
+        return shop(),400
+    if not p['is_active'] and data['status']=='available':
+        flash('Reactivate this printer before marking it available.')
+        return shop(),400
+    printing_now=db().execute("SELECT * FROM orders WHERE printer_id=? AND status='Printing'",(pid,)).fetchall()
+    for ord_row in printing_now:
+        fake_p={**data,'is_active':p['is_active']}
+        compat_err=printer_compatibility_error(fake_p,ord_row)
+        if compat_err:
+            flash(f'Cannot remove capability required by actively printing order #{ord_row["id"]}.')
+            return shop(),400
+        if data['status'] in ('offline','maintenance'):
+            flash(f'Finish printing order #{ord_row["id"]} before setting printer {data["status"]}.')
+            return shop(),400
+    db().execute('BEGIN IMMEDIATE')
+    db().execute('''UPDATE printers SET name=?,supports_bw=?,supports_color=?,supports_a4=?,supports_a3=?,supports_duplex=?,bw_ppm=?,color_ppm=?,status=?,status_note=?,updated=CURRENT_TIMESTAMP
+        WHERE id=? AND shop_id=?''',(data['name'],data['supports_bw'],data['supports_color'],data['supports_a4'],data['supports_a3'],data['supports_duplex'],data['bw_ppm'],data['color_ppm'],data['status'],data['status_note'],pid,sid))
+    unassigned=0
+    queued_on_printer=db().execute("SELECT * FROM orders WHERE printer_id=? AND shop_id=? AND status IN ('Queued','Awaiting acceptance','Awaiting payment')",(pid,sid)).fetchall()
+    for ord_row in queued_on_printer:
+        if data['status'] in ('offline','maintenance') or not p['is_active'] or printer_compatibility_error(data,ord_row):
+            db().execute('UPDATE orders SET printer_id=NULL WHERE id=?',(ord_row['id'],))
+            unassigned+=1
+    log_shop_audit(sid,'printer_updated',f"Printer #{pid}: {data['name']} ({data['status']})" + (f'; unassigned {unassigned} queued order(s)' if unassigned else ''))
+    db().commit()
+    flash(f'Updated printer "{data["name"]}".')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/printers/<int:pid>/status')
+@auth('shop')
+def shop_update_printer_status(pid):
+    sid=current_shop()['id']
+    p=db().execute('SELECT * FROM printers WHERE id=?',(pid,)).fetchone()
+    if not p: abort(404)
+    if int(p['shop_id'])!=int(sid): abort(403)
+    status=(request.form.get('status') or '').strip().lower()
+    note=clean_profile_text(request.form.get('status_note',''),160)
+    if status not in PRINTER_STATUSES or note is None:
+        flash('Invalid printer status or note.')
+        return shop(),400
+    if not p['is_active'] and status!='offline':
+        flash('Deactivated printers remain offline until reactivated.')
+        return shop(),400
+    if status in ('offline','maintenance') and db().execute("SELECT 1 FROM orders WHERE printer_id=? AND status='Printing' LIMIT 1",(pid,)).fetchone():
+        flash('Complete the currently printing order before marking this printer offline or under maintenance.')
+        return shop(),400
+    db().execute('BEGIN IMMEDIATE')
+    db().execute('UPDATE printers SET status=?, status_note=?, updated=CURRENT_TIMESTAMP WHERE id=? AND shop_id=?',(status,note,pid,sid))
+    unassigned=0
+    if status in ('offline','maintenance'):
+        cur=db().execute("UPDATE orders SET printer_id=NULL WHERE printer_id=? AND shop_id=? AND status IN ('Queued','Awaiting acceptance','Awaiting payment')",(pid,sid))
+        unassigned=cur.rowcount
+    log_shop_audit(sid,'printer_status_updated',f"Printer #{pid} ({p['name']}) -> {status}" + (f' ({note})' if note else '') + (f'; unassigned {unassigned} queued order(s)' if unassigned else ''))
+    db().commit()
+    flash(f'Printer "{p["name"]}" status set to {status}.')
+    return redirect(url_for('shop'))
+
+@app.post('/shop/printers/<int:pid>/deactivate')
+@auth('shop')
+def shop_toggle_printer(pid):
+    sid=current_shop()['id']
+    p=db().execute('SELECT * FROM printers WHERE id=?',(pid,)).fetchone()
+    if not p: abort(404)
+    if int(p['shop_id'])!=int(sid): abort(403)
+    action=(request.form.get('action') or '').strip().lower()
+    target_active=1 if (action=='activate' or not p['is_active']) else 0
+    if target_active==0 and db().execute("SELECT 1 FROM orders WHERE printer_id=? AND status='Printing' LIMIT 1",(pid,)).fetchone():
+        flash('Complete the actively printing job before deactivating this printer.')
+        return shop(),400
+    db().execute('BEGIN IMMEDIATE')
+    if target_active==0:
+        db().execute("UPDATE printers SET is_active=0, status='offline', updated=CURRENT_TIMESTAMP WHERE id=? AND shop_id=?",(pid,sid))
+        cur=db().execute("UPDATE orders SET printer_id=NULL WHERE printer_id=? AND shop_id=? AND status IN ('Queued','Awaiting acceptance','Awaiting payment')",(pid,sid))
+        log_shop_audit(sid,'printer_deactivated',f"Deactivated printer #{pid} ({p['name']}); unassigned {cur.rowcount} queued order(s); historical orders preserved")
+        flash(f'Deactivated printer "{p["name"]}". Historical orders remain preserved.')
+    else:
+        db().execute("UPDATE printers SET is_active=1, status='available', updated=CURRENT_TIMESTAMP WHERE id=? AND shop_id=?",(pid,sid))
+        log_shop_audit(sid,'printer_activated',f"Reactivated printer #{pid} ({p['name']})")
+        flash(f'Reactivated printer "{p["name"]}".')
+    db().commit()
+    return redirect(url_for('shop'))
+
+@app.post('/shop/<int:oid>/assign-printer')
+@auth('shop')
+def shop_assign_printer(oid):
+    sid=current_shop()['id']
+    o=shop_order(oid,sid)
+    if o['status'] not in ('Queued','Awaiting acceptance','Awaiting payment'):
+        flash('Printer assignment can only be changed before printing starts.')
+        return shop(),400
+    raw_pid=(request.form.get('printer_id') or '').strip()
+    if not raw_pid or raw_pid=='auto':
+        db().execute('UPDATE orders SET printer_id=NULL WHERE id=?',(oid,))
+        log_order_audit(oid,'printer_unassigned',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details='Cleared assigned printer (auto-match)')
+        db().commit()
+        flash(f'Order #{oid} returned to automatic compatible printer selection.')
+        return redirect(url_for('shop'))
+    if not raw_pid.isdigit():
+        abort(400)
+    pid=int(raw_pid)
+    p=db().execute('SELECT * FROM printers WHERE id=?',(pid,)).fetchone()
+    if not p: abort(404)
+    if int(p['shop_id'])!=int(sid): abort(403)
+    if not p['is_active']:
+        flash(f'Printer "{p["name"]}" is deactivated.')
+        return shop(),400
+    if p['status']!='available':
+        flash(f'Printer "{p["name"]}" is currently {p["status"]} and unavailable for assignment.')
+        return shop(),400
+    compat_err=printer_compatibility_error(p,o)
+    if compat_err:
+        flash(compat_err)
+        return shop(),400
+    db().execute('UPDATE orders SET printer_id=? WHERE id=?',(pid,oid))
+    log_order_audit(oid,'printer_assigned',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=f'Assigned to {p["name"]} (#{pid})')
+    db().commit()
+    flash(f'Assigned order #{oid} to printer "{p["name"]}".')
+    return redirect(url_for('shop'))
 
 @app.post('/shop/account/password')
 @auth('shop')
@@ -2825,24 +3195,44 @@ def update(oid,action):
         log_order_audit(oid,'cash_payment_settled',old_status=o['status'],new_status=o['status'],old_payment='Unpaid',new_payment='Verified',amount_paise=o['total_paise'],details=f'Tendered ₹{money(received_paise)}, change ₹{money(received_paise-o["total_paise"])}')
         flash(f"Cash payment confirmed. Change due: ₹{money(received_paise-o['total_paise'])}.")
     elif action=='next' and o['payment_method']=='UPI' and o['payment'] in ('Verified','Partially refunded') and o['status'] in STATES[:-2]:
-        if o['status']=='Queued': ensure_print_can_start(oid)
+        chosen_printer=ensure_print_can_start(oid) if o['status']=='Queued' else None
         next_status=STATES[STATES.index(o['status'])+1]
-        cur=db().execute('''UPDATE orders SET status=?,
-            printing_started_at=CASE WHEN ?='Printing' THEN COALESCE(printing_started_at,CURRENT_TIMESTAMP) ELSE printing_started_at END,
-            ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
-            WHERE id=? AND status=? AND payment=?''',(next_status,next_status,next_status,oid,o['status'],o['payment']))
-        if cur.rowcount!=1: db().rollback(); abort(400)
-        log_order_audit(oid,'status_advanced',old_status=o['status'],new_status=next_status,old_payment=o['payment'],new_payment=o['payment'])
+        if next_status=='Printing':
+            cur=db().execute('''UPDATE orders SET status='Printing',
+                printer_id=?,
+                printing_started_at=COALESCE(printing_started_at,CURRENT_TIMESTAMP)
+                WHERE id=? AND status='Queued' AND payment=?''',(chosen_printer['id'],oid,o['payment']))
+            if cur.rowcount!=1: db().rollback(); abort(400)
+            db().execute("UPDATE printers SET status='busy', updated=CURRENT_TIMESTAMP WHERE id=? AND status='available'",(chosen_printer['id'],))
+        else:
+            cur=db().execute('''UPDATE orders SET status=?,
+                ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
+                WHERE id=? AND status=? AND payment=?''',(next_status,next_status,oid,o['status'],o['payment']))
+            if cur.rowcount!=1: db().rollback(); abort(400)
+            finished_pid=row_get(o,'printer_id',None)
+            if finished_pid is not None and not db().execute("SELECT 1 FROM orders WHERE printer_id=? AND status='Printing' AND id<>? LIMIT 1",(int(finished_pid),oid)).fetchone():
+                db().execute("UPDATE printers SET status='available', updated=CURRENT_TIMESTAMP WHERE id=? AND is_active=1 AND status='busy'",(int(finished_pid),))
+        log_order_audit(oid,'status_advanced',old_status=o['status'],new_status=next_status,old_payment=o['payment'],new_payment=o['payment'],details=(f'Printer {chosen_printer["name"]}' if chosen_printer else ''))
     elif action=='next' and o['payment_method']=='Cash' and o['cash_accepted'] and o['status'] in STATES[:-2]:
         if o['payment']!='Unpaid': db().rollback(); abort(400)
-        if o['status']=='Queued': ensure_print_can_start(oid)
+        chosen_printer=ensure_print_can_start(oid) if o['status']=='Queued' else None
         next_status=STATES[STATES.index(o['status'])+1]
-        cur=db().execute('''UPDATE orders SET status=?,
-            printing_started_at=CASE WHEN ?='Printing' THEN COALESCE(printing_started_at,CURRENT_TIMESTAMP) ELSE printing_started_at END,
-            ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
-            WHERE id=? AND status=? AND payment=? AND cash_accepted=1''',(next_status,next_status,next_status,oid,o['status'],o['payment']))
-        if cur.rowcount!=1: db().rollback(); abort(400)
-        log_order_audit(oid,'status_advanced',old_status=o['status'],new_status=next_status,old_payment=o['payment'],new_payment=o['payment'])
+        if next_status=='Printing':
+            cur=db().execute('''UPDATE orders SET status='Printing',
+                printer_id=?,
+                printing_started_at=COALESCE(printing_started_at,CURRENT_TIMESTAMP)
+                WHERE id=? AND status='Queued' AND payment=? AND cash_accepted=1''',(chosen_printer['id'],oid,o['payment']))
+            if cur.rowcount!=1: db().rollback(); abort(400)
+            db().execute("UPDATE printers SET status='busy', updated=CURRENT_TIMESTAMP WHERE id=? AND status='available'",(chosen_printer['id'],))
+        else:
+            cur=db().execute('''UPDATE orders SET status=?,
+                ready_at=CASE WHEN ?='Ready' THEN COALESCE(ready_at,CURRENT_TIMESTAMP) ELSE ready_at END
+                WHERE id=? AND status=? AND payment=? AND cash_accepted=1''',(next_status,next_status,oid,o['status'],o['payment']))
+            if cur.rowcount!=1: db().rollback(); abort(400)
+            finished_pid=row_get(o,'printer_id',None)
+            if finished_pid is not None and not db().execute("SELECT 1 FROM orders WHERE printer_id=? AND status='Printing' AND id<>? LIMIT 1",(int(finished_pid),oid)).fetchone():
+                db().execute("UPDATE printers SET status='available', updated=CURRENT_TIMESTAMP WHERE id=? AND is_active=1 AND status='busy'",(int(finished_pid),))
+        log_order_audit(oid,'status_advanced',old_status=o['status'],new_status=next_status,old_payment=o['payment'],new_payment=o['payment'],details=(f'Printer {chosen_printer["name"]}' if chosen_printer else ''))
     else:
         db().rollback(); abort(400)
     if action=='next':
@@ -2958,6 +3348,30 @@ def admin_dashboard_context():
         (SELECT COALESCE(SUM(CASE WHEN o.payment IN ('Verified','Partially refunded','Refunded') THEN COALESCE(o.payment_amount_paise,o.total_paise)-COALESCE(o.refund_paise,0) ELSE 0 END),0) FROM orders o WHERE COALESCE(o.shop_id,1)=s.id) AS revenue_paise
         FROM shops s LEFT JOIN users u ON u.id=s.owner_id ORDER BY s.id ASC''').fetchall()
     shopkeepers_list=db().execute("SELECT id,name,email,status FROM users WHERE role='shop' AND status<>'deleted' ORDER BY name ASC, id ASC").fetchall()
+    all_printers=db().execute('''SELECT p.*, s.name AS shop_name, COALESCE(s.is_active,1) AS shop_active,
+        (SELECT COUNT(*) FROM orders o WHERE o.printer_id=p.id AND o.status IN ('Queued','Printing')) AS active_jobs,
+        (SELECT COUNT(*) FROM orders o WHERE o.printer_id=p.id) AS total_jobs
+        FROM printers p JOIN shops s ON s.id=p.shop_id
+        ORDER BY p.shop_id ASC, p.is_active DESC, p.id ASC''').fetchall()
+    printer_stats={
+        'total':len(all_printers),
+        'active':sum(1 for p in all_printers if p['is_active']),
+        'available':sum(1 for p in all_printers if p['is_active'] and p['status']=='available'),
+        'busy':sum(1 for p in all_printers if p['is_active'] and p['status']=='busy'),
+        'offline':sum(1 for p in all_printers if p['is_active'] and p['status']=='offline'),
+        'maintenance':sum(1 for p in all_printers if p['is_active'] and p['status']=='maintenance'),
+        'deactivated':sum(1 for p in all_printers if not p['is_active']),
+    }
+    shop_printer_counts={}
+    for s in all_shops:
+        sid_k=int(s['id'])
+        sp=[p for p in all_printers if int(p['shop_id'])==sid_k]
+        shop_printer_counts[sid_k]={
+            'total':len(sp),
+            'active':sum(1 for p in sp if p['is_active']),
+            'available':sum(1 for p in sp if p['is_active'] and p['status']=='available'),
+            'busy':sum(1 for p in sp if p['is_active'] and p['status']=='busy'),
+        }
     audit_logs=db().execute('''SELECT l.*, tu.name AS target_name, tu.email AS target_email, au.name AS actor_name, au.email AS actor_email
         FROM account_audit_logs l
         LEFT JOIN users tu ON tu.id=l.target_user_id
@@ -2974,6 +3388,9 @@ def admin_dashboard_context():
         platform_analytics=platform_analytics,
         order_summary=order_row,
         all_shops=all_shops,
+        all_printers=all_printers,
+        printer_stats=printer_stats,
+        shop_printer_counts=shop_printer_counts,
         shopkeepers_list=shopkeepers_list,
         audit_logs=audit_logs,
         filters={'q':q,'role':role_filter,'status':status_filter},
@@ -3079,13 +3496,19 @@ def admin_reset_user_password(uid):
 def admin_create_shop():
     name=clean_profile_text(request.form.get('name',''),120)
     location=clean_profile_text(request.form.get('location',''),200)
+    address=clean_profile_text(request.form.get('address',''),300)
     contact_phone=clean_profile_text(request.form.get('contact_phone',''),30)
     contact_email=(request.form.get('contact_email','') or '').strip().lower()
     owner_raw=(request.form.get('owner_id') or '').strip()
     valid_email=(contact_email=='') or (len(contact_email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',contact_email) is not None)
-    if not name or location is None or contact_phone is None or not valid_email:
+    try:
+        lat,lng=parse_coordinates(request.form.get('latitude',''),request.form.get('longitude',''))
+    except ValueError as exc:
+        flash(str(exc))
+        return admin_platform(),400
+    if not name or location is None or address is None or contact_phone is None or not valid_email:
         flash('Enter a valid shop name and contact details.')
-        return redirect(url_for('admin_platform'))
+        return admin_platform(),400
     owner_id=None
     if owner_raw:
         if not owner_raw.isdigit(): abort(400)
@@ -3095,7 +3518,7 @@ def admin_create_shop():
     db().execute('BEGIN IMMEDIATE')
     if owner_id is not None:
         db().execute('UPDATE shops SET owner_id=NULL WHERE owner_id=?',(owner_id,))
-    cur=db().execute('INSERT INTO shops(owner_id,name,contact_phone,contact_email,location,upi_id,is_active) VALUES(?,?,?,?,?,?,1)',(owner_id,name,contact_phone,contact_email,location,UPI))
+    cur=db().execute('INSERT INTO shops(owner_id,name,contact_phone,contact_email,location,upi_id,is_active,address,latitude,longitude) VALUES(?,?,?,?,?,?,1,?,?,?)',(owner_id,name,contact_phone,contact_email,location,UPI,address,lat,lng))
     seed_shop_settings(cur.lastrowid)
     log_shop_audit(cur.lastrowid,'shop_created_by_admin',f'{name}'+(f' (owner #{owner_id})' if owner_id else ''))
     log_account_audit(owner_id,'shop_created',f'Shop #{cur.lastrowid}: {name}')

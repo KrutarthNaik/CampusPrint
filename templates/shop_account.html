@@ -10,7 +10,7 @@
 </div>
 
 <section class="metrics">
-  <div class="panel">Assigned shop<strong>{{ shop_info.name }}</strong><span class="muted">Shop #{{ shop_info.id }} · Hours {{ shop_hours.open_time }}–{{ shop_hours.close_time }}{% if shop_hours.temporarily_closed %} (Temporarily closed){% endif %}</span></div>
+  <div class="panel">Assigned shop<strong>{{ shop_info.name }}</strong><span class="muted">Shop #{{ shop_info.id }} · Hours {{ shop_hours.open_time }}–{{ shop_hours.close_time }}{% if shop_hours.temporarily_closed %} (Temporarily closed){% endif %} · {{ printers_overview.counts.available }}/{{ printers_overview.counts.active }} printers available</span></div>
   <div class="panel">Confirmed net revenue<strong>₹{{ money(analytics.net_revenue_paise) }}</strong><span class="muted">UPI: ₹{{ money(analytics.upi_revenue_paise) }} · Cash: ₹{{ money(analytics.cash_revenue_paise) }}</span></div>
   <div class="panel">Orders &amp; pages<strong>{{ analytics.total_orders }} orders</strong><span class="muted">{{ analytics.printed_pages }} printed pages · {{ analytics.paper_saved_sheets }} sheets saved</span></div>
 </section>
@@ -18,8 +18,8 @@
 <div class="layout">
   <section class="panel">
     <h2>Shop business profile &amp; contact</h2>
-    <p class="muted">Students see your shop name, campus location, opening hours, and configured UPI ID when selecting this print shop. Edit pricing and printer hours on the <a href="{{ url_for('shop') }}">Shop dashboard</a>.</p>
-    <form method="post" action="{{ url_for('shop_update_business_profile') }}">
+    <p class="muted">Students see your shop name, address, campus location, opening hours, and configured UPI ID when selecting this print shop. Edit pricing and printers on the <a href="{{ url_for('shop') }}">Shop dashboard</a>.</p>
+    <form method="post" action="{{ url_for('shop_update_business_profile') }}" data-location-picker data-default-lat="{{ shop_info.latitude if shop_info.latitude is not none else '19.0760' }}" data-default-lng="{{ shop_info.longitude if shop_info.longitude is not none else '72.8777' }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>Shop name<input name="shop_name" maxlength="120" value="{{ shop_info.name }}" required></label>
       <div class="settings-grid">
@@ -27,6 +27,23 @@
         <label>Contact email<input type="email" name="contact_email" maxlength="254" value="{{ shop_info.contact_email }}" placeholder="e.g. northprint@campus.edu"></label>
       </div>
       <label>Campus location / counter<input name="location" maxlength="200" value="{{ shop_info.location }}" placeholder="e.g. Academic Block B, Ground Floor"></label>
+      <label>Full address<input name="address" maxlength="300" value="{{ shop_info.address or '' }}" placeholder="e.g. Room 104, Innovation Wing, Main Campus Road"></label>
+      <div class="settings-grid">
+        <label>Latitude (-90 to 90)<input type="number" step="0.000001" min="-90" max="90" name="latitude" value="{{ shop_info.latitude if shop_info.latitude is not none else '' }}" placeholder="e.g. 19.076000"></label>
+        <label>Longitude (-180 to 180)<input type="number" step="0.000001" min="-180" max="180" name="longitude" value="{{ shop_info.longitude if shop_info.longitude is not none else '' }}" placeholder="e.g. 72.877700"></label>
+      </div>
+      <div class="location-map">
+        <div class="split">
+          <span class="muted" data-location-readout>No coordinates pinned yet.</span>
+          <div class="nav">
+            <button type="button" class="secondary" data-toggle-zoom>Switch to Global view</button>
+            <button type="button" class="secondary" data-geolocate>Use current location</button>
+            <button type="button" class="secondary" data-clear-coords>Clear coordinates</button>
+            <a class="button secondary" data-osm-link href="#" target="_blank" rel="noopener" hidden>Open in OpenStreetMap</a>
+          </div>
+        </div>
+        <div data-location-canvas></div>
+      </div>
       <label>Shop UPI ID (optional manual UPI fallback)<input name="upi_id" maxlength="100" value="{{ shop_info.upi_id }}" placeholder="e.g. campusprint@upi"></label>
       <button type="submit">Save shop details</button>
     </form>
@@ -81,3 +98,4 @@
   {% endif %}
 </section>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='location_picker.js') }}" defer></script>{% endblock %}

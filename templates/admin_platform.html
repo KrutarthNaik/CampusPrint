@@ -26,19 +26,24 @@
       <label>Shop name<input name="name" maxlength="120" required></label>
       <div class="settings-grid">
         <label>Campus location<input name="location" maxlength="200" placeholder="e.g. Science Block C"></label>
-        <label>Contact phone<input name="contact_phone" maxlength="30"></label>
+        <label>Full address<input name="address" maxlength="300" placeholder="e.g. Room 12, Science Block"></label>
       </div>
       <div class="settings-grid">
-        <label>Contact email<input type="email" name="contact_email" maxlength="254"></label>
-        <label>Assign shopkeeper (optional)
-          <select name="owner_id">
-            <option value="">Unassigned</option>
-            {% for sk in shopkeepers_list %}
-              <option value="{{ sk.id }}">{{ sk.name }} ({{ sk.email }})</option>
-            {% endfor %}
-          </select>
-        </label>
+        <label>Latitude (optional)<input type="number" step="0.000001" min="-90" max="90" name="latitude" placeholder="19.076000"></label>
+        <label>Longitude (optional)<input type="number" step="0.000001" min="-180" max="180" name="longitude" placeholder="72.877700"></label>
       </div>
+      <div class="settings-grid">
+        <label>Contact phone<input name="contact_phone" maxlength="30"></label>
+        <label>Contact email<input type="email" name="contact_email" maxlength="254"></label>
+      </div>
+      <label>Assign shopkeeper (optional)
+        <select name="owner_id">
+          <option value="">Unassigned</option>
+          {% for sk in shopkeepers_list %}
+            <option value="{{ sk.id }}">{{ sk.name }} ({{ sk.email }})</option>
+          {% endfor %}
+        </select>
+      </label>
       <button type="submit">Create shop</button>
     </form>
   </section>
@@ -72,9 +77,9 @@
       {% for s in all_shops %}
         <tr>
           <td>#{{ s.id }}</td>
-          <td><strong>{{ s.name }}</strong><br><span class="muted">{{ s.location or 'No location set' }}</span></td>
+          <td><strong>{{ s.name }}</strong><br><span class="muted">{{ s.location or 'No campus counter' }}</span>{% if s.address %}<br><span class="muted">{{ s.address }}</span>{% endif %}{% if s.latitude is not none and s.longitude is not none %}<br><span class="muted">{{ s.latitude }}, {{ s.longitude }} (<a href="https://www.openstreetmap.org/?mlat={{ s.latitude }}&amp;mlon={{ s.longitude }}#map=17/{{ s.latitude }}/{{ s.longitude }}" target="_blank" rel="noopener">Map</a>)</span>{% endif %}</td>
           <td>{% if s.owner_name %}{{ s.owner_name }}<br><span class="muted">{{ s.owner_email }} ({{ s.owner_status }})</span>{% else %}<span class="muted">Unassigned</span>{% endif %}</td>
-          <td>{{ s.order_count or 0 }} orders<br><span class="muted">₹{{ money(s.revenue_paise or 0) }} net</span></td>
+          <td>{{ s.order_count or 0 }} orders<br><span class="muted">₹{{ money(s.revenue_paise or 0) }} net</span>{% if shop_printer_counts is defined and s.id in shop_printer_counts %}<br><span class="muted">Printers: {{ shop_printer_counts[s.id].available }}/{{ shop_printer_counts[s.id].active }} ready ({{ shop_printer_counts[s.id].total }} total)</span>{% endif %}</td>
           <td>
             <form method="post" action="{{ url_for('admin_assign_shopkeeper', sid=s.id) }}">
               <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -92,6 +97,29 @@
             </form>
           </td>
         </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Registered printers &amp; availability monitor</h2>
+  <p class="muted">Platform printers: {{ printer_stats.available if printer_stats is defined else 0 }} available · {{ printer_stats.busy if printer_stats is defined else 0 }} busy · {{ printer_stats.offline if printer_stats is defined else 0 }} offline · {{ printer_stats.maintenance if printer_stats is defined else 0 }} maintenance · {{ printer_stats.deactivated if printer_stats is defined else 0 }} deactivated.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Shop &amp; Printer</th><th>Capabilities &amp; Speed</th><th>Availability</th><th>Assigned Workload</th></tr></thead>
+      <tbody>
+      {% for p in all_printers %}
+        <tr>
+          <td>#{{ p.id }}</td>
+          <td><strong>{{ p.name }}</strong><br><span class="muted">{{ p.shop_name }}{% if not p.shop_active %} (Shop inactive){% endif %}</span></td>
+          <td>{% if p.supports_bw %}B&amp;W{% endif %}{% if p.supports_bw and p.supports_color %} + {% endif %}{% if p.supports_color %}Color{% endif %} · {% if p.supports_a4 %}A4{% endif %}{% if p.supports_a4 and p.supports_a3 %}/{% endif %}{% if p.supports_a3 %}A3{% endif %} · {{ 'Duplex' if p.supports_duplex else 'Simplex' }}<br><span class="muted">{{ p.bw_ppm }} B&amp;W / {{ p.color_ppm }} Color ppm</span></td>
+          <td><span class="tag">{{ p.status|upper }}{% if not p.is_active %} · DEACTIVATED{% endif %}</span>{% if p.status_note %}<br><span class="muted">{{ p.status_note }}</span>{% endif %}</td>
+          <td>{{ p.active_jobs or 0 }} active · {{ p.total_jobs or 0 }} total</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="muted">No printers registered yet.</td></tr>
       {% endfor %}
       </tbody>
     </table>
@@ -219,6 +247,29 @@
         </tr>
       {% else %}
         <tr><td colspan="5" class="muted">No orders match the current filters.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Registered printers &amp; availability monitor</h2>
+  <p class="muted">Platform printers: {{ printer_stats.available if printer_stats is defined else 0 }} available · {{ printer_stats.busy if printer_stats is defined else 0 }} busy · {{ printer_stats.offline if printer_stats is defined else 0 }} offline · {{ printer_stats.maintenance if printer_stats is defined else 0 }} maintenance · {{ printer_stats.deactivated if printer_stats is defined else 0 }} deactivated.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Shop &amp; Printer</th><th>Capabilities &amp; Speed</th><th>Availability</th><th>Assigned Workload</th></tr></thead>
+      <tbody>
+      {% for p in all_printers %}
+        <tr>
+          <td>#{{ p.id }}</td>
+          <td><strong>{{ p.name }}</strong><br><span class="muted">{{ p.shop_name }}{% if not p.shop_active %} (Shop inactive){% endif %}</span></td>
+          <td>{% if p.supports_bw %}B&amp;W{% endif %}{% if p.supports_bw and p.supports_color %} + {% endif %}{% if p.supports_color %}Color{% endif %} · {% if p.supports_a4 %}A4{% endif %}{% if p.supports_a4 and p.supports_a3 %}/{% endif %}{% if p.supports_a3 %}A3{% endif %} · {{ 'Duplex' if p.supports_duplex else 'Simplex' }}<br><span class="muted">{{ p.bw_ppm }} B&amp;W / {{ p.color_ppm }} Color ppm</span></td>
+          <td><span class="tag">{{ p.status|upper }}{% if not p.is_active %} · DEACTIVATED{% endif %}</span>{% if p.status_note %}<br><span class="muted">{{ p.status_note }}</span>{% endif %}</td>
+          <td>{{ p.active_jobs or 0 }} active · {{ p.total_jobs or 0 }} total</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="muted">No printers registered yet.</td></tr>
       {% endfor %}
       </tbody>
     </table>

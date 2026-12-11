@@ -3123,6 +3123,209 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertEqual(plat.status_code, 200)
             self.assertIn(b"6.00", plat.data)
 
+    def test_multi_printer_migrations_capabilities_workload_and_safe_deactivation(self):
+        # Verify legacy database missing printers/printer_id/shop coords migrates safely
+        legacy_root = self.root / "legacy_printers"
+        legacy_root.mkdir()
+        conn = sqlite3.connect(legacy_root / "campus.db")
+        conn.executescript("""
+            CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student');
+            CREATE TABLE shops(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER UNIQUE REFERENCES users(id),name TEXT NOT NULL,contact_phone TEXT NOT NULL DEFAULT '',contact_email TEXT NOT NULL DEFAULT '',location TEXT NOT NULL DEFAULT '',upi_id TEXT NOT NULL DEFAULT '',is_active INTEGER NOT NULL DEFAULT 1,created TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),shop_id INTEGER REFERENCES shops(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO users(name,email,password,role) VALUES('Legacy Shop','lshop@example.test','h','shop'),('Legacy Stu','lstu@example.test','h','student');
+            INSERT INTO shops(owner_id,name,location) VALUES(1,'Legacy Shop','Old Wing');
+            INSERT INTO orders(user_id,shop_id,filename,stored,pages,copies,mode,binding,total,payment,status) VALUES(2,1,'hist.pdf','hist.pdf',10,1,'bw','none',20,'Verified','Collected');
+        """)
+        conn.commit()
+        conn.close()
+        with patch.object(campusprint, "ROOT", legacy_root), campusprint.app.app_context():
+            campusprint.init()
+            db = campusprint.db()
+            shop_cols = {r["name"] for r in db.execute("PRAGMA table_info(shops)")}
+            self.assertTrue({"address", "latitude", "longitude"}.issubset(shop_cols))
+            ord_cols = {r["name"] for r in db.execute("PRAGMA table_info(orders)")}
+            self.assertIn("printer_id", ord_cols)
+            seeded_printer = db.execute("SELECT * FROM printers WHERE shop_id=1").fetchone()
+            self.assertIsNotNone(seeded_printer)
+            self.assertEqual(seeded_printer["name"], "Primary Printer")
+            preserved = db.execute("SELECT filename, total, status FROM orders WHERE id=1").fetchone()
+            self.assertEqual(tuple(preserved), ("hist.pdf", 20, "Collected"))
+
+        # Multi-printer creation, capability checks, workload, parallel printing, and safe deactivation
+        self.login("shop@example.test", "shop-password")
+        add_bw = self.post(
+            "/shop/printers",
+            name="Fast BW Laser",
+            supports_bw="1",
+            supports_a4="1",
+            bw_ppm="60",
+            color_ppm="10",
+            status="available",
+            status_note="Tray 1 loaded",
+        )
+        self.assertEqual(add_bw.status_code, 200)
+        self.assertIn(b"Fast BW Laser", add_bw.data)
+
+        add_color = self.post(
+            "/shop/printers",
+            name="A3 Color Duplex Pro",
+            supports_color="1",
+            supports_a4="1",
+            supports_a3="1",
+            supports_duplex="1",
+            bw_ppm="25",
+            color_ppm="20",
+            status="available",
+        )
+        self.assertEqual(add_color.status_code, 200)
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            bw_pid = db.execute("SELECT id FROM printers WHERE name='Fast BW Laser'").fetchone()["id"]
+            color_pid = db.execute("SELECT id FROM printers WHERE name='A3 Color Duplex Pro'").fetchone()["id"]
+            primary_pid = db.execute("SELECT id FROM printers WHERE name='Primary Printer'").fetchone()["id"]
+
+        # Take Primary Printer offline for maintenance so specialized assignments are unambiguous
+        self.assertEqual(self.post(f"/shop/printers/{primary_pid}/status", status="maintenance", status_note="Cleaning").status_code, 200)
+
+        # Student creates a Color+A3+Double-sided order and a B&W+A4+Single-sided order
+        self.login("other@example.test", "other-password")
+        self.create_order(mode="color", paper_size="A3", sidedness="double", copies="2", payment_method="Cash")
+        self.create_order(mode="bw", paper_size="A4", sidedness="single", copies="1", payment_method="Cash")
+        with campusprint.app.app_context():
+            oids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id").fetchall()]
+        color_oid, bw_oid = oids
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{color_oid}/accept-cash")
+        self.post(f"/shop/{bw_oid}/accept-cash")
+
+        # Capability mismatch: Color/A3/Double order cannot be assigned to BW-only A4 single-sided printer
+        bad_assign = self.post(f"/shop/{color_oid}/assign-printer", printer_id=str(bw_pid))
+        self.assertEqual(bad_assign.status_code, 400)
+        self.assertIn(b"does not support color printing", bad_assign.data)
+
+        # Unavailable printer mismatch: maintenance printer cannot be assigned
+        maint_assign = self.post(f"/shop/{bw_oid}/assign-printer", printer_id=str(primary_pid))
+        self.assertEqual(maint_assign.status_code, 400)
+        self.assertIn(b"currently maintenance", maint_assign.data)
+
+        # Valid assignments + workload calculation + parallel printing on two compatible available printers
+        self.assertEqual(self.post(f"/shop/{color_oid}/assign-printer", printer_id=str(color_pid)).status_code, 200)
+        self.assertEqual(self.post(f"/shop/{bw_oid}/assign-printer", printer_id=str(bw_pid)).status_code, 200)
+        shop_page = self.client.get("/shop")
+        self.assertIn(b"Workload:", shop_page.data)
+        self.assertIn(b"1 assigned job(s)", shop_page.data)
+
+        self.assertEqual(self.post(f"/shop/{color_oid}/next").status_code, 200)  # Printing on A3 Color Duplex Pro
+        self.assertEqual(self.post(f"/shop/{bw_oid}/next").status_code, 200)     # Concurrently printing on Fast BW Laser
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            self.assertEqual(db.execute("SELECT status FROM printers WHERE id=?", (color_pid,)).fetchone()["status"], "busy")
+            self.assertEqual(db.execute("SELECT status FROM printers WHERE id=?", (bw_pid,)).fetchone()["status"], "busy")
+
+        # Cannot deactivate or put printer offline mid-Printing
+        self.assertEqual(self.post(f"/shop/printers/{bw_pid}/deactivate", action="deactivate").status_code, 400)
+        self.assertEqual(self.post(f"/shop/printers/{bw_pid}/status", status="offline").status_code, 400)
+
+        # Finish printing -> Ready (printer returns to available; historical order keeps printer_id)
+        self.assertEqual(self.post(f"/shop/{bw_oid}/next").status_code, 200)
+        self.assertEqual(self.post(f"/shop/{color_oid}/next").status_code, 200)
+
+        # Queue another B&W job assigned to Fast BW Laser, then safely deactivate Fast BW Laser
+        self.login("other@example.test", "other-password")
+        self.create_order(mode="bw", paper_size="A4", sidedness="single", copies="1", payment_method="Cash")
+        with campusprint.app.app_context():
+            queued_bw_oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{queued_bw_oid}/accept-cash")
+        self.assertEqual(self.post(f"/shop/{queued_bw_oid}/assign-printer", printer_id=str(bw_pid)).status_code, 200)
+
+        deact = self.post(f"/shop/printers/{bw_pid}/deactivate", action="deactivate")
+        self.assertEqual(deact.status_code, 200)
+        self.assertIn(b"Historical orders remain preserved", deact.data)
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            p_after = db.execute("SELECT is_active, status FROM printers WHERE id=?", (bw_pid,)).fetchone()
+            self.assertEqual(tuple(p_after), (0, "offline"))
+            # Completed/ready historical order retains printer_id; unstarted queued order is safely unassigned
+            self.assertEqual(db.execute("SELECT printer_id FROM orders WHERE id=?", (bw_oid,)).fetchone()["printer_id"], bw_pid)
+            self.assertIsNone(db.execute("SELECT printer_id FROM orders WHERE id=?", (queued_bw_oid,)).fetchone()["printer_id"])
+
+    def test_shop_location_coordinates_cross_shop_printer_isolation_and_admin_monitoring(self):
+        with campusprint.app.app_context():
+            db = campusprint.db()
+            db.execute("INSERT INTO users(name,email,password,role,status) VALUES(?,?,?,?,?)", ("Admin", "admin.mp@example.test", generate_password_hash("AdminMpPass123!"), "admin", "active"))
+            db.execute("INSERT INTO users(name,email,password,role,status) VALUES(?,?,?,?,?)", ("Shop Two", "shop2@example.test", generate_password_hash("shop2-password-1"), "shop", "active"))
+            db.commit()
+
+        # Shopkeeper 1 updates shop location, full address, coordinates, hours, and rates
+        self.login("shop@example.test", "shop-password")
+        bad_lat = self.post("/shop/account/shop-profile", next="shop", shop_name="Central Hub", location="Block A", address="Room 101", latitude="95.5", longitude="72.8")
+        self.assertEqual(bad_lat.status_code, 400)
+        bad_pair = self.post("/shop/account/shop-profile", next="shop", shop_name="Central Hub", location="Block A", address="Room 101", latitude="19.076", longitude="")
+        self.assertEqual(bad_pair.status_code, 400)
+
+        ok_loc = self.post(
+            "/shop/account/shop-profile",
+            next="shop",
+            shop_name="Central Print Hub",
+            location="Innovation Block Ground Floor",
+            address="Room 104, Campus East Road",
+            latitude="19.076123",
+            longitude="72.877456",
+        )
+        self.assertEqual(ok_loc.status_code, 200)
+        self.assertIn(b"Room 104, Campus East Road", ok_loc.data)
+        self.assertIn(b"19.076123", ok_loc.data)
+
+        with campusprint.app.app_context():
+            shop1_pid = campusprint.db().execute(
+                "SELECT id FROM printers WHERE shop_id=(SELECT id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='shop@example.test')) LIMIT 1"
+            ).fetchone()["id"]
+
+        # Student sees shop address and map link on print desk
+        self.login("other@example.test", "other-password")
+        stu_page = self.client.get("/student")
+        self.assertIn(b"Room 104, Campus East Road", stu_page.data)
+        self.assertIn(b"View shop location", stu_page.data)
+        self.assertEqual(self.post("/shop/printers", name="Unauthorized").status_code, 403)
+        self.assertEqual(self.client.get("/admin/platform").status_code, 403)
+
+        # Shopkeeper 2 cannot modify, update status, deactivate, or delete Shopkeeper 1's printers
+        self.login("shop2@example.test", "shop2-password-1")
+        self.assertEqual(self.post(f"/shop/printers/{shop1_pid}/update", name="Hijacked", supports_bw="1", supports_a4="1", bw_ppm="20", color_ppm="10", status="available").status_code, 403)
+        self.assertEqual(self.post(f"/shop/printers/{shop1_pid}/status", status="offline").status_code, 403)
+        self.assertEqual(self.post(f"/shop/printers/{shop1_pid}/deactivate", action="deactivate").status_code, 403)
+
+        # Admin monitors shops, locations, printer availability, and can create a shop with location + toggle activation
+        self.login("admin.mp@example.test", "AdminMpPass123!")
+        adm_dash = self.client.get("/admin")
+        self.assertEqual(adm_dash.status_code, 200)
+        self.assertIn(b"Printers:", adm_dash.data)
+
+        plat = self.client.get("/admin/platform")
+        self.assertEqual(plat.status_code, 200)
+        self.assertIn(b"Registered printers &amp; availability monitor", plat.data)
+        self.assertIn(b"Room 104, Campus East Road", plat.data)
+
+        created_shop = self.post(
+            "/admin/shops",
+            name="South Library Print",
+            location="Library Annex",
+            address="Building 3, Floor 2",
+            latitude="19.080100",
+            longitude="72.880200",
+        )
+        self.assertEqual(created_shop.status_code, 200)
+        self.assertIn(b"Building 3, Floor 2", created_shop.data)
+        with campusprint.app.app_context():
+            new_sid = campusprint.db().execute("SELECT id FROM shops WHERE name='South Library Print'").fetchone()["id"]
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM printers WHERE shop_id=?", (new_sid,)).fetchone()[0], 1)
+
+        toggled = self.post(f"/admin/shops/{new_sid}/toggle")
+        self.assertEqual(toggled.status_code, 200)
+        self.assertIn(b"deactivated", toggled.data)
+
 
 if __name__ == "__main__":
     unittest.main()

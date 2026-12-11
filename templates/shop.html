@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
 <p class="eyebrow">SHOP OPERATIONS · SHOP #{{ shop_info.id }}</p><h1>Print queue</h1>
-<p class="muted"><strong>{{ shop_info.name }}</strong>{% if shop_info.location %} · {{ shop_info.location }}{% endif %}{% if shop_info.contact_phone %} · {{ shop_info.contact_phone }}{% endif %}{% if shop_info.contact_email %} · {{ shop_info.contact_email }}{% endif %}</p>
+<p class="muted"><strong>{{ shop_info.name }}</strong>{% if shop_info.location %} · {{ shop_info.location }}{% endif %}{% if shop_info.address %} · {{ shop_info.address }}{% endif %}{% if shop_info.latitude is not none and shop_info.longitude is not none %} (<a href="https://www.openstreetmap.org/?mlat={{ shop_info.latitude }}&amp;mlon={{ shop_info.longitude }}#map=17/{{ shop_info.latitude }}/{{ shop_info.longitude }}" target="_blank" rel="noopener">{{ shop_info.latitude }}, {{ shop_info.longitude }}</a>){% endif %}{% if shop_info.contact_phone %} · {{ shop_info.contact_phone }}{% endif %}{% if shop_info.contact_email %} · {{ shop_info.contact_email }}{% endif %}</p>
 <div class="nav">
   <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter pickup code</a>
   <a class="button secondary" href="{{ url_for('shop_account') }}">Shop &amp; account settings</a>
@@ -116,6 +116,144 @@
   </section>
 </div>
 
+<section class="panel config-grid" id="shop-location">
+  <h2>Shop location, address &amp; map coordinates</h2>
+  <p class="muted">Configure your counter/campus address and pin latitude/longitude using the interactive map or direct coordinate fields.</p>
+  <form method="post" action="{{ url_for('shop_update_business_profile') }}" data-location-picker data-default-lat="{{ shop_info.latitude if shop_info.latitude is not none else '19.0760' }}" data-default-lng="{{ shop_info.longitude if shop_info.longitude is not none else '72.8777' }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="next" value="shop">
+    <div class="settings-grid">
+      <label>Shop name<input name="shop_name" maxlength="120" value="{{ shop_info.name }}" required></label>
+      <label>Campus counter / building<input name="location" maxlength="200" value="{{ shop_info.location }}" placeholder="e.g. Academic Block B, Ground Floor"></label>
+    </div>
+    <label>Full shop address<input name="address" maxlength="300" value="{{ shop_info.address or '' }}" placeholder="e.g. Room 104, Innovation Wing, Main Campus Road"></label>
+    <div class="settings-grid">
+      <label>Latitude (-90 to 90)<input type="number" step="0.000001" min="-90" max="90" name="latitude" value="{{ shop_info.latitude if shop_info.latitude is not none else '' }}" placeholder="e.g. 19.076000"></label>
+      <label>Longitude (-180 to 180)<input type="number" step="0.000001" min="-180" max="180" name="longitude" value="{{ shop_info.longitude if shop_info.longitude is not none else '' }}" placeholder="e.g. 72.877700"></label>
+    </div>
+    <div class="location-map">
+      <div class="split">
+        <span class="muted" data-location-readout>No coordinates pinned yet.</span>
+        <div class="nav">
+          <button type="button" class="secondary" data-toggle-zoom>Switch to Global view</button>
+          <button type="button" class="secondary" data-geolocate>Use current location</button>
+          <button type="button" class="secondary" data-clear-coords>Clear coordinates</button>
+          <a class="button secondary" data-osm-link href="#" target="_blank" rel="noopener" hidden>Open in OpenStreetMap</a>
+        </div>
+      </div>
+      <div data-location-canvas></div>
+    </div>
+    <button type="submit">Save shop location &amp; address</button>
+  </form>
+</section>
+
+<section class="panel config-grid" id="printers-panel">
+  <div class="split">
+    <div>
+      <h2>Printers &amp; queue workload</h2>
+      <p class="muted">Active printers: {{ printers_overview.counts.active }} ({{ printers_overview.counts.available }} available · {{ printers_overview.counts.busy }} busy · {{ printers_overview.counts.offline }} offline · {{ printers_overview.counts.maintenance }} maintenance{% if printers_overview.counts.deactivated %} · {{ printers_overview.counts.deactivated }} deactivated{% endif %})</p>
+    </div>
+  </div>
+  <div class="layout" style="margin-top:14px">
+    <div>
+      {% for p in printers_list %}
+        <article class="printer-card" id="printer-{{ p.id }}">
+          <div class="split">
+            <strong>#{{ p.id }} · {{ p.name }}</strong>
+            <span class="tag">{{ p.status|upper }}{% if not p.is_active %} · DEACTIVATED{% endif %}</span>
+          </div>
+          <p class="muted">Capabilities: {% if p.supports_bw %}B&amp;W{% endif %}{% if p.supports_bw and p.supports_color %} + {% endif %}{% if p.supports_color %}Color{% endif %} · {% if p.supports_a4 %}A4{% endif %}{% if p.supports_a4 and p.supports_a3 %}/{% endif %}{% if p.supports_a3 %}A3{% endif %} · {{ 'Duplex supported' if p.supports_duplex else 'Single-sided only' }} · Speed: {{ p.bw_ppm }} B&amp;W / {{ p.color_ppm }} Color ppm</p>
+          {% if p.status_note %}<p class="muted">Status note: {{ p.status_note }}</p>{% endif %}
+          <p><strong>Workload:</strong> {{ p.assigned_count }} assigned job(s) · {{ p.assigned_pages }} printed pages · ~{{ p.estimated_minutes }} min estimated{% if p.historical_orders_count %} · {{ p.historical_orders_count }} total historical job(s){% endif %}</p>
+          {% if p.assigned_orders %}
+            <ul>
+              {% for ao in p.assigned_orders %}
+                <li>#{{ ao.id }} · {{ ao.filename }} ({{ ao.status }} · {{ (ao.selected_pages or ao.pages) * ao.copies }} printed pages · {{ ao.mode|upper }}/{{ ao.paper_size }})</li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+          {% if p.is_active %}
+          <form method="post" action="{{ url_for('shop_update_printer_status', pid=p.id) }}" class="settings-grid">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <label>Quick status
+              <select name="status">
+                {% for st in printer_statuses %}
+                  <option value="{{ st }}" {{ 'selected' if p.status==st }}>{{ st|capitalize }}</option>
+                {% endfor %}
+              </select>
+            </label>
+            <label>Status note<input name="status_note" maxlength="160" value="{{ p.status_note }}" placeholder="Optional note"></label>
+            <div><button class="secondary" type="submit">Update status</button></div>
+          </form>
+          {% endif %}
+          <div class="nav">
+            <details class="refund-box">
+              <summary>Edit printer settings</summary>
+              <form method="post" action="{{ url_for('shop_update_printer', pid=p.id) }}">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <label>Printer name<input name="name" maxlength="100" value="{{ p.name }}" required></label>
+                <div class="cap-row">
+                  <label class="inline-check"><input type="checkbox" name="supports_bw" value="1" {{ 'checked' if p.supports_bw }}><span>B&amp;W</span></label>
+                  <label class="inline-check"><input type="checkbox" name="supports_color" value="1" {{ 'checked' if p.supports_color }}><span>Color</span></label>
+                  <label class="inline-check"><input type="checkbox" name="supports_a4" value="1" {{ 'checked' if p.supports_a4 }}><span>A4</span></label>
+                  <label class="inline-check"><input type="checkbox" name="supports_a3" value="1" {{ 'checked' if p.supports_a3 }}><span>A3</span></label>
+                  <label class="inline-check"><input type="checkbox" name="supports_duplex" value="1" {{ 'checked' if p.supports_duplex }}><span>Duplex</span></label>
+                </div>
+                <div class="settings-grid">
+                  <label>B&amp;W speed (ppm)<input type="number" name="bw_ppm" min="1" max="200" value="{{ p.bw_ppm }}" required></label>
+                  <label>Color speed (ppm)<input type="number" name="color_ppm" min="1" max="200" value="{{ p.color_ppm }}" required></label>
+                  <label>Status
+                    <select name="status">
+                      {% for st in printer_statuses %}
+                        <option value="{{ st }}" {{ 'selected' if p.status==st }}>{{ st|capitalize }}</option>
+                      {% endfor %}
+                    </select>
+                  </label>
+                  <label>Status note<input name="status_note" maxlength="160" value="{{ p.status_note }}"></label>
+                </div>
+                <button type="submit">Save printer</button>
+              </form>
+            </details>
+            <form method="post" action="{{ url_for('shop_toggle_printer', pid=p.id) }}"{% if p.is_active %} data-confirm="Deactivate printer {{ p.name }}? Historical orders remain preserved and queued jobs will return to auto-assignment."{% endif %}>
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="action" value="{{ 'deactivate' if p.is_active else 'activate' }}">
+              <button class="secondary" type="submit">{{ 'Deactivate printer' if p.is_active else 'Reactivate printer' }}</button>
+            </form>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+    <section class="panel" style="box-shadow:none">
+      <h3>Add printer</h3>
+      <form method="post" action="{{ url_for('shop_add_printer') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>Printer name<input name="name" maxlength="100" required placeholder="e.g. HP LaserJet Pro A4 #2"></label>
+        <div class="cap-row">
+          <label class="inline-check"><input type="checkbox" name="supports_bw" value="1" checked><span>B&amp;W</span></label>
+          <label class="inline-check"><input type="checkbox" name="supports_color" value="1" checked><span>Color</span></label>
+          <label class="inline-check"><input type="checkbox" name="supports_a4" value="1" checked><span>A4</span></label>
+          <label class="inline-check"><input type="checkbox" name="supports_a3" value="1"><span>A3</span></label>
+          <label class="inline-check"><input type="checkbox" name="supports_duplex" value="1" checked><span>Duplex</span></label>
+        </div>
+        <div class="settings-grid">
+          <label>B&amp;W speed (ppm)<input type="number" name="bw_ppm" min="1" max="200" value="35" required></label>
+          <label>Color speed (ppm)<input type="number" name="color_ppm" min="1" max="200" value="15" required></label>
+          <label>Initial status
+            <select name="status">
+              <option value="available">Available</option>
+              <option value="busy">Busy</option>
+              <option value="offline">Offline</option>
+              <option value="maintenance">Maintenance</option>
+            </select>
+          </label>
+          <label>Status note<input name="status_note" maxlength="160" placeholder="Optional note"></label>
+        </div>
+        <button type="submit">Add printer</button>
+      </form>
+    </section>
+  </div>
+</section>
+
 <section class="panel config-grid">
   <h2>Document privacy &amp; PDF retention</h2>
   <form method="post" action="{{ url_for('configure_retention') }}" class="settings-grid">
@@ -181,7 +319,7 @@
                 </td>
                 <td>{{ o.copies }} copies<br>{{ o.mode }} / {{ o.paper_size }} / {{ o.sidedness }} / {{ o.binding }}<br>₹{{ money(o.total_paise) }}{% if o.instructions %}<br>Instructions: {{ o.instructions }}{% endif %}</td>
                 <td><span data-payment-status>{{ o.payment_method }} · {{ o.payment }}</span>{% if o.gateway_provider == 'razorpay' %}<br><span class="tag">Razorpay{% if o.gateway_method %} · {{ o.gateway_method|upper }}{% endif %}{% if o.gateway_mode == 'test' %} · TEST MODE{% endif %}</span>{% endif %}{% if o.reference %}<br>{{ o.reference }}{% endif %}{% if o.cash_received_paise is not none %}<br>Cash: ₹{{ money(o.cash_received_paise) }} · Change: ₹{{ money(o.cash_change_paise) }}{% endif %}{% if fin[1] > 0 %}<br>Refunded: ₹{{ money(fin[1]) }} · Net: ₹{{ money(fin[2]) }}{% endif %}{% if refund_status(o) %}<br>{{ refund_status(o) }}{% endif %}</td>
-                <td><span class="tag">{{ o.status }}</span>{% if o.cancel_status == 'Pending approval' %}<br><span class="muted">Cancel requested: {{ o.cancel_reason }}</span>{% elif o.cancel_reason %}<br><span class="muted">Cancel note: {{ o.cancel_reason }}</span>{% endif %}</td>
+                <td><span class="tag">{{ o.status }}</span>{% if o.printer_id and o.printer_id in printer_map %}<br><span class="muted">Printer: {{ printer_map[o.printer_id].name }}</span>{% endif %}{% if o.cancel_status == 'Pending approval' %}<br><span class="muted">Cancel requested: {{ o.cancel_reason }}</span>{% elif o.cancel_reason %}<br><span class="muted">Cancel note: {{ o.cancel_reason }}</span>{% endif %}</td>
                 <td>
                   {% if o.cancel_status == 'Pending approval' %}
                     <p class="notice">Cancellation requested: {{ o.cancel_reason }}</p>
@@ -199,7 +337,21 @@
                     {% if o.id in queue_estimates %}{% set eta=queue_estimates[o.id] %}<p class="muted" data-queue-estimate>Queue #{{ eta.position }} · Wait {{ eta.wait_minutes }} min · Pickup <time data-eta="{{ eta.pickup_epoch }}">{{ eta.pickup_epoch }}</time></p>{% endif %}
                     {% if not order_documents[o.id] and can_download_pdf(o) %}<a href="{{ url_for('pdf',oid=o.id) }}">Download PDF</a>{% endif %}
                     {% if o.status in states[:-2] %}<form method="post" action="/shop/{{ o.id }}/next"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Mark {{ states[states.index(o.status)+1] }}</button></form>{% endif %}
-                    {% if o.status=='Queued' %}<form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary">Adjust priority</button></form><form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary">Set delay</button></form>{% endif %}
+                    {% if o.status=='Queued' %}
+                      <form method="post" action="{{ url_for('shop_assign_printer', oid=o.id) }}">
+                        <input type="hidden" name="csrf" value="{{ csrf }}">
+                        <label>Assign compatible printer
+                          <select name="printer_id">
+                            <option value="auto" {{ 'selected' if not o.printer_id }}>Auto-select compatible</option>
+                            {% for cp in compatible_printers_for_order(o) %}
+                              <option value="{{ cp.id }}" {{ 'selected' if o.printer_id==cp.id }}>{{ cp.name }} ({{ cp.bw_ppm if o.mode=='bw' else cp.color_ppm }} ppm)</option>
+                            {% endfor %}
+                          </select>
+                        </label>
+                        <button class="secondary">Assign printer</button>
+                      </form>
+                      <form method="post" action="{{ url_for('adjust_priority',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Priority (-10 to 10)<input type="number" name="priority" min="-10" max="10" value="{{ queue_estimates[o.id].priority if o.id in queue_estimates else 0 }}" required></label><label>Audit reason<input name="reason" minlength="8" maxlength="250" required></label><button class="secondary">Adjust priority</button></form><form method="post" action="{{ url_for('delay_order',oid=o.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Delay this order (minutes)<input type="number" name="delay_minutes" min="0" max="10080" value="0" required></label><button class="secondary">Set delay</button></form>
+                    {% endif %}
                   {% endif %}
                   {% if fin[2] > 0 %}
                     <details class="refund-box">
@@ -274,4 +426,4 @@
 <section class="panel"><h2>Shop operational audit history</h2>{% for log in shop_audits %}<p class="order"><span class="tag">{{ log.event_type }}</span> · {{ log.actor_name or 'Shopkeeper' }}{% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No shop operational changes recorded yet.</p>{% endfor %}</section>
 <section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<p class="muted">No priority changes recorded.</p>{% endfor %}</section>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='queue.js') }}" defer></script><script src="{{ url_for('static',filename='location_picker.js') }}" defer></script>{% endblock %}
