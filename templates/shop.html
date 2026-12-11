@@ -48,7 +48,7 @@
     <div class="panel">Daily net revenue<strong>₹{{ money(analytics.daily_revenue_paise) }}</strong><span class="muted">Today (UTC)</span></div>
     <div class="panel">Weekly net revenue<strong>₹{{ money(analytics.weekly_revenue_paise) }}</strong><span class="muted">Last 7 days</span></div>
     <div class="panel">Monthly net revenue<strong>₹{{ money(analytics.monthly_revenue_paise) }}</strong><span class="muted">Last 30 days</span></div>
-    <div class="panel">Confirmed net revenue<strong>₹{{ money(analytics.net_revenue_paise) }}</strong><span class="muted">Refunds deducted: ₹{{ money(analytics.refunded_total_paise) }}</span></div>
+    <div class="panel">Confirmed net revenue<strong>₹{{ money(analytics.net_revenue_paise) }}</strong><span class="muted">Refunds deducted: ₹{{ money(analytics.refunded_total_paise) }}{% if analytics.test_mode_orders_count %} · Test Mode: ₹{{ money(analytics.test_mode_revenue_paise) }} / Live: ₹{{ money(analytics.live_revenue_paise) }}{% endif %}</span></div>
     <div class="panel">UPI revenue<strong>₹{{ money(analytics.upi_revenue_paise) }}</strong><span class="muted">Cash revenue: ₹{{ money(analytics.cash_revenue_paise) }}</span></div>
     <div class="panel">Outstanding cash<strong>₹{{ money(analytics.cash_outstanding_paise) }}</strong><span class="muted">{{ analytics.cash_outstanding_count }} accepted unpaid orders</span></div>
     <div class="panel">Total orders &amp; pages<strong>{{ analytics.total_orders }} orders</strong><span class="muted">{{ analytics.printed_pages }} printed pages ({{ analytics.printed_orders }} ready/collected)</span></div>

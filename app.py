@@ -2377,6 +2377,11 @@ def create_order():
                 raise ValueError(compat_err)
             assigned_pid=int(chosen_printer['id'])
             assigned_printer_name=chosen_printer['name']
+        else:
+            ensure_default_printer(sid)
+            active_printers=db().execute('SELECT * FROM printers WHERE shop_id=? AND is_active=1',(sid,)).fetchall()
+            if active_printers and not any(printer_compatibility_error(p,options) is None for p in active_printers):
+                raise ValueError('This print shop does not have an active printer supporting the selected print options (color, paper size, or duplex).')
         total=total_paise//100
         stored_documents=[]
         for doc in documents:
@@ -2518,6 +2523,11 @@ def finalize_gateway_payment(oid,gateway_order_id,payment_entity,source='gateway
     db().execute('BEGIN IMMEDIATE')
     o=order(oid)
     attempt=db().execute('SELECT * FROM gateway_payments WHERE order_id=? AND gateway_order_id=?',(oid,gateway_order_id)).fetchone()
+    attempt_mode=(row_get(attempt,'mode','') or '').strip().lower() if attempt else ''
+    if attempt and attempt_mode and tx_mode and attempt_mode!=tx_mode:
+        log_order_audit(oid,'gateway_mode_mismatch',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise if amount_paise>=0 else None,details=f'{source}: attempt mode {attempt_mode} vs tx mode {tx_mode}',actor_id=None,actor_role='gateway')
+        db().commit()
+        raise ValueError('Payment gateway mode mismatch (test vs live).')
     if not attempt or o['payment_method']!='UPI' or not entity_order_id or entity_order_id!=gateway_order_id or currency!='INR' or amount_paise!=int(o['total_paise']) or amount_paise!=int(attempt['amount_paise']):
         log_order_audit(oid,'gateway_validation_failed',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],amount_paise=amount_paise if amount_paise>=0 else None,details=f'{source}: mismatch for {gateway_order_id}{mode_tag}',actor_id=None,actor_role='gateway')
         db().commit()
@@ -2669,6 +2679,11 @@ def verify_gateway_payment(oid):
     gateway_payment_id=request.form.get('razorpay_payment_id','').strip()
     signature=request.form.get('razorpay_signature','').strip()
     attempt=db().execute('SELECT * FROM gateway_payments WHERE order_id=? AND gateway_order_id=?',(oid,gateway_order_id)).fetchone()
+    tx_mode='test' if cfg['mode']=='sandbox' else 'live'
+    attempt_mode=(row_get(attempt,'mode','') or '').strip().lower() if attempt else ''
+    if attempt and attempt_mode and attempt_mode!=tx_mode:
+        log_order_audit(oid,'gateway_mode_mismatch',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=f'checkout_verify: attempt mode {attempt_mode} vs active mode {tx_mode}')
+        db().commit(); abort(400)
     if not attempt or not verify_razorpay_checkout_signature(gateway_order_id,gateway_payment_id,signature,cfg['key_secret']):
         log_order_audit(oid,'gateway_signature_invalid',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=f'{gateway_order_id} / {gateway_payment_id}')
         db().commit(); abort(400)
@@ -2738,7 +2753,10 @@ def razorpay_webhook():
         abort(400)
     event_id=(request.headers.get('X-Razorpay-Event-Id') or hashlib.sha256(raw_body).hexdigest()).strip()
     event_type=(payload.get('event') or '').strip()
-    if db().execute('SELECT 1 FROM gateway_webhook_events WHERE event_id=?',(event_id,)).fetchone():
+    db().execute('BEGIN IMMEDIATE')
+    claim=db().execute('INSERT OR IGNORE INTO gateway_webhook_events(event_id,event_type,order_id) VALUES(?,?,NULL)',(event_id,event_type))
+    db().commit()
+    if claim.rowcount!=1:
         return {'status':'duplicate_ignored'},200
 
     linked_order_id=None
@@ -2754,6 +2772,8 @@ def razorpay_webhook():
         try:
             finalize_gateway_payment(linked_order_id,gateway_order_id,payment_entity,source=f'webhook:{event_type}')
         except ValueError:
+            db().execute('DELETE FROM gateway_webhook_events WHERE event_id=?',(event_id,))
+            db().commit()
             abort(400)
     elif event_type in ('refund.processed','refund.failed'):
         refund_entity=payload.get('payload',{}).get('refund',{}).get('entity') or {}
@@ -2767,8 +2787,9 @@ def razorpay_webhook():
             log_order_audit(linked_order_id,f'gateway_{event_type.replace(".","_")}',old_status=row['status'],new_status=row['status'],old_payment=row['payment'],new_payment=row['payment'],amount_paise=refund_entity.get('amount'),details=refund_id,actor_id=None,actor_role='gateway')
             db().commit()
 
-    db().execute('INSERT OR IGNORE INTO gateway_webhook_events(event_id,event_type,order_id) VALUES(?,?,?)',(event_id,event_type,linked_order_id))
-    db().commit()
+    if linked_order_id is not None:
+        db().execute('UPDATE gateway_webhook_events SET order_id=? WHERE event_id=?',(linked_order_id,event_id))
+        db().commit()
     return {'status':'ok'},200
 
 @app.post('/orders/<int:oid>/reorder')
@@ -3103,6 +3124,7 @@ def compute_shop_analytics(all_orders,all_documents,now=None):
     week_start=today-timedelta(days=6)
     month_start=today-timedelta(days=29)
     daily=weekly=monthly=upi_rev=cash_rev=net_rev=refunded_total=0
+    test_mode_rev=live_rev=test_mode_count=0
     for o in all_orders:
         gross,refunded,net=order_financials(o)
         if gross<=0: continue
@@ -3118,6 +3140,11 @@ def compute_shop_analytics(all_orders,all_documents,now=None):
             if refund_date>=month_start: monthly-=refunded
         if o['payment_method']=='UPI': upi_rev+=net
         elif o['payment_method']=='Cash': cash_rev+=net
+        if row_get(o,'gateway_mode','')=='test':
+            test_mode_rev+=net
+            test_mode_count+=1
+        else:
+            live_rev+=net
         net_rev+=net; refunded_total+=refunded
 
     outstanding_orders=[o for o in all_orders if o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid' and o['status'] in ('Queued','Printing','Ready')]
@@ -3174,6 +3201,9 @@ def compute_shop_analytics(all_orders,all_documents,now=None):
         'weekly_revenue_paise':weekly,
         'monthly_revenue_paise':monthly,
         'net_revenue_paise':net_rev,
+        'test_mode_revenue_paise':test_mode_rev,
+        'live_revenue_paise':live_rev,
+        'test_mode_orders_count':test_mode_count,
         'refunded_total_paise':refunded_total,
         'upi_revenue_paise':upi_rev,
         'cash_revenue_paise':cash_rev,
@@ -4409,6 +4439,12 @@ def refund_order(oid):
     gateway_refund_id=o['gateway_refund_id']
     gateway_status=o['gateway_status']
     if o['gateway_provider']=='razorpay' and o['gateway_payment_id']:
+        cfg=gateway_config()
+        order_mode=(row_get(o,'gateway_mode','') or '').strip().lower()
+        active_mode='test' if cfg['mode']=='sandbox' else ('live' if cfg['mode']=='live' else '')
+        if order_mode and active_mode and order_mode!=active_mode:
+            flash('Cannot process refund: order payment mode does not match the currently configured Razorpay mode.')
+            return shop(),400
         try:
             rfnd=razorpay_request('POST',f"/payments/{o['gateway_payment_id']}/refund",{
                 'amount':refund_add,
@@ -4448,6 +4484,12 @@ def refund_order(oid):
         (new_payment,new_refund,session['uid'],reason,new_status,gateway_refund_id,gateway_status,new_payment,new_payment,new_payment,new_payment,new_payment,new_payment,new_payment,new_payment,oid,o['payment'],int(o['refund_paise'] or 0))
     )
     if cur.rowcount!=1: db().rollback(); abort(400)
+    if new_status=='Cancelled':
+        db().execute('DELETE FROM print_queue WHERE order_id=?',(oid,))
+        refunded_pid=row_get(o,'printer_id',None)
+        if o['status']=='Printing' and refunded_pid is not None:
+            if not db().execute("SELECT 1 FROM orders WHERE printer_id=? AND status='Printing' AND id<>? LIMIT 1",(int(refunded_pid),oid)).fetchone():
+                db().execute("UPDATE printers SET status='available', updated=CURRENT_TIMESTAMP WHERE id=? AND is_active=1 AND status='busy'",(int(refunded_pid),))
     notify_student(oid,f'payment-refunded:{oid}:{new_refund}','Payment refunded',f'A refund of ₹{money(refund_add)} was confirmed for order #{oid}.')
     log_order_audit(oid,'payment_refunded',old_status=o['status'],new_status=new_status,old_payment=o['payment'],new_payment=new_payment,amount_paise=refund_add,details=f'{reason} ({gateway_refund_id})' if gateway_refund_id else reason)
     db().commit()
