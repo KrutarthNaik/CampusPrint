@@ -1,9 +1,12 @@
 {% extends 'base.html' %}
+{% block title %}Shop &amp; Account Settings — CampusPrint{% endblock %}
 {% block head %}<link rel="stylesheet" href="{{ url_for('static',filename='vendor/leaflet/leaflet.css') }}">{% endblock %}
 {% block content %}
-<p class="eyebrow">SHOPKEEPER PORTAL</p>
-<div class="split">
-  <h1>Shop &amp; Account Settings</h1>
+<div class="page-header">
+  <div>
+    <p class="eyebrow">SHOPKEEPER PORTAL</p>
+    <h1>Shop &amp; Account Settings</h1>
+  </div>
   <div class="nav">
     <a class="button secondary" href="{{ url_for('shop') }}">Back to print queue</a>
     <a class="button secondary" href="{{ url_for('pickup_page') }}#verify-qr-section">Scan Student QR</a>
@@ -11,7 +14,7 @@
   </div>
 </div>
 
-<section class="metrics">
+<section class="metrics" aria-label="Shop summary">
   <div class="panel">Assigned shop<strong>{{ shop_info.name }}</strong><span class="muted">Shop #{{ shop_info.id }} · Hours {{ shop_hours.open_time }}–{{ shop_hours.close_time }}{% if shop_hours.temporarily_closed %} (Temporarily closed){% endif %} · {{ printers_overview.counts.available }}/{{ printers_overview.counts.active }} printers available</span></div>
   <div class="panel">Confirmed net revenue<strong>₹{{ money(analytics.net_revenue_paise) }}</strong><span class="muted">UPI: ₹{{ money(analytics.upi_revenue_paise) }} · Cash: ₹{{ money(analytics.cash_revenue_paise) }}</span></div>
   <div class="panel">Orders &amp; pages<strong>{{ analytics.total_orders }} orders</strong><span class="muted">{{ analytics.printed_pages }} printed pages · {{ analytics.paper_saved_sheets }} sheets saved</span></div>
@@ -49,10 +52,10 @@
         <div class="split">
           <span class="muted" data-location-readout>No coordinates pinned yet.</span>
           <div class="nav">
-            <button type="button" class="secondary" data-toggle-zoom hidden>Switch to Global view</button>
-            <button type="button" class="secondary" data-geolocate>Use current location</button>
-            <button type="button" class="secondary" data-clear-coords>Clear coordinates</button>
-            <a class="button secondary" data-osm-link href="#" target="_blank" rel="noopener" hidden>Open in OpenStreetMap</a>
+            <button type="button" class="secondary btn-sm" data-toggle-zoom hidden>Switch to Global view</button>
+            <button type="button" class="secondary btn-sm" data-geolocate>Use current location</button>
+            <button type="button" class="secondary btn-sm" data-clear-coords>Clear coordinates</button>
+            <a class="button secondary btn-sm" data-osm-link href="#" target="_blank" rel="noopener" hidden>Open in OpenStreetMap</a>
           </div>
         </div>
         <div data-location-canvas></div>
@@ -77,9 +80,9 @@
     <h3>Change password</h3>
     <form method="post" action="{{ url_for('shop_change_password') }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <label>Current password<input type="password" name="current_password" maxlength="128" required></label>
-      <label>New password (8–128 characters)<input type="password" name="new_password" minlength="8" maxlength="128" required></label>
-      <label>Confirm new password<input type="password" name="confirm_password" minlength="8" maxlength="128" required></label>
+      <label>Current password<input type="password" name="current_password" maxlength="128" autocomplete="current-password" required></label>
+      <label>New password (8–128 characters)<input type="password" name="new_password" minlength="8" maxlength="128" autocomplete="new-password" required></label>
+      <label>Confirm new password<input type="password" name="confirm_password" minlength="8" maxlength="128" autocomplete="new-password" required></label>
       <button type="submit">Update password</button>
     </form>
     <hr>
@@ -90,7 +93,7 @@
   </section>
 </div>
 
-<section class="panel" style="margin-top:24px">
+<section class="panel section-gap">
   <h2>Shop operational audit history</h2>
   {% if shop_audits %}
   <div class="tablewrap">
@@ -109,7 +112,7 @@
     </table>
   </div>
   {% else %}
-    <p class="muted">No shop operational changes recorded yet.</p>
+    <div class="empty-state">No shop operational changes recorded yet.</div>
   {% endif %}
 </section>
 {% endblock %}
