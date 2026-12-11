@@ -6,7 +6,23 @@ from functools import wraps
 from urllib.parse import urlencode
 import click
 from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g, has_app_context, has_request_context, make_response
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(dotenv_path=None, override=False):
+        env_file=Path(dotenv_path or '.env')
+        if not env_file.is_file():
+            return False
+        for raw in env_file.read_text(encoding='utf-8').splitlines():
+            line=raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key,val=line.split('=',1)
+            key=key.strip()
+            val=val.strip().strip('"').strip("'")
+            if key and (override or key not in os.environ):
+                os.environ[key]=val
+        return True
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader
@@ -1616,6 +1632,15 @@ def verify_gateway_payment(oid):
     flash('Payment did not succeed. You can safely retry payment below.')
     return redirect(url_for('payment',oid=oid))
 
+def row_get(row,key,default=''):
+    if row is None:
+        return default
+    try:
+        val=row[key]
+        return default if val is None else val
+    except (IndexError,KeyError,TypeError):
+        return default
+
 @app.post('/orders/<int:oid>/gateway/status')
 @auth('student')
 def update_gateway_checkout_status(oid):
@@ -1625,7 +1650,7 @@ def update_gateway_checkout_status(oid):
         return {'error':'Order is not awaiting UPI payment.'},400
     state=request.form.get('state','').strip().lower()
     if state not in ('cancelled','failed'): abort(400)
-    gateway_order_id=request.form.get('gateway_order_id','').strip() or (o['gateway_order_id'] or '')
+    gateway_order_id=request.form.get('gateway_order_id','').strip() or row_get(o,'gateway_order_id','')
     error_message=request.form.get('error','').strip()[:200]
     if state=='cancelled' and not error_message:
         error_message='Checkout cancelled by student.'
@@ -1802,8 +1827,8 @@ def receipt(oid):
     gross,refunded,net=order_financials(o)
     if verifier:
         verifier_label=verifier['name']
-    elif o['gateway_provider']=='razorpay':
-        verifier_label='Razorpay Automated Gateway (Test Mode)' if o['gateway_mode']=='test' else 'Razorpay Automated Gateway'
+    elif row_get(o,'gateway_provider','')=='razorpay':
+        verifier_label='Razorpay Automated Gateway (Test Mode)' if row_get(o,'gateway_mode','')=='test' else 'Razorpay Automated Gateway'
     else:
         verifier_label='Shopkeeper'
     response=app.make_response(render_template('receipt.html',o=o,documents=documents,student_user=student_user,order_shop=order_shop,amount=money(gross or o['total_paise']),refunded_paise=refunded,net_amount=money(net),refund_state=order_refund_status(o),verifier=verifier_label,collector=collector['name'] if collector else None,pickup_confirmed=(session['role']=='shop')))

@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% block content %}
+{% set gw_info = gateway_info if (gateway_info is defined and gateway_info) else {'enabled': False, 'mode': 'unconfigured', 'is_test': False} %}
 <p class="eyebrow">STUDENT WORKSPACE</p>
 <h1>Your print desk</h1>
 <section class="metrics" aria-label="Student portal overview">
@@ -41,7 +42,7 @@
       <label>Printing sides<select name="sidedness"><option value="single" {% if not prefill or prefill.sidedness=='single' %}selected{% endif %}>Single-sided</option><option value="double" {% if prefill and prefill.sidedness=='double' %}selected{% endif %}>Double-sided</option></select></label>
       <label>Binding<select name="binding"><option value="none" {% if not prefill or prefill.binding=='none' %}selected{% endif %}>No binding</option><option value="spiral" {% if prefill and prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option></select></label>
     </div>
-    <label>Payment method<select name="payment_method"><option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gateway_info.enabled %}Online · Razorpay (UPI, QR, GPay, PhonePe, Paytm, Cards, Netbanking, Wallets){% if gateway_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option><option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
+    <label>Payment method<select name="payment_method"><option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gw_info.enabled %}Online · Razorpay (UPI, QR, GPay, PhonePe, Paytm, Cards, Netbanking, Wallets){% if gw_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option><option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option></select></label>
     <label>Optional printing instructions<textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ prefill.instructions if prefill and prefill.instructions else '' }}</textarea></label>
     <button id="quote-button" type="button" class="secondary">Update price breakdown</button>
     <div id="quote" class="quote panel" aria-live="polite">

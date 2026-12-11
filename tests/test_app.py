@@ -2856,6 +2856,31 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertEqual(plat.status_code, 200)
             self.assertIn(b"TEST MODE", plat.data)
 
+    def test_student_dashboard_renders_with_legacy_orders_and_missing_gateway_context(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        self.create_order(payment_method="UPI")
+
+        # Simulate omitted gateway_info in context processor (guards against HTTP 500 UndefinedError)
+        orig_ctx = campusprint.context
+
+        def ctx_without_gateway():
+            data = orig_ctx()
+            data.pop("gateway_info", None)
+            return data
+
+        with patch.dict(campusprint.app.template_context_processors, {None: [ctx_without_gateway]}):
+            resp = self.client.get("/student")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(b"UPI \xc2\xb7 verify transaction manually", resp.data)
+
+        # With Razorpay Test Mode credentials active, /student renders 200 with Test Mode label
+        env = {"RAZORPAY_KEY_ID": "rzp_test_student_ok", "RAZORPAY_KEY_SECRET": "sec_student_ok"}
+        with patch.dict(os.environ, env, clear=False):
+            resp_live = self.client.get("/student")
+            self.assertEqual(resp_live.status_code, 200)
+            self.assertIn(b"[Test Mode]", resp_live.data)
+
 
 if __name__ == "__main__":
     unittest.main()
