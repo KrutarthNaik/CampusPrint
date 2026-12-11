@@ -608,13 +608,16 @@ def rate_label(paise):
 def multiplier_label(bps):
     return str(bps//100) if bps%100==0 else f'{bps/100:.2f}'.rstrip('0').rstrip('.')
 
-def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None,sidedness='single',sheets_saved=0,shop_id=None):
+def effective_page_rate_paise(mode,paper_size='A4',rates=None,shop_id=None):
     rates=rates or pricing_config(shop_id)
     base_rate=rates['bw_page_price_paise'] if mode=='bw' else rates['color_page_price_paise']
     if paper_size=='A3':
-        effective_page_rate=(base_rate*rates['a3_multiplier_bps']+50)//100
-    else:
-        effective_page_rate=base_rate+rates['a4_surcharge_paise']
+        return (base_rate*rates['a3_multiplier_bps']+50)//100
+    return base_rate+rates['a4_surcharge_paise']
+
+def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None,sidedness='single',sheets_saved=0,shop_id=None):
+    rates=rates or pricing_config(shop_id)
+    effective_page_rate=effective_page_rate_paise(mode,paper_size=paper_size,rates=rates,shop_id=shop_id)
     page_charge=pages*copies*effective_page_rate
     if sidedness=='double' and sheets_saved>0 and rates.get('duplex_sheet_discount_paise',0)>0:
         page_charge=max(0,page_charge-int(sheets_saved)*int(rates['duplex_sheet_discount_paise']))
@@ -781,19 +784,70 @@ def notify_student(oid,event_key,title,message):
         db().execute('INSERT OR IGNORE INTO notifications(user_id,order_id,event_key,title,message) VALUES(?,?,?,?,?)',
                      (row['user_id'],oid,event_key,title,message))
 
-def selected_page_count(page_range,pages):
-    page_range=page_range.strip()
+def canonical_page_ranges(pages_iterable):
+    ordered=sorted(set(int(p) for p in pages_iterable))
+    if not ordered:
+        return ''
+    parts=[]
+    start=prev=ordered[0]
+    for num in ordered[1:]:
+        if num==prev+1:
+            prev=num
+        else:
+            parts.append(str(start) if start==prev else f'{start}-{prev}')
+            start=prev=num
+    parts.append(str(start) if start==prev else f'{start}-{prev}')
+    return ','.join(parts)
+
+def selected_page_count(page_range,pages,allow_duplicates=False):
+    page_range=(page_range or '').strip()
     if not page_range or page_range.lower()=='all': return pages, ''
     selected=set(); canonical=[]
     for part in page_range.split(','):
         match=re.fullmatch(r'\s*(\d+)\s*(?:-\s*(\d+)\s*)?',part)
-        if not match: raise ValueError('Enter page ranges like 1-3,5 or leave blank for all pages.')
+        if not match: raise ValueError('Enter page ranges like 1-3, 1,3,5, or 3.')
         first=int(match.group(1)); last=int(match.group(2) or first)
         if first<1 or last<first or last>pages: raise ValueError(f'Page ranges must be between 1 and {pages}.')
         span=set(range(first,last+1))
-        if selected.intersection(span): raise ValueError('Page ranges cannot repeat pages.')
+        if not allow_duplicates and selected.intersection(span): raise ValueError('Page ranges cannot repeat pages.')
         selected.update(span); canonical.append(str(first) if first==last else f'{first}-{last}')
-    return len(selected), ','.join(canonical)
+    normalized=canonical_page_ranges(selected) if allow_duplicates else ','.join(canonical)
+    return len(selected), normalized
+
+def format_selected_pages_summary(selection_mode,pages,chosen,canonical):
+    if selection_mode=='all' or (not canonical and chosen==pages):
+        return f'All {pages} pages (1–{pages})' if pages>1 else 'All 1 page (page 1)'
+    if selection_mode=='first_n':
+        if chosen==1:
+            return f'First 1 page (page 1) · 1 of {pages} selected'
+        return f'First {chosen} pages (1–{chosen}) · {chosen} of {pages} selected'
+    word='page' if chosen==1 else 'pages'
+    return f'Custom ({canonical}) · {chosen} {word} selected (of {pages})'
+
+def resolve_page_selection(selection_mode,first_n_raw,custom_range_raw,pages):
+    mode=(selection_mode or '').strip().lower()
+    if not mode:
+        chosen,normalized=selected_page_count(custom_range_raw,pages,allow_duplicates=False)
+        eff_mode='all' if (not normalized and chosen==pages) else 'custom'
+        return chosen,normalized,eff_mode,format_selected_pages_summary(eff_mode,pages,chosen,normalized)
+    if mode not in ('all','first_n','custom'):
+        raise ValueError('Choose a valid page selection mode.')
+    if mode=='all':
+        return pages,'','all',format_selected_pages_summary('all',pages,pages,'')
+    if mode=='first_n':
+        raw=(first_n_raw or '').strip()
+        if not re.fullmatch(r'\d+',raw):
+            raise ValueError(f'Enter how many initial pages to print (1 to {pages}).')
+        n=int(raw)
+        if not 1<=n<=pages:
+            raise ValueError(f'First N pages must be between 1 and {pages}.')
+        normalized='' if n==pages else ('1' if n==1 else f'1-{n}')
+        return n,normalized,'first_n',format_selected_pages_summary('first_n',pages,n,normalized)
+    custom=(custom_range_raw or '').strip()
+    if not custom:
+        raise ValueError('Enter a custom page range like 1-3, 1,3,5, or 3.')
+    chosen,normalized=selected_page_count(custom,pages,allow_duplicates=True)
+    return chosen,normalized,'custom',format_selected_pages_summary('custom',pages,chosen,normalized)
 
 def order_options(form):
     mode=form.get('mode'); binding=form.get('binding'); paper_size=form.get('paper_size','A4'); sidedness=form.get('sidedness','single')
@@ -859,7 +913,7 @@ def pdf_has_active_actions(data,reader=None):
                 return True
     return False
 
-def validate_documents(files,ranges):
+def validate_documents(files,ranges,page_modes=None,first_n_values=None):
     limits=platform_settings()
     max_docs=limits['max_upload_documents']
     max_bytes=limits['max_upload_mb']*1024*1024
@@ -868,6 +922,8 @@ def validate_documents(files,ranges):
     if not files: raise ValueError('Choose at least one PDF document.')
     if len(files)>max_docs: raise ValueError(f'Choose no more than {max_docs} PDF documents per order.')
     if ranges and len(ranges)!=len(files): raise ValueError('A page range is required for each document.')
+    if page_modes and len(page_modes)!=len(files): raise ValueError('A page selection mode is required for each document.')
+    if first_n_values and len(first_n_values)!=len(files): raise ValueError('A page count is required for each document.')
     documents=[]
     total_bytes=0
     for index,f in enumerate(files):
@@ -898,12 +954,20 @@ def validate_documents(files,ranges):
             if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges','PDF documents')): raise
             raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.') from exc
         if not 1<=pages<=max_pages: raise ValueError(f'Each PDF must contain 1–{max_pages} pages.')
-        chosen,normalized=selected_page_count(ranges[index] if ranges else '',pages)
-        documents.append({'filename':filename,'data':data,'pages':pages,'selected_pages':chosen,'page_range':normalized})
+        mode_raw=page_modes[index] if page_modes else ''
+        first_n_raw=first_n_values[index] if first_n_values else ''
+        custom_raw=ranges[index] if ranges else ''
+        chosen,normalized,sel_mode,summary=resolve_page_selection(mode_raw,first_n_raw,custom_raw,pages)
+        documents.append({'filename':filename,'data':data,'pages':pages,'selected_pages':chosen,'page_range':normalized,'selection_mode':sel_mode,'selection_summary':summary})
     return documents
 
-def quote_order(form,files,ranges,shop_id=None):
-    options=order_options(form); documents=validate_documents(files,ranges)
+def quote_order(form,files,ranges,shop_id=None,page_modes=None,first_n_values=None):
+    options=order_options(form)
+    if page_modes is None and hasattr(form,'getlist'):
+        page_modes=form.getlist('page_modes')
+    if first_n_values is None and hasattr(form,'getlist'):
+        first_n_values=form.getlist('first_n_pages')
+    documents=validate_documents(files,ranges,page_modes=page_modes,first_n_values=first_n_values)
     selected=sum(doc['selected_pages'] for doc in documents)
     paper=paper_requirements(documents,options['copies'])
     page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness=options['sidedness'],sheets_saved=paper['sheets_saved'],shop_id=shop_id)
@@ -1277,15 +1341,33 @@ def order_quote():
     try:
         target_shop=resolve_student_shop(request.form.get('shop_id'))
         sid=target_shop['id']
-        _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'),shop_id=sid)
-        options=order_options(request.form)
+        options,documents,selected,page_charge,binding_charge,total_paise=quote_order(
+            request.form,
+            request.files.getlist('pdfs') or request.files.getlist('pdf'),
+            request.form.getlist('page_ranges'),
+            shop_id=sid,
+            page_modes=request.form.getlist('page_modes'),
+            first_n_values=request.form.getlist('first_n_pages'),
+        )
+        rates=pricing_config(sid)
+        unit_rate=effective_page_rate_paise(options['mode'],paper_size=options['paper_size'],rates=rates,shop_id=sid)
         paper=paper_requirements(documents,options['copies'])
-        single_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='single',sheets_saved=0,shop_id=sid))
-        double_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='double',sheets_saved=paper['sheets_saved'],shop_id=sid))
+        single_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],rates=rates,sidedness='single',sheets_saved=0,shop_id=sid))
+        double_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],rates=rates,sidedness='double',sheets_saved=paper['sheets_saved'],shop_id=sid))
         cost_savings_paise=max(0,single_total-double_total)
-        payload={'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
+        payload={'documents':[{
+                    'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],
+                    'page_range':d['page_range'],'selection_mode':d['selection_mode'],'selection_summary':d['selection_summary'],
+                    'printed_pages':d['selected_pages']*options['copies'],
+                    'page_charge_paise':d['selected_pages']*options['copies']*unit_rate,
+                } for d in documents],
                 'shop_id':sid,'shop_name':target_shop['name'],
-                'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],
+                'total_pdf_pages':sum(d['pages'] for d in documents),
+                'selected_pages':selected,'copies':options['copies'],
+                'total_printed_pages':selected*options['copies'],
+                'rate_per_page_paise':unit_rate,
+                'binding_rate_paise':rates['spiral_binding_price_paise'] if options['binding']=='spiral' else 0,
+                'mode':options['mode'],
                 'mode_label':'Color' if options['mode']=='color' else 'Black & white',
                 'paper_size':options['paper_size'],
                 'sidedness':options['sidedness'],

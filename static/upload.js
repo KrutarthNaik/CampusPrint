@@ -48,7 +48,34 @@
       : 'Confirm order & continue to payment';
   };
 
-  const invalidateQuote = () => {
+  const clientSelectionHint = (item) => {
+    const totalSuffix = item.knownPages ? ` (PDF has ${item.knownPages} ${item.knownPages === 1 ? 'page' : 'pages'})` : '';
+    if (item.pageMode === 'all') {
+      return item.knownPages
+        ? `Selected: All ${item.knownPages} ${item.knownPages === 1 ? 'page' : 'pages'}.`
+        : `Selected: All pages${totalSuffix}.`;
+    }
+    if (item.pageMode === 'first_n') {
+      const n = Number.parseInt((item.firstN || '').trim(), 10);
+      if (Number.isInteger(n) && n >= 1) {
+        return n === 1
+          ? `Selected: First 1 page (page 1)${totalSuffix}.`
+          : `Selected: First ${n} pages (1–${n})${totalSuffix}.`;
+      }
+      return `Enter how many initial pages from page 1 to print${totalSuffix}.`;
+    }
+    const raw = (item.range || '').trim();
+    return raw
+      ? `Selected custom pages: ${raw}${totalSuffix}.`
+      : `Enter custom page numbers or ranges (e.g. 1-3, 1,3,5, or 3)${totalSuffix}.`;
+  };
+
+  const hasPendingModeInput = () => files.some((item) => (
+    (item.pageMode === 'first_n' && !(item.firstN || '').trim())
+    || (item.pageMode === 'custom' && !(item.range || '').trim())
+  ));
+
+  const invalidateQuote = (customStatus) => {
     quoteValid = false;
     if (!files.length) {
       resetQuotePlaceholder();
@@ -62,7 +89,7 @@
       note.className = 'muted';
       quotePanel.append(note);
     }
-    note.textContent = 'Updating price breakdown…';
+    note.textContent = customStatus || 'Updating price breakdown…';
   };
 
   const syncFiles = () => {
@@ -75,12 +102,15 @@
   const buildOrderFormData = () => {
     syncFiles();
     const formData = new FormData(form);
-    // Ensure uploaded files and per-file page ranges stay aligned even if browser DataTransfer is constrained.
     formData.delete('pdfs');
+    formData.delete('page_modes');
+    formData.delete('first_n_pages');
     formData.delete('page_ranges');
     files.forEach((item) => {
       formData.append('pdfs', item.file, item.file.name);
-      formData.append('page_ranges', item.range || '');
+      formData.append('page_modes', item.pageMode || 'all');
+      formData.append('first_n_pages', item.pageMode === 'first_n' ? (item.firstN || '').trim() : '');
+      formData.append('page_ranges', item.pageMode === 'custom' ? (item.range || '').trim() : '');
     });
     return formData;
   };
@@ -95,6 +125,19 @@
     if (files.some((item) => item.file.size > maxBytes) || totalBytes > maxBytes) {
       return `PDF documents must fit within the ${maxMb} MB upload limit.`;
     }
+    for (const item of files) {
+      if (item.pageMode === 'first_n') {
+        const raw = (item.firstN || '').trim();
+        if (!/^\d+$/.test(raw) || Number.parseInt(raw, 10) < 1) {
+          return `Enter how many initial pages to print for ${item.file.name} (1 or more).`;
+        }
+        if (item.knownPages && Number.parseInt(raw, 10) > item.knownPages) {
+          return `First N pages for ${item.file.name} cannot exceed ${item.knownPages} pages.`;
+        }
+      } else if (item.pageMode === 'custom' && !(item.range || '').trim()) {
+        return `Enter a custom page range for ${item.file.name} (e.g. 1-3, 1,3,5, or 3).`;
+      }
+    }
     return '';
   };
 
@@ -103,8 +146,16 @@
       window.clearTimeout(quoteTimer);
       quoteTimer = null;
     }
+    if (!files.length) {
+      quoteValid = false;
+      resetQuotePlaceholder();
+      return;
+    }
+    if (hasPendingModeInput()) {
+      invalidateQuote('Finish entering page selection above to calculate your price.');
+      return;
+    }
     invalidateQuote();
-    if (!files.length) return;
     quoteTimer = window.setTimeout(() => {
       quoteTimer = null;
       requestQuote();
@@ -112,6 +163,18 @@
   };
 
   const renderQuote = (result) => {
+    result.documents.forEach((doc, idx) => {
+      if (files[idx]) {
+        files[idx].knownPages = doc.pages;
+        const firstInput = list.querySelector(`.document-card[data-doc-index="${idx}"] input[name="first_n_pages"]`);
+        if (firstInput) firstInput.max = String(doc.pages);
+        const summaryEl = list.querySelector(`.document-card[data-doc-index="${idx}"] .doc-selection-summary`);
+        if (summaryEl) {
+          summaryEl.textContent = doc.selection_summary || `${doc.selected_pages} of ${doc.pages} pages selected`;
+        }
+      }
+    });
+
     quotePanel.replaceChildren();
     const heading = document.createElement('h3');
     heading.textContent = 'Price breakdown';
@@ -120,17 +183,25 @@
     documentList.className = 'quote-docs';
     result.documents.forEach((doc) => {
       const line = document.createElement('li');
-      line.textContent = `${doc.filename}: ${doc.selected_pages} of ${doc.pages} pages${doc.page_range ? ` (${doc.page_range})` : ''}`;
+      const docDesc = doc.selection_summary || `${doc.selected_pages} of ${doc.pages} pages`;
+      line.textContent = result.documents.length > 1
+        ? `${doc.filename}: ${docDesc} → ${doc.printed_pages} printed ${doc.printed_pages === 1 ? 'page' : 'pages'} (₹${formatRupees(doc.page_charge_paise)})`
+        : `${doc.filename}: ${docDesc}`;
       documentList.append(line);
     });
 
     const rows = document.createElement('dl');
     rows.className = 'quote-rows';
+    const ratePerPage = result.rate_per_page_paise || 0;
+    const totalPrinted = result.total_printed_pages || (result.selected_pages * result.copies);
+    const totalPdfPages = result.total_pdf_pages || result.selected_pages;
     const items = [
-      ['Selected pages', `${result.selected_pages} pages × ${result.copies} ${result.copies === 1 ? 'copy' : 'copies'}`],
-      ['Print settings', `${result.mode_label || result.mode} · ${result.paper_size} · ${result.sidedness_label || result.sidedness}`],
+      ['Selected pages', `${result.selected_pages} of ${totalPdfPages} ${totalPdfPages === 1 ? 'page' : 'pages'}`],
+      ['Copies', `${result.copies} ${result.copies === 1 ? 'copy' : 'copies'}`],
+      ['Total printed pages', `${totalPrinted} ${totalPrinted === 1 ? 'page' : 'pages'} (${result.selected_pages} × ${result.copies})`],
+      ['Rate per page', `₹${formatRupees(ratePerPage)}/page · ${result.mode_label || result.mode} · ${result.paper_size} · ${result.sidedness_label || result.sidedness}`],
       ['Printing charges', `₹${formatRupees(result.page_charge_paise)}`],
-      ['Binding', `${result.binding_label || result.binding} · ₹${formatRupees(result.binding_charge_paise)}`],
+      ['Binding charges', `${result.binding_label || result.binding} · ₹${formatRupees(result.binding_charge_paise)}`],
     ];
     items.forEach(([labelText, valueText]) => {
       const dt = document.createElement('dt');
@@ -149,7 +220,7 @@
     const costNote = result.cost_savings_paise > 0
       ? ` Saves ₹${formatRupees(result.cost_savings_paise)} at current shop rates.`
       : '';
-    paper.textContent = `Paper estimate: ${result.single_sided_sheets} sheets single-sided or ${result.double_sided_sheets} double-sided · ${result.sheets_saved} sheets saved with double-sided printing.${costNote}`;
+    paper.textContent = `Physical sheets: ${result.single_sided_sheets} single-sided or ${result.double_sided_sheets} double-sided · ${result.sheets_saved} sheets saved with double-sided printing (per-page pricing bills all printed pages).${costNote}`;
 
     quotePanel.append(heading, documentList, rows, total, paper);
     if (result.recommend_double_sided) {
@@ -238,6 +309,8 @@
     files.forEach((item, index) => {
       const card = document.createElement('article');
       card.className = 'document-card';
+      card.dataset.docIndex = String(index);
+
       const title = document.createElement('div');
       title.className = 'split';
       const name = document.createElement('strong');
@@ -257,19 +330,91 @@
       });
       title.append(name, remove);
 
+      const summaryNote = document.createElement('p');
+      summaryNote.className = 'doc-selection-summary';
+      summaryNote.textContent = clientSelectionHint(item);
+
+      const modeLabel = document.createElement('label');
+      modeLabel.textContent = 'Pages to print';
+      const modeSelect = document.createElement('select');
+      modeSelect.name = 'page_modes';
+      modeSelect.setAttribute('aria-label', `Page selection mode for ${item.file.name}`);
+      [
+        ['all', 'All pages'],
+        ['first_n', 'First N pages (pages 1 to N)'],
+        ['custom', 'Custom page range'],
+      ].forEach(([val, text]) => {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = text;
+        if ((item.pageMode || 'all') === val) opt.selected = true;
+        modeSelect.append(opt);
+      });
+      modeLabel.append(modeSelect);
+
+      const firstNGroup = document.createElement('div');
+      firstNGroup.className = 'page-mode-group';
+      firstNGroup.hidden = item.pageMode !== 'first_n';
+      const firstNLabel = document.createElement('label');
+      firstNLabel.textContent = 'Number of initial pages (starting from page 1)';
+      const firstNInput = document.createElement('input');
+      firstNInput.name = 'first_n_pages';
+      firstNInput.type = 'number';
+      firstNInput.min = '1';
+      firstNInput.step = '1';
+      if (item.knownPages) firstNInput.max = String(item.knownPages);
+      firstNInput.placeholder = 'e.g. 3 (prints pages 1, 2, 3)';
+      firstNInput.value = item.firstN || '';
+      firstNInput.required = item.pageMode === 'first_n';
+      firstNInput.setAttribute('aria-label', `First N pages count for ${item.file.name}`);
+      const firstNHint = document.createElement('span');
+      firstNHint.className = 'field-hint';
+      firstNHint.textContent = 'Example: entering 3 selects the first 3 pages (pages 1–3).';
+      firstNLabel.append(firstNInput, firstNHint);
+      firstNGroup.append(firstNLabel);
+
+      const customGroup = document.createElement('div');
+      customGroup.className = 'page-mode-group';
+      customGroup.hidden = item.pageMode !== 'custom';
       const rangeLabel = document.createElement('label');
-      rangeLabel.textContent = 'Pages to print (blank means all pages)';
-      const range = document.createElement('input');
-      range.name = 'page_ranges';
-      range.type = 'text';
-      range.placeholder = 'For example: 1-3, 5';
-      range.value = item.range;
-      range.setAttribute('aria-label', `Page ranges for ${item.file.name}`);
-      range.addEventListener('input', () => {
-        item.range = range.value;
+      rangeLabel.textContent = 'Custom page range';
+      const rangeInput = document.createElement('input');
+      rangeInput.name = 'page_ranges';
+      rangeInput.type = 'text';
+      rangeInput.placeholder = 'e.g. 1-3 or 1,3,5 or 3';
+      rangeInput.value = item.range || '';
+      rangeInput.required = item.pageMode === 'custom';
+      rangeInput.setAttribute('aria-label', `Custom page range for ${item.file.name}`);
+      const rangeHint = document.createElement('span');
+      rangeHint.className = 'field-hint';
+      rangeHint.textContent = 'Examples: 1-3 (3 pages) · 1,3,5 (3 pages) · 3 (only page 3). Duplicates are counted once.';
+      rangeLabel.append(rangeInput, rangeHint);
+      customGroup.append(rangeLabel);
+
+      modeSelect.addEventListener('change', () => {
+        item.pageMode = modeSelect.value;
+        firstNGroup.hidden = item.pageMode !== 'first_n';
+        customGroup.hidden = item.pageMode !== 'custom';
+        firstNInput.required = item.pageMode === 'first_n';
+        rangeInput.required = item.pageMode === 'custom';
+        summaryNote.textContent = clientSelectionHint(item);
+        showError('');
+        scheduleQuote(100);
+        if (item.pageMode === 'first_n') firstNInput.focus();
+        else if (item.pageMode === 'custom') rangeInput.focus();
+      });
+
+      firstNInput.addEventListener('input', () => {
+        item.firstN = firstNInput.value;
+        summaryNote.textContent = clientSelectionHint(item);
+        scheduleQuote(250);
+      });
+
+      rangeInput.addEventListener('input', () => {
+        item.range = rangeInput.value;
+        summaryNote.textContent = clientSelectionHint(item);
         scheduleQuote(300);
       });
-      rangeLabel.append(range);
 
       const preview = document.createElement('details');
       if (files.length === 1) preview.open = true;
@@ -282,7 +427,8 @@
       item.previewUrl = URL.createObjectURL(item.file);
       frame.src = item.previewUrl;
       preview.append(summary, frame);
-      card.append(title, rangeLabel, preview);
+
+      card.append(title, summaryNote, modeLabel, firstNGroup, customGroup, preview);
       list.append(card);
     });
   };
@@ -297,7 +443,9 @@
         && item.file.size === file.size
         && item.file.lastModified === file.lastModified
       ));
-      if (!alreadyAdded) files.push({ file, range: '' });
+      if (!alreadyAdded) {
+        files.push({ file, pageMode: 'all', firstN: '', range: '', knownPages: null, previewUrl: null });
+      }
     });
     syncFiles();
     renderFiles();
@@ -349,7 +497,7 @@
     if (clientErr) {
       event.preventDefault();
       showError(clientErr);
-      fileInput.focus();
+      if (!files.length) fileInput.focus();
       return;
     }
     if (!quoteValid) {

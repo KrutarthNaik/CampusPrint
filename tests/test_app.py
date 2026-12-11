@@ -2881,6 +2881,248 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertEqual(resp_live.status_code, 200)
             self.assertIn(b"[Test Mode]", resp_live.data)
 
+    def test_explicit_page_selection_modes_pricing_accuracy_and_checkout_totals(self):
+        with patch.dict(campusprint.app.config, {"UPLOAD_RATE_LIMIT": 100}):
+            self._run_explicit_page_selection_and_pricing_checks()
+
+    def _run_explicit_page_selection_and_pricing_checks(self):
+        self.login("other@example.test", "other-password")
+        with self.client.session_transaction() as s:
+            csrf = s["csrf"]
+
+        def quote_7p(**extra):
+            payload = {
+                "csrf": csrf,
+                "pdfs": (make_pdf(7), "seven-pages.pdf"),
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                **extra,
+            }
+            return self.client.post("/orders/quote", data=payload, headers={"Accept": "application/json"})
+
+        # Using B&W pricing of Rs 2/page (200 paise) on a 7-page PDF:
+        # 1. First 3 pages, 1 copy = Rs 6 (600 paise)
+        r_first3_1 = quote_7p(page_modes="first_n", first_n_pages="3", page_ranges="")
+        self.assertEqual(r_first3_1.status_code, 200)
+        q = r_first3_1.get_json()
+        self.assertEqual((q["selected_pages"], q["total_printed_pages"], q["rate_per_page_paise"], q["total_paise"], q["total"]), (3, 3, 200, 600, 6))
+        self.assertEqual(q["documents"][0]["page_range"], "1-3")
+        self.assertIn("First 3 pages", q["documents"][0]["selection_summary"])
+
+        # 2. First 3 pages, 2 copies = Rs 12 (1200 paise)
+        r_first3_2 = quote_7p(page_modes="first_n", first_n_pages="3", page_ranges="", copies="2")
+        self.assertEqual(r_first3_2.status_code, 200)
+        self.assertEqual((r_first3_2.json["selected_pages"], r_first3_2.json["total_printed_pages"], r_first3_2.json["total_paise"]), (3, 6, 1200))
+
+        # 3. Double-sided reduces sheets (2 sheets vs 3 single-sided) without cutting per-page Rs 6 charge
+        r_duplex = quote_7p(page_modes="first_n", first_n_pages="3", page_ranges="", sidedness="double")
+        self.assertEqual(r_duplex.status_code, 200)
+        self.assertEqual((r_duplex.json["single_sided_sheets"], r_duplex.json["double_sided_sheets"], r_duplex.json["sheets_saved"]), (3, 2, 1))
+        self.assertEqual(r_duplex.json["total_paise"], 600)
+
+        # 4. Custom page 3, 1 copy = Rs 2 (200 paise)
+        r_p3 = quote_7p(page_modes="custom", first_n_pages="", page_ranges="3")
+        self.assertEqual(r_p3.status_code, 200)
+        self.assertEqual((r_p3.json["selected_pages"], r_p3.json["total_paise"]), (1, 200))
+
+        # 5. Custom range 1-3, 1 copy = Rs 6 (600 paise)
+        r_1_3 = quote_7p(page_modes="custom", first_n_pages="", page_ranges="1-3")
+        self.assertEqual(r_1_3.status_code, 200)
+        self.assertEqual((r_1_3.json["selected_pages"], r_1_3.json["total_paise"]), (3, 600))
+
+        # 6. Custom pages 1,3,5, 1 copy = Rs 6 (600 paise)
+        r_135 = quote_7p(page_modes="custom", first_n_pages="", page_ranges="1,3,5")
+        self.assertEqual(r_135.status_code, 200)
+        self.assertEqual((r_135.json["selected_pages"], r_135.json["total_paise"]), (3, 600))
+
+        # 7. All 7 pages, 1 copy = Rs 14 (1400 paise)
+        r_all_1 = quote_7p(page_modes="all", first_n_pages="", page_ranges="")
+        self.assertEqual(r_all_1.status_code, 200)
+        self.assertEqual((r_all_1.json["selected_pages"], r_all_1.json["total_paise"]), (7, 1400))
+
+        # 8. All 7 pages, 3 copies = Rs 42 (4200 paise)
+        r_all_3 = quote_7p(page_modes="all", first_n_pages="", page_ranges="", copies="3")
+        self.assertEqual(r_all_3.status_code, 200)
+        self.assertEqual((r_all_3.json["selected_pages"], r_all_3.json["total_printed_pages"], r_all_3.json["total_paise"]), (7, 21, 4200))
+
+        # 9. Duplicate page selections in custom mode are not double-counted
+        r_dup1 = quote_7p(page_modes="custom", first_n_pages="", page_ranges="1,3,3,5")
+        self.assertEqual(r_dup1.status_code, 200)
+        self.assertEqual((r_dup1.json["selected_pages"], r_dup1.json["total_paise"], r_dup1.json["documents"][0]["page_range"]), (3, 600, "1,3,5"))
+
+        r_dup2 = quote_7p(page_modes="custom", first_n_pages="", page_ranges="1-3,2-4")
+        self.assertEqual(r_dup2.status_code, 200)
+        self.assertEqual((r_dup2.json["selected_pages"], r_dup2.json["total_paise"], r_dup2.json["documents"][0]["page_range"]), (4, 800, "1-4"))
+
+        # 10. Invalid first_n and custom page selections rejected (400)
+        for bad_kwargs in (
+            {"page_modes": "first_n", "first_n_pages": "0", "page_ranges": ""},
+            {"page_modes": "first_n", "first_n_pages": "8", "page_ranges": ""},
+            {"page_modes": "first_n", "first_n_pages": "", "page_ranges": ""},
+            {"page_modes": "first_n", "first_n_pages": "abc", "page_ranges": ""},
+            {"page_modes": "custom", "first_n_pages": "", "page_ranges": "0"},
+            {"page_modes": "custom", "first_n_pages": "", "page_ranges": "5-2"},
+            {"page_modes": "custom", "first_n_pages": "", "page_ranges": "1-8"},
+            {"page_modes": "custom", "first_n_pages": "", "page_ranges": ""},
+            {"page_modes": "custom", "first_n_pages": "", "page_ranges": "1;DROP"},
+        ):
+            bad_r = quote_7p(**bad_kwargs)
+            self.assertEqual(bad_r.status_code, 400, bad_kwargs)
+
+        # 11. Multi-document pricing combines distinct page modes + custom shop rates/binding/A4 surcharge accurately
+        self.login("shop@example.test", "shop-password")
+        self.post(
+            "/shop/settings/pricing",
+            bw_page_price="3.00",
+            color_page_price="8.00",
+            a4_surcharge="0.50",
+            a3_multiplier="2.00",
+            spiral_binding_price="25.00",
+            duplex_discount="0.00",
+        )
+        self.login("other@example.test", "other-password")
+        with self.client.session_transaction() as s:
+            csrf = s["csrf"]
+        r_multi = self.client.post(
+            "/orders/quote",
+            data={
+                "csrf": csrf,
+                "pdfs": [(make_pdf(7), "part1.pdf"), (make_pdf(5), "part2.pdf")],
+                "page_modes": ["first_n", "custom"],
+                "first_n_pages": ["3", ""],
+                "page_ranges": ["", "2,4"],
+                "copies": "2",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "spiral",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(r_multi.status_code, 200)
+        qm = r_multi.get_json()
+        # (3 + 2) selected pages = 5 pages x 2 copies = 10 printed pages x 350 paise = 3500 + binding (2500 x 2 = 5000) = 8500
+        self.assertEqual((qm["selected_pages"], qm["total_printed_pages"], qm["rate_per_page_paise"], qm["page_charge_paise"], qm["binding_charge_paise"], qm["total_paise"]), (5, 10, 350, 3500, 5000, 8500))
+
+        # Reset shop pricing back to Rs 2.00 B&W / Rs 0 A4 surcharge for Rs 6 checkout verification
+        self.login("shop@example.test", "shop-password")
+        self.post(
+            "/shop/settings/pricing",
+            bw_page_price="2.00",
+            color_page_price="8.00",
+            a4_surcharge="0.00",
+            a3_multiplier="2.00",
+            spiral_binding_price="30.00",
+            duplex_discount="0.00",
+        )
+        self.login("other@example.test", "other-password")
+        with self.client.session_transaction() as s:
+            csrf = s["csrf"]
+
+        # 12. Confirmed Rs 6 order (First 3 pages, 1 copy) sends 600 paise to Razorpay, ignoring tampered client amount
+        env = {"RAZORPAY_KEY_ID": "rzp_test_rs6", "RAZORPAY_KEY_SECRET": "sec_rs6_123456"}
+        with patch.dict(os.environ, env, clear=False):
+            upi_create = self.client.post(
+                "/orders",
+                data={
+                    "csrf": csrf,
+                    "pdfs": (make_pdf(7), "seven-pages-upi.pdf"),
+                    "page_modes": "first_n",
+                    "first_n_pages": "3",
+                    "page_ranges": "",
+                    "copies": "1",
+                    "mode": "bw",
+                    "paper_size": "A4",
+                    "sidedness": "single",
+                    "binding": "none",
+                    "payment_method": "UPI",
+                    "total": "1",
+                },
+                follow_redirects=True,
+            )
+            self.assertEqual(upi_create.status_code, 200)
+            with campusprint.app.app_context():
+                upi_oid = campusprint.db().execute("SELECT id, total_paise, selected_pages FROM orders ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual((upi_oid["total_paise"], upi_oid["selected_pages"]), (600, 3))
+                oid_val = upi_oid["id"]
+
+            seen_payloads = []
+            with patch.object(
+                campusprint,
+                "razorpay_request",
+                side_effect=lambda m, p, payload=None: (seen_payloads.append(payload), {"id": "order_rzp_600", "amount": 600, "currency": "INR", "status": "created"})[1],
+            ):
+                gw_order = self.post(f"/orders/{oid_val}/gateway/order")
+                self.assertEqual(gw_order.status_code, 200)
+                self.assertEqual(gw_order.json["amount"], 600)
+            self.assertEqual(seen_payloads[0]["amount"], 600)
+
+            sig = hmac.new(env["RAZORPAY_KEY_SECRET"].encode(), b"order_rzp_600|pay_rzp_600", hashlib.sha256).hexdigest()
+            with patch.object(
+                campusprint,
+                "razorpay_request",
+                return_value={"id": "pay_rzp_600", "order_id": "order_rzp_600", "amount": 600, "currency": "INR", "status": "captured", "captured": True, "livemode": False, "method": "upi"},
+            ):
+                self.assertEqual(self.post(f"/orders/{oid_val}/gateway/verify", razorpay_order_id="order_rzp_600", razorpay_payment_id="pay_rzp_600", razorpay_signature=sig).status_code, 200)
+            rcpt = self.client.get(f"/orders/{oid_val}/receipt")
+            self.assertIn(b"6.00", rcpt.data)
+
+            # Matching Cash at Pickup order (First 3 pages, 1 copy) = 600 paise end-to-end
+            with self.client.session_transaction() as s:
+                csrf = s["csrf"]
+            cash_create = self.client.post(
+                "/orders",
+                data={
+                    "csrf": csrf,
+                    "pdfs": (make_pdf(7), "seven-pages-cash.pdf"),
+                    "page_modes": "first_n",
+                    "first_n_pages": "3",
+                    "page_ranges": "",
+                    "copies": "1",
+                    "mode": "bw",
+                    "paper_size": "A4",
+                    "sidedness": "single",
+                    "binding": "none",
+                    "payment_method": "Cash",
+                },
+                follow_redirects=True,
+            )
+            self.assertEqual(cash_create.status_code, 200)
+            with campusprint.app.app_context():
+                cash_oid = campusprint.db().execute("SELECT id, total_paise FROM orders ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual(cash_oid["total_paise"], 600)
+                c_id = cash_oid["id"]
+
+            self.login("shop@example.test", "shop-password")
+            shop_view = self.client.get("/shop")
+            self.assertIn(b"6.00", shop_view.data)
+            # Advance the queued UPI order ahead of the Cash order in FIFO queue
+            self.assertEqual(self.post(f"/shop/{oid_val}/next").status_code, 200)
+            self.assertEqual(self.post(f"/shop/{oid_val}/next").status_code, 200)
+            self.assertEqual(self.post(f"/shop/{c_id}/accept-cash").status_code, 200)
+            self.assertEqual(self.post(f"/shop/{c_id}/next").status_code, 200)
+            self.assertEqual(self.post(f"/shop/{c_id}/next").status_code, 200)
+            settle = self.post(f"/shop/{c_id}/settle-cash", cash_received="10.00")
+            self.assertEqual(settle.status_code, 200)
+            self.assertIn(b"Change due: \xe2\x82\xb94.00", settle.data)
+            with campusprint.app.app_context():
+                settled = campusprint.db().execute("SELECT payment_amount_paise, cash_received_paise, cash_change_paise FROM orders WHERE id=?", (c_id,)).fetchone()
+                self.assertEqual(tuple(settled), (600, 1000, 400))
+
+            with campusprint.app.app_context():
+                campusprint.db().execute(
+                    "INSERT INTO users(name,email,password,role,status) VALUES(?,?,?,?,?)",
+                    ("Admin Monitor", "admin.price@example.test", generate_password_hash("AdminPricePass123!"), "admin", "active"),
+                )
+                campusprint.db().commit()
+            self.login("admin.price@example.test", "AdminPricePass123!")
+            plat = self.client.get("/admin/platform")
+            self.assertEqual(plat.status_code, 200)
+            self.assertIn(b"6.00", plat.data)
+
 
 if __name__ == "__main__":
     unittest.main()
