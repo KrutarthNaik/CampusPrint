@@ -1,7 +1,47 @@
 {% extends 'base.html' %}
 {% block content %}
+<section class="panel narrow" id="verify-qr-section" data-qr-scanner="shopkeeper" data-scan-url="{{ url_for('shop_scan_student_qr') }}" data-csrf="{{ csrf }}">
+  <p class="eyebrow">ORDER COLLECTION · CAMERA QR SCANNER</p>
+  <div class="split">
+    <h1>Scan or verify student pickup</h1>
+    <div class="nav">
+      <button type="button" data-qr-start>Scan Student QR</button>
+      <button type="button" class="secondary" data-qr-close hidden>Close camera</button>
+    </div>
+  </div>
+  <p class="muted">Camera access is requested only when you tap <strong>Scan Student QR</strong> (prefers the rear camera). External URLs and payment QRs are rejected.</p>
+
+  <div class="qr-scanner-box" data-qr-body hidden>
+    <div class="nav qr-controls">
+      <label class="compact-label" data-qr-camera-wrap hidden>Camera
+        <select data-qr-camera-select aria-label="Choose camera"></select>
+      </label>
+      <button type="button" class="secondary" data-qr-switch hidden>Switch camera</button>
+      <button type="button" class="secondary" data-qr-close>Cancel &amp; release camera</button>
+    </div>
+    <div id="shop-qr-reader" class="qr-reader" data-qr-reader aria-label="Shopkeeper camera QR scanner viewport"></div>
+    <label class="qr-upload-fallback">Upload QR image fallback
+      <input type="file" accept="image/*" data-qr-file>
+    </label>
+  </div>
+  <p class="muted" data-qr-status aria-live="polite">Use the camera scanner above, upload a QR image, or use the 6-digit / manual token forms below.</p>
+  <div data-qr-result aria-live="polite" hidden></div>
+</section>
+
+{% if collection_qr_data %}
+<section class="panel narrow" id="collection-qr-display">
+  <p class="eyebrow">SHOPKEEPER-AUTHORIZED COLLECTION QR · ORDER #{{ collection_qr_data.order.id }}</p>
+  <h2>Student confirmation QR ready</h2>
+  <p>Show this QR to <strong>{{ collection_qr_data.order.student_name }}</strong> ({{ collection_qr_data.order.student_email }}) to let them scan &amp; confirm collection on their own device.</p>
+  <div class="pickup-code">
+    <img src="{{ collection_qr_data.qr }}" alt="Authorized collection QR for order {{ collection_qr_data.order.id }}" width="220" height="220">
+    <p class="muted">Single-use collection QR (authorized by shopkeeper · valid until <time data-eta="{{ collection_qr_data.expires }}">{{ collection_qr_data.expires }}</time>). Payment status: <strong>{{ collection_qr_data.order.payment_method }} · {{ collection_qr_data.order.payment }}</strong>.</p>
+  </div>
+</section>
+{% endif %}
+
 <section class="panel narrow" id="verify-pin-section">
-  <p class="eyebrow">ORDER COLLECTION · NUMERIC VERIFICATION</p><h1>Verify 6-digit pickup code</h1>
+  <p class="eyebrow">NUMERIC VERIFICATION FALLBACK</p><h2>Verify 6-digit pickup code</h2>
   <p>Enter the student's 6-digit pickup code from their ready order details or notification (valid {{ pin_ttl_minutes or 15 }} minutes, single use).</p>
   <form method="post" action="{{ url_for('pickup_verify_code') }}" id="pickup-pin-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -45,26 +85,22 @@
   {% endif %}
 </section>
 
-<section class="panel narrow" id="verify-qr-section">
-  <p class="eyebrow">QR &amp; TOKEN COLLECTION</p><h2>Scan or enter QR pickup token</h2>
-  <p>Codes are single use and expire after 15 minutes. Camera scanning requires browser permission; manual entry is always available.</p>
-  <button id="start-scan" type="button" class="secondary">Start QR scanner</button>
-  <p id="scan-status" class="muted" aria-live="polite">You can enter the QR pickup token below.</p>
-  <video id="scan-video" playsinline hidden aria-label="Camera preview for pickup QR scanning"></video>
+<section class="panel narrow" id="verify-qr-manual-section">
+  <p class="eyebrow">MANUAL QR TOKEN FALLBACK</p><h2>Enter pickup QR token manually</h2>
   <form method="post" action="{{ url_for('pickup_lookup') }}" id="pickup-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>QR / pickup token<input id="pickup-code" name="code" autocomplete="off" maxlength="100" required></label>
+    <label>QR / pickup token<input id="pickup-code" name="code" autocomplete="off" maxlength="140" required></label>
     <button class="secondary">Validate QR pickup token</button>
   </form>
   {% if review %}
   <section class="panel" aria-live="polite"><h2>Order #{{ review.id }}</h2>
     <p>Student: {{ review.student_name }}</p><p>Document: {{ review.filename }}</p>
     <p>Amount: ₹{{ money(review.total_paise) }}</p><p>Payment: {{ review.payment_method }} · {{ review.payment }}</p>
-    {% if review.payment_method=='Cash' %}<p>Cash received: ₹{{ money(review.cash_received_paise) }} · Change: ₹{{ money(review.cash_change_paise or 0) }}</p>{% endif %}
+    {% if review.payment_method=='Cash' and review.cash_received_paise is not none %}<p>Cash received: ₹{{ money(review.cash_received_paise) }} · Change: ₹{{ money(review.cash_change_paise or 0) }}</p>{% endif %}
     <p>Order status: {{ review.status }}</p>
-    <form method="post" action="{{ url_for('pickup_confirm') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="code" value="{{ code }}"><button>Confirm collection</button></form>
+    <form method="post" action="{{ url_for('pickup_confirm') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="code" value="{{ code }}"><button>Confirm Delivery</button></form>
   </section>
   {% endif %}
 </section>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='pickup.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='vendor/html5-qrcode.min.js') }}" defer></script><script src="{{ url_for('static',filename='qr_scanner.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

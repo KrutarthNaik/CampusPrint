@@ -1,5 +1,5 @@
 /* CampusPrint Service Worker — public static assets & offline fallback only. */
-const CACHE_VERSION = 'campusprint-static-v1';
+const CACHE_VERSION = 'campusprint-static-v2';
 
 const PRECACHE_ASSETS = [
   '/offline',
@@ -24,9 +24,11 @@ const ALLOWED_STATIC_PATHS = new Set([
   '/static/notifications.js',
   '/static/payment.js',
   '/static/pickup.js',
+  '/static/qr_scanner.js',
   '/static/queue.js',
   '/static/receipt.js',
   '/static/upload.js',
+  '/static/vendor/html5-qrcode.min.js',
   '/static/icons/icon.svg',
   '/static/icons/icon-192.png',
   '/static/icons/icon-512.png',

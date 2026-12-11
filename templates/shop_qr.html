@@ -1,0 +1,36 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">SHOPKEEPER PORTAL · SHOP #{{ shop_info.id }}</p>
+<div class="split no-print">
+  <h1>Shop identification QR code</h1>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('shop') }}">Back to dashboard</a>
+    <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan Student QR</a>
+    <a class="button secondary" href="{{ url_for('shop_account') }}">Shop details</a>
+  </div>
+</div>
+
+<section class="panel narrow shop-qr-poster">
+  <p class="eyebrow">CAMPUSPRINT REGISTERED SHOP QR</p>
+  <h2>{{ shop_info.name }}</h2>
+  <p class="muted">
+    {% if shop_info.location %}{{ shop_info.location }}{% endif %}
+    {% if shop_info.address %}{% if shop_info.location %} · {% endif %}{{ shop_info.address }}{% endif %}
+    {% if shop_hours %} · Hours {{ shop_hours.open_time }}–{{ shop_hours.close_time }}{% endif %}
+  </p>
+  <div class="pickup-code">
+    <img src="{{ shop_qr_uri }}" alt="Shop identification QR code for {{ shop_info.name }}" width="260" height="260">
+    <p class="muted">Students can tap <strong>Scan Shop QR</strong> on their Student Print Desk to inspect live pricing, printer capabilities, and opening hours.</p>
+    <p class="muted">Format: Registered Shop ID QR (distinct from order pickup &amp; payment QRs).</p>
+  </div>
+  <div class="nav no-print">
+    <button id="print-shop-qr-btn" type="button">Print shop QR poster</button>
+    <a class="button secondary" href="{{ url_for('shop_qr_download') }}">Download QR (SVG)</a>
+    <form method="post" action="{{ url_for('shop_qr_regenerate') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="secondary" data-confirm="Generate a new shop QR code? Printed posters using the old QR will stop working.">Regenerate shop QR</button>
+    </form>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='qr_scanner.js') }}" defer></script>{% endblock %}

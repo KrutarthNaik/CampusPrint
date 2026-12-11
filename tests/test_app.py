@@ -4056,6 +4056,216 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertIn("no-store", shop_resp.headers.get("Cache-Control", ""))
         self.assertEqual(self.client.get("/student").status_code, 403)
 
+    def test_camera_qr_scanning_shop_qr_collection_qr_and_security_guards(self):
+        # 1. Verify self-hosted html5-qrcode, qr_scanner.js & SW static cache allowlist
+        vendor_resp = self.client.get("/static/vendor/html5-qrcode.min.js")
+        self.assertEqual(vendor_resp.status_code, 200)
+        self.assertIn(b"Html5Qrcode", vendor_resp.data)
+        vendor_resp.close()
+        scanner_js_resp = self.client.get("/static/qr_scanner.js")
+        self.assertEqual(scanner_js_resp.status_code, 200)
+        self.assertIn(b"facingMode", scanner_js_resp.data)
+        self.assertIn(b"scanFile", scanner_js_resp.data)
+        scanner_js_resp.close()
+        sw_resp = self.client.get("/sw.js")
+        self.assertIn(b"/static/vendor/html5-qrcode.min.js", sw_resp.data)
+        self.assertIn(b"/static/qr_scanner.js", sw_resp.data)
+        sw_resp.close()
+
+        # 2. Shopkeeper configures shop details, prints/downloads unique Shop ID QR & rotates it cleanly
+        self.login("shop@example.test", "shop-password")
+        self.post(
+            "/shop/account/shop-profile",
+            shop_name="Central Scanner Hub",
+            location="Main Quad",
+            address="Room 101",
+            contact_phone="9800001111",
+            contact_email="shop@example.test",
+            latitude="19.076000",
+            longitude="72.877700",
+            next="shop",
+        )
+        qr_page = self.client.get("/shop/qr")
+        self.assertEqual(qr_page.status_code, 200)
+        self.assertIn(b"Central Scanner Hub", qr_page.data)
+        self.assertIn(b"Print shop QR poster", qr_page.data)
+        dl_resp = self.client.get("/shop/qr/download")
+        self.assertEqual(dl_resp.status_code, 200)
+        self.assertIn("image/svg+xml", dl_resp.headers["Content-Type"])
+        self.assertIn(b"<svg", dl_resp.data)
+        with campusprint.app.app_context():
+            shop1_id = campusprint.db().execute("SELECT id FROM shops WHERE owner_id=1").fetchone()["id"]
+            old_shop_qr_id = campusprint.db().execute("SELECT qr_code_id FROM shops WHERE id=?", (shop1_id,)).fetchone()["qr_code_id"]
+        old_shop_payload = f"CAMPUSPRINT:SHOP:v1:{old_shop_qr_id}"
+
+        # Regenerate shop QR -> old QR invalidated immediately
+        self.assertEqual(self.post("/shop/qr/regenerate").status_code, 200)
+        with campusprint.app.app_context():
+            new_shop_qr_id = campusprint.db().execute("SELECT qr_code_id FROM shops WHERE id=?", (shop1_id,)).fetchone()["qr_code_id"]
+        self.assertNotEqual(old_shop_qr_id, new_shop_qr_id)
+        new_shop_payload = f"CAMPUSPRINT:SHOP:v1:{new_shop_qr_id}"
+
+        # 3. Student UI renders camera QR scanner & fallback upload; scans valid Shop QR, rejects rotated/malicious/payment QRs
+        self.login("other@example.test", "other-password")
+        stu_html = self.client.get("/student").data
+        self.assertIn(b"Scan Shop QR", stu_html)
+        self.assertIn(b"data-qr-file", stu_html)
+        self.assertIn(b"html5-qrcode.min.js", stu_html)
+
+        self.assertEqual(self.post("/student/qr/scan", qr_data=old_shop_payload).status_code, 400)
+        self.assertEqual(self.post("/student/qr/scan", qr_data="https://evil.example/phish").status_code, 400)
+        self.assertEqual(self.post("/student/qr/scan", qr_data="upi://pay?pa=fraud@upi&am=999").status_code, 400)
+        self.assertEqual(self.post("/student/qr/scan", qr_data="razorpay_qr_fake_payment_123").status_code, 400)
+
+        scan_shop_resp = self.post("/student/qr/scan", qr_data=new_shop_payload)
+        self.assertEqual(scan_shop_resp.status_code, 200)
+        shop_json = scan_shop_resp.get_json()
+        self.assertEqual(shop_json["type"], "shop")
+        self.assertEqual(shop_json["shop"]["name"], "Central Scanner Hub")
+        self.assertEqual(shop_json["pricing"]["bw_rupees"], "2.00")
+        self.assertTrue(len(shop_json["printers"]) >= 1)
+
+        # Create a 2nd shop via Admin for wrong-shop QR isolation check
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin.qr@example.test", "ADMIN_PASSWORD": "AdminQrPass123!"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+        self.login("admin.qr@example.test", "AdminQrPass123!")
+        self.post("/admin/shopkeepers", name="Second QR Shop", email="shop2.qr@example.test", password="shop2-qr-password")
+
+        # 4. UPI order: Shopkeeper scans Student Pickup QR (CAMPUSPRINT:PICKUP:v1:<token>), verifies, collects & invalidates all credentials
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="UPI")
+        self.create_order(payment_method="Cash")
+        with campusprint.app.app_context():
+            oids = [r[0] for r in campusprint.db().execute("SELECT id FROM orders ORDER BY id ASC").fetchall()]
+        upi_oid_shop_scan, upi_oid_student_collect, cash_oid = oids
+
+        for oid, ref in ((upi_oid_shop_scan, "CAM-QR-UPI-1"), (upi_oid_student_collect, "CAM-QR-UPI-2")):
+            self.post(f"/orders/{oid}/payment", reference=ref)
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{upi_oid_shop_scan}/verify")
+        self.post(f"/shop/{upi_oid_shop_scan}/next")
+        with patch.object(campusprint.secrets, "randbelow", return_value=135790):
+            self.post(f"/shop/{upi_oid_shop_scan}/next")  # Ready + PIN 135790
+
+        self.post(f"/shop/{upi_oid_student_collect}/verify")
+        self.post(f"/shop/{upi_oid_student_collect}/next")
+        with patch.object(campusprint.secrets, "randbelow", return_value=246801):
+            self.post(f"/shop/{upi_oid_student_collect}/next")  # Ready + PIN 246801
+
+        self.post(f"/shop/{cash_oid}/accept-cash")
+        self.post(f"/shop/{cash_oid}/next")
+        with patch.object(campusprint.secrets, "randbelow", return_value=554433):
+            self.post(f"/shop/{cash_oid}/next")  # Cash Ready unpaid
+
+        # Unpaid Cash order cannot issue collection QR or confirm pickup
+        self.assertEqual(self.post(f"/shop/{cash_oid}/collection-qr").status_code, 400)
+
+        # Student issues Pickup QR for Order 1; verify SVG encodes prefixed CAMPUSPRINT:PICKUP:v1:<tok>
+        self.login("other@example.test", "other-password")
+        pickup_tok = "cam-qr-pickup-token-123456"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=pickup_tok):
+            gen_qr = self.post(f"/orders/{upi_oid_shop_scan}/pickup-token")
+        self.assertEqual(gen_qr.status_code, 200)
+        # Student cannot redeem their own pickup QR at shopkeeper endpoint
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}").status_code, 403)
+        # Student cannot redeem Pickup QR or arbitrary QR at /student/qr/scan
+        self.assertEqual(self.post("/student/qr/scan", qr_data=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}").status_code, 400)
+
+        # Wrong shopkeeper rejected (403)
+        self.login("shop2.qr@example.test", "shop2-qr-password")
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}").status_code, 403)
+
+        # Assigned shopkeeper checks camera-denied & manual fallbacks on /shop/pickup; rejects malicious/payment/shop QRs
+        self.login("shop@example.test", "shop-password")
+        pk_page = self.client.get("/shop/pickup")
+        self.assertIn(b"Scan Student QR", pk_page.data)
+        self.assertIn(b"data-qr-file", pk_page.data)
+        self.assertIn(b"pickup-pin-code", pk_page.data)
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data="https://malicious.invalid").status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data="upi://pay?pa=bad@upi").status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data=new_shop_payload).status_code, 400)
+
+        # Expired QR scan rejected (400)
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET pickup_token_expires_at=? WHERE id=?", (int(time.time()) - 5, upi_oid_shop_scan))
+            campusprint.db().commit()
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}").status_code, 400)
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET pickup_token_expires_at=? WHERE id=?", (int(time.time()) + 600, upi_oid_shop_scan))
+            campusprint.db().commit()
+
+        # Valid Shopkeeper QR scan returns order details; Confirm Delivery marks Collected & invalidates QR + PIN
+        scan_ok = self.post("/shop/pickup/scan-qr", qr_data=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}")
+        self.assertEqual(scan_ok.status_code, 200)
+        scan_json = scan_ok.get_json()
+        self.assertEqual(scan_json["order_id"], upi_oid_shop_scan)
+        self.assertEqual(scan_json["payment"], "Verified")
+        self.assertTrue(scan_json["delivery_ready"])
+
+        confirm_qr = self.post("/shop/pickup/confirm", code=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}")
+        self.assertEqual(confirm_qr.status_code, 200)
+        self.assertIn(b"Final payment receipt", confirm_qr.data)
+        # Duplicate scan & old 6-digit PIN both blocked after collection
+        self.assertEqual(self.post("/shop/pickup/scan-qr", qr_data=f"CAMPUSPRINT:PICKUP:v1:{pickup_tok}").status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/confirm", code=pickup_tok).status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="135790").status_code, 400)
+
+        # 5. Cash order QR scan enforcement: attach token on unpaid Cash order -> scan requires cash settlement -> block confirm until settled
+        cash_tok = "cash-qr-scan-token-123456"
+        with campusprint.app.app_context():
+            campusprint.db().execute(
+                "UPDATE orders SET pickup_token_hash=?, pickup_token_expires_at=? WHERE id=?",
+                (campusprint.pickup_digest(cash_tok), int(time.time()) + 600, cash_oid),
+            )
+            campusprint.db().commit()
+        cash_scan = self.post("/shop/pickup/scan-qr", qr_data=f"CAMPUSPRINT:PICKUP:v1:{cash_tok}").get_json()
+        self.assertTrue(cash_scan["needs_cash_settlement"])
+        self.assertFalse(cash_scan["delivery_ready"])
+        self.assertEqual(self.post("/shop/pickup/confirm", code=f"CAMPUSPRINT:PICKUP:v1:{cash_tok}").status_code, 400)
+        settled_qr = self.post(f"/shop/{cash_oid}/settle-cash", cash_received="10.00", return_to="pickup_qr", qr_token=cash_tok)
+        self.assertEqual(settled_qr.status_code, 200)
+        self.assertIn(b"Confirm Delivery", settled_qr.data)
+        self.assertEqual(self.post("/shop/pickup/confirm", code=f"CAMPUSPRINT:PICKUP:v1:{cash_tok}").status_code, 200)
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="554433").status_code, 400)
+
+        # 6. Shopkeeper issues authorized Order Collection QR (CAMPUSPRINT:COLLECT:v1:...) -> owning student scans & collects; unrelated student blocked (403)
+        collect_tok = "collect-qr-authorized-123456"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=collect_tok):
+            issued_collect = self.post(f"/shop/{upi_oid_student_collect}/collection-qr")
+        self.assertEqual(issued_collect.status_code, 200)
+        self.assertIn(b"Student confirmation QR ready", issued_collect.data)
+
+        # Register another student -> must get 403 scanning someone else's collection QR
+        self.post("/register", name="Wrong Student QR", email="wrong.qr@example.test", password="wrong-qr-password")
+        self.login("wrong.qr@example.test", "wrong-qr-password")
+        self.assertEqual(self.post("/student/qr/scan", qr_data=f"CAMPUSPRINT:COLLECT:v1:{collect_tok}").status_code, 403)
+
+        # Owning student scans expired -> 400, then valid -> 200 Collected, receipt preserved, PDF cleaned, and 6-digit PIN invalidated
+        self.login("other@example.test", "other-password")
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET collection_qr_expires_at=? WHERE id=?", (int(time.time()) - 5, upi_oid_student_collect))
+            campusprint.db().commit()
+        self.assertEqual(self.post("/student/qr/scan", qr_data=f"CAMPUSPRINT:COLLECT:v1:{collect_tok}").status_code, 400)
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE orders SET collection_qr_expires_at=? WHERE id=?", (int(time.time()) + 600, upi_oid_student_collect))
+            campusprint.db().commit()
+        collected_resp = self.post("/student/qr/scan", qr_data=f"CAMPUSPRINT:COLLECT:v1:{collect_tok}")
+        self.assertEqual(collected_resp.status_code, 200)
+        self.assertEqual(collected_resp.get_json()["type"], "collected")
+        # Duplicate student collection QR scan rejected (400) & PIN invalidated
+        self.assertEqual(self.post("/student/qr/scan", qr_data=f"CAMPUSPRINT:COLLECT:v1:{collect_tok}").status_code, 400)
+        with campusprint.app.app_context():
+            row2 = campusprint.db().execute("SELECT status, pickup_pin_hash, collection_qr_hash, files_deleted_at FROM orders WHERE id=?", (upi_oid_student_collect,)).fetchone()
+            self.assertEqual(row2["status"], "Collected")
+            self.assertIsNone(row2["pickup_pin_hash"])
+            self.assertIsNone(row2["collection_qr_hash"])
+            self.assertTrue(row2["files_deleted_at"])
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="246801").status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

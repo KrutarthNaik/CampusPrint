@@ -18,6 +18,7 @@
     <div class="nav nearby-controls">
       <button id="find-nearby-btn" type="button">Find Nearby Printers</button>
       <button id="refresh-compare-btn" type="button" class="secondary">Compare shops</button>
+      <button id="open-student-qr-btn" type="button" class="secondary" data-student-qr-anchor>Scan Shop / Collection QR</button>
       <button id="clear-location-btn" type="button" class="secondary" hidden>Clear location</button>
       <label class="compact-label">Sort by
         <select id="compare-sort">
@@ -50,6 +51,33 @@
     <summary id="nearby-unavailable-summary">Unavailable or incompatible printers</summary>
     <div id="nearby-unavailable" class="compare-unavailable-list"></div>
   </details>
+  <section id="student-qr-scanner" class="qr-scanner-panel" data-qr-scanner="student" data-scan-url="{{ url_for('student_scan_qr') }}" data-csrf="{{ csrf }}" aria-label="Student camera QR scanner">
+    <div class="split">
+      <div>
+        <h3>Camera QR scanner</h3>
+        <p class="muted">Scan a CampusPrint Shop QR to inspect rates and printers, or scan a shopkeeper-authorized collection QR at the counter.</p>
+      </div>
+      <div class="nav">
+        <button id="scan-shop-qr-btn" type="button" data-qr-start>Scan Shop QR</button>
+        <button type="button" class="secondary" data-qr-close hidden>Close camera</button>
+      </div>
+    </div>
+    <div class="qr-scanner-box" data-qr-body hidden>
+      <div class="nav qr-controls">
+        <label class="compact-label" data-qr-camera-wrap hidden>Camera
+          <select data-qr-camera-select aria-label="Choose camera"></select>
+        </label>
+        <button type="button" class="secondary" data-qr-switch hidden>Switch camera</button>
+        <button type="button" class="secondary" data-qr-close>Cancel &amp; release camera</button>
+      </div>
+      <div id="student-qr-reader" class="qr-reader" data-qr-reader aria-label="Student camera QR scanner viewport"></div>
+      <label class="qr-upload-fallback">Upload QR image fallback
+        <input type="file" accept="image/*" data-qr-file>
+      </label>
+    </div>
+    <p class="muted" data-qr-status aria-live="polite">Camera permission is requested only when you tap Scan Shop QR.</p>
+    <div data-qr-result aria-live="polite" hidden></div>
+  </section>
 </section>
 <div class="layout">
   <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}">
@@ -220,4 +248,4 @@
   </section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='copy_code.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='copy_code.js') }}" defer></script><script src="{{ url_for('static',filename='vendor/html5-qrcode.min.js') }}" defer></script><script src="{{ url_for('static',filename='qr_scanner.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

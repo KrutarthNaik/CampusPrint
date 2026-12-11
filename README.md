@@ -88,6 +88,10 @@ CampusPrint ships as an installable Progressive Web App (`/manifest.webmanifest`
   - **macOS Safari:** File -> **Add to Dock**.
   - **Standalone mode:** When launched as an installed app, install buttons and guides are hidden automatically.
 - **Security & cache boundaries:** The service worker (`static/sw.js`) caches only explicitly allowlisted public static assets (`style.css`, JS scripts, app icons, `/manifest.webmanifest`) and the static `/offline` fallback. Authenticated HTML, PDFs, student records, 6-digit/QR pickup codes, Razorpay Checkout requests, and state-changing POST requests are never cached or queued offline; orders, payments, and pickup confirmations require an active server connection.
+- **Camera QR Scanner (`html5-qrcode` + Fallbacks):**
+  - Shopkeepers (**Scan Student QR** on `/shop` and `/shop/pickup`) and students (**Scan Shop QR** on `/student`) trigger camera permission on demand, prefer the rear camera, support switching cameras, allow QR image upload fallback, and release camera tracks on close/navigation.
+  - Three distinct QR formats prevent cross-purpose confusion or arbitrary URL/payment QR execution: registered shop IDs (`CAMPUSPRINT:SHOP:v1:<code>`), single-use student pickup tokens (`CAMPUSPRINT:PICKUP:v1:<token>`), and shopkeeper-authorized collection QRs (`CAMPUSPRINT:COLLECT:v1:<token>`).
+  - Mobile browsers and installed PWAs require **HTTPS** (or `localhost` on the development PC) and granted camera permissions for live camera streaming; QR image upload and manual 6-digit pickup codes remain available as fallbacks. Note: live physical rear/front camera hardware focus and iOS/Android Safari camera permission dialogs require verification on physical devices rather than automated headless tests.
 
 ## Production Deployment, Storage, Cleanup & Backups
 - **Configuration:** Copy [`.env.example`](.env.example) to `.env` (never commit `.env` or real secrets). Set `CAMPUSPRINT_ENV=production`, `SECRET_KEY` (>= 32 chars), `SESSION_COOKIE_SECURE=1`, and `TRUST_PROXY_HEADERS=1` behind HTTPS.
