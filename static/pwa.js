@@ -50,13 +50,17 @@
     return `In Chrome or Chromium-based browsers, open the browser menu or address bar install icon and choose "Install CampusPrint" (or "Add to Home screen").${httpsNote}`;
   };
 
+  const heroInstallTriggers = Array.from(document.querySelectorAll('[data-pwa-install-trigger]'));
+
   const syncInstallVisibility = () => {
     if (isStandaloneMode()) {
       if (installBtn) installBtn.hidden = true;
       if (helpBtn) helpBtn.hidden = true;
       if (guidePanel) guidePanel.hidden = true;
+      heroInstallTriggers.forEach((btn) => { btn.hidden = true; });
       return;
     }
+    heroInstallTriggers.forEach((btn) => { btn.hidden = false; });
     if (deferredPrompt) {
       if (installBtn) installBtn.hidden = false;
       if (helpBtn) helpBtn.hidden = true;
@@ -79,6 +83,7 @@
     if (installBtn) installBtn.hidden = true;
     if (helpBtn) helpBtn.hidden = true;
     if (guidePanel) guidePanel.hidden = true;
+    heroInstallTriggers.forEach((btn) => { btn.hidden = true; });
   });
 
   if (window.matchMedia) {
@@ -122,6 +127,18 @@
       if (helpBtn) helpBtn.setAttribute('aria-expanded', 'false');
     });
   }
+
+  heroInstallTriggers.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (deferredPrompt && installBtn) {
+        installBtn.click();
+      } else if (guidePanel) {
+        if (guideSteps) guideSteps.textContent = browserInstallCopy();
+        guidePanel.hidden = false;
+        guidePanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
+  });
 
   const updateConnectionBanner = () => {
     if (!connBanner) return;
