@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static',filename='vendor/leaflet/leaflet.css') }}">{% endblock %}
 {% block content %}
 {% set gw_info = gateway_info if (gateway_info is defined and gateway_info) else {'enabled': False, 'mode': 'unconfigured', 'is_test': False} %}
 <p class="eyebrow">STUDENT WORKSPACE</p>
@@ -9,14 +10,14 @@
   <div class="panel">Profile &amp; support<strong>{{ student_profile.roll_number or student_profile.department or 'Student profile' }}</strong><span class="muted"><a href="{{ url_for('student_account') }}">Edit profile &amp; password</a> · <a href="{{ url_for('student_complaints') }}">{{ open_complaints_count }} open complaints</a></span></div>
 </section>
 <p class="notice" id="shop-availability">Shop availability: {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}{% if selected_shop and (selected_shop.location or selected_shop.address) %}<br><span class="muted">{{ selected_shop.name }}{% if selected_shop.location %} · {{ selected_shop.location }}{% endif %}{% if selected_shop.address %} · {{ selected_shop.address }}{% endif %}{% if selected_shop.latitude is not none and selected_shop.longitude is not none %} · <a href="https://www.openstreetmap.org/?mlat={{ selected_shop.latitude }}&amp;mlon={{ selected_shop.longitude }}#map=17/{{ selected_shop.latitude }}/{{ selected_shop.longitude }}" target="_blank" rel="noopener">View shop location</a>{% endif %}</span>{% endif %}</p>
-<section class="panel nearby-panel" id="nearby-discovery" aria-label="Smart nearby print shop and printer comparison">
+<section class="panel nearby-panel" id="nearby-discovery" aria-label="Smart nearby print shop and printer comparison" data-tile-url="{{ map_cfg.tile_url }}" data-map-attribution="{{ map_cfg.attribution }}" data-search-attribution="{{ map_cfg.search_attribution }}" data-external-enabled="{{ '1' if map_cfg.external_enabled else '0' }}" data-external-autocomplete="{{ '1' if map_cfg.external_autocomplete else '0' }}">
   <div class="split nearby-header">
     <div>
       <h2>Compare nearby print shops &amp; printers</h2>
       <p class="muted">Compare active shops and compatible printers by exact order cost, queue workload, availability, and estimated walking time.</p>
     </div>
     <div class="nav nearby-controls">
-      <button id="find-nearby-btn" type="button">Find Nearby Printers</button>
+      <button id="find-nearby-btn" type="button">Use My Current Location</button>
       <button id="refresh-compare-btn" type="button" class="secondary">Compare shops</button>
       <button id="open-student-qr-btn" type="button" class="secondary" data-student-qr-anchor>Scan Shop / Collection QR</button>
       <button id="clear-location-btn" type="button" class="secondary" hidden>Clear location</button>
@@ -30,9 +31,26 @@
       </label>
     </div>
   </div>
-  <p class="muted" id="nearby-location-status" aria-live="polite">Your location is optional and never stored. Click Find Nearby Printers to measure distances once, or expand manual location fallback below.</p>
+  <div class="location-search-bar">
+    <div class="location-search-row">
+      <label>Search registered shop, address, college, area, landmark, or PIN code
+        <input id="student-location-search" type="search" autocomplete="off" maxlength="200" placeholder="Type a shop name for instant matches, or press Search for external addresses">
+      </label>
+      <button id="student-address-search-btn" type="button" class="secondary">Search address</button>
+    </div>
+    <p class="muted" id="student-search-hint">Registered CampusPrint shops appear instantly while typing. External address lookup runs on Search ({{ map_cfg.search_attribution }}).</p>
+    <div id="student-search-results" class="search-results-box" aria-live="polite" hidden></div>
+  </div>
+  <p class="muted" id="nearby-location-status" aria-live="polite">Your location is optional and never stored. Use current location, search an address, click the map, or drag the blue pin to compare distances.</p>
+  <div id="nearby-leaflet-wrap" class="location-map">
+    <div class="split">
+      <span class="muted">Interactive map · Blue pin = your temporary reference point (draggable) · Green/Amber = registered shops</span>
+      <span class="muted">{{ map_cfg.attribution }}</span>
+    </div>
+    <div id="nearby-leaflet-map" class="leaflet-map-canvas" aria-label="Interactive nearby print shops and reference location map"></div>
+  </div>
   <details id="manual-location-box" class="refund-box">
-    <summary>Manual location fallback &amp; campus map (optional)</summary>
+    <summary>Manual coordinates &amp; offline grid fallback (optional)</summary>
     <div class="filter-grid">
       <label>Latitude<input id="manual-lat" type="number" step="0.000001" min="-90" max="90" placeholder="e.g. 19.076000"></label>
       <label>Longitude<input id="manual-lng" type="number" step="0.000001" min="-180" max="180" placeholder="e.g. 72.877700"></label>
@@ -41,7 +59,7 @@
       </div>
     </div>
     <div class="location-map" id="nearby-map-wrap" hidden>
-      <p class="muted">Click anywhere on the coordinate map to set a temporary search point, or compare shop pins alongside your position.</p>
+      <p class="muted">Fallback coordinate grid — click anywhere to set a temporary search point.</p>
       <svg id="nearby-map-svg" class="location-svg" viewBox="0 0 360 190" role="img" aria-label="Interactive temporary campus printer distance map"></svg>
     </div>
   </details>
@@ -248,4 +266,4 @@
   </section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='copy_code.js') }}" defer></script><script src="{{ url_for('static',filename='vendor/html5-qrcode.min.js') }}" defer></script><script src="{{ url_for('static',filename='qr_scanner.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='vendor/leaflet/leaflet.js') }}" defer></script><script src="{{ url_for('static',filename='upload.js') }}" defer></script><script src="{{ url_for('static',filename='nearby.js') }}" defer></script><script src="{{ url_for('static',filename='copy_code.js') }}" defer></script><script src="{{ url_for('static',filename='vendor/html5-qrcode.min.js') }}" defer></script><script src="{{ url_for('static',filename='qr_scanner.js') }}" defer></script><script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

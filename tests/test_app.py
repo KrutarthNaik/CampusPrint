@@ -4266,6 +4266,219 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.login("shop@example.test", "shop-password")
         self.assertEqual(self.post("/shop/pickup/verify-code", pin_code="246801").status_code, 400)
 
+    def test_searchable_addresses_geocoding_policy_and_synchronized_locations(self):
+        campusprint._GEOCODE_CACHE.clear()
+        campusprint._GEOCODE_LAST_TS = 0.0
+
+        # 1. Verify Leaflet assets & PWA static allowlist + CSP tile policy
+        for path, marker in (
+            ("/static/vendor/leaflet/leaflet.js", b"divIcon"),
+            ("/static/vendor/leaflet/leaflet.css", b"leaflet-container"),
+            ("/static/nearby.js", b"AbortController"),
+            ("/static/location_picker.js", b"AbortController"),
+        ):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 200)
+            self.assertIn(marker, r.data)
+            r.close()
+        sw_r = self.client.get("/sw.js")
+        self.assertIn(b"/static/vendor/leaflet/leaflet.js", sw_r.data)
+        self.assertIn(b"/static/vendor/leaflet/leaflet.css", sw_r.data)
+        self.assertNotIn(b"'/api/locations/search'", sw_r.data)
+        sw_r.close()
+
+        # 2. Create two shops + inactive shop; test confirmation enforcement & cross-shop isolation
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin.geo@example.test", "ADMIN_PASSWORD": "AdminGeoPass123!"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+        self.login("admin.geo@example.test", "AdminGeoPass123!")
+        self.post("/admin/shopkeepers", name="North Gate Print", email="shop2.geo@example.test", password="shop2-geo-password")
+        self.post("/admin/shopkeepers", name="Inactive Shop", email="shop3.geo@example.test", password="shop3-geo-password")
+        with campusprint.app.app_context():
+            shop3_id = campusprint.db().execute("SELECT id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='shop3.geo@example.test')").fetchone()["id"]
+        self.post(f"/admin/shops/{shop3_id}/toggle")  # deactivate shop 3
+
+        # Shop 1 updates location: confirmation required blocks unconfirmed submit (400), confirmed persists (200)
+        self.login("shop@example.test", "shop-password")
+        unconfirmed = self.post(
+            "/shop/account/shop-profile",
+            shop_name="Central Engineering Print",
+            location="Main Block",
+            address="Room 12, Main Campus Road, 400001",
+            contact_phone="9800002222",
+            contact_email="shop@example.test",
+            latitude="19.076000",
+            longitude="72.877700",
+            location_confirmation_required="1",
+            next="shop",
+        )
+        self.assertEqual(unconfirmed.status_code, 400)
+        self.assertIn(b"Confirm the shop address", unconfirmed.data)
+
+        confirmed = self.post(
+            "/shop/account/shop-profile",
+            shop_name="Central Engineering Print",
+            location="Main Block",
+            address="Room 12, Main Campus Road, 400001",
+            contact_phone="9800002222",
+            contact_email="shop@example.test",
+            latitude="19.076000",
+            longitude="72.877700",
+            location_confirmation_required="1",
+            confirm_location="1",
+            next="shop",
+        )
+        self.assertEqual(confirmed.status_code, 200)
+        with campusprint.app.app_context():
+            s1 = campusprint.db().execute("SELECT id, name, address, latitude, longitude FROM shops WHERE owner_id=1").fetchone()
+            self.assertEqual(s1["name"], "Central Engineering Print")
+            self.assertEqual(s1["address"], "Room 12, Main Campus Road, 400001")
+            self.assertAlmostEqual(s1["latitude"], 19.076)
+            self.assertAlmostEqual(s1["longitude"], 72.8777)
+
+        # Shop 2 configures a second active shop farther north
+        self.login("shop2.geo@example.test", "shop2-geo-password")
+        self.post(
+            "/shop/account/shop-profile",
+            shop_name="North Gate Print",
+            location="Hostel Circle",
+            address="Gate 4, North Avenue, 400002",
+            contact_phone="9800003333",
+            contact_email="shop2.geo@example.test",
+            latitude="19.092000",
+            longitude="72.888000",
+            location_confirmation_required="1",
+            confirm_location="1",
+            next="shop",
+        )
+
+        # Student cannot modify shop location
+        self.login("other@example.test", "other-password")
+        self.assertEqual(
+            self.post("/shop/account/shop-profile", shop_name="Hack", latitude="0", longitude="0").status_code,
+            403,
+        )
+
+        # 3. Verify student & shop dashboards include Leaflet, search bar, attribution & confirmation controls
+        stu_page = self.client.get("/student")
+        self.assertEqual(stu_page.status_code, 200)
+        self.assertIn(b"Use My Current Location", stu_page.data)
+        self.assertIn(b"student-location-search", stu_page.data)
+        self.assertIn(b"nearby-leaflet-map", stu_page.data)
+        self.assertIn(b"tile.openstreetmap.org", stu_page.headers.get("Content-Security-Policy", "").encode())
+
+        # 4. Registered shop DB autocomplete works immediately and excludes inactive shops
+        auto_shops = self.client.get("/api/locations/shops?q=North")
+        self.assertEqual(auto_shops.status_code, 200)
+        shops_found = auto_shops.get_json()["shops"]
+        self.assertEqual([s["name"] for s in shops_found], ["North Gate Print"])
+        self.assertEqual(self.client.get("/api/locations/shops?q=Inactive").get_json()["shops"], [])
+
+        # 5. Nominatim policy enforcement: autocomplete MUST NOT trigger upstream external calls even if GEOCODING_ALLOW_AUTOCOMPLETE=1
+        http_calls = []
+
+        def fake_geocode(url, headers=None):
+            http_calls.append((url, headers or {}))
+            if "/reverse" in url:
+                return {
+                    "display_name": "Gate 4, North Avenue, Mumbai 400002",
+                    "address": {"suburb": "North Campus", "postcode": "400002"},
+                }
+            if "emptyquery" in url:
+                return []
+            return [
+                {
+                    "lat": "19.091900",
+                    "lon": "72.888100",
+                    "display_name": "North Hostel Landmark, 400002",
+                    "address": {"suburb": "Hostel Zone", "postcode": "400002"},
+                }
+            ]
+
+        with patch.dict(
+            os.environ,
+            {
+                "GEOCODING_PROVIDER": "nominatim",
+                "GEOCODING_ALLOW_AUTOCOMPLETE": "1",
+                "GEOCODING_USER_AGENT": "CampusPrintTest/1.0",
+                "GEOCODING_CONTACT_EMAIL": "ops@campusprint.local",
+                "GEOCODING_MIN_INTERVAL_MS": "0",
+            },
+            clear=False,
+        ):
+            with patch.object(campusprint, "geocode_http_json", side_effect=fake_geocode):
+                # Short query rejected cleanly
+                self.assertEqual(self.client.get("/api/locations/search?q=a").status_code, 400)
+                # Nominatim autocomplete returns DB shops only, zero external requests
+                nom_auto = self.client.get("/api/locations/search?q=North&mode=autocomplete")
+                self.assertEqual(nom_auto.status_code, 200)
+                self.assertFalse(nom_auto.get_json()["external_autocomplete"])
+                self.assertEqual(nom_auto.get_json()["places"], [])
+                self.assertEqual(len(http_calls), 0)
+
+                # Explicit search calls Nominatim once, sends User-Agent without student PII, and caches identical repeat
+                exp1 = self.client.get("/api/locations/search?q=North%20Hostel&mode=explicit")
+                self.assertEqual(exp1.status_code, 200)
+                data1 = exp1.get_json()
+                self.assertEqual(len(data1["places"]), 1)
+                self.assertAlmostEqual(data1["places"][0]["lat"], 19.0919)
+                self.assertEqual(len(http_calls), 1)
+                req_url, req_hdrs = http_calls[0]
+                self.assertIn("CampusPrintTest/1.0", req_hdrs.get("User-Agent", ""))
+                self.assertNotIn("other@example.test", req_url)
+                self.assertNotIn("Other", req_url)
+
+                exp2 = self.client.get("/api/locations/search?q=North%20Hostel&mode=explicit")
+                self.assertEqual(exp2.status_code, 200)
+                self.assertEqual(len(http_calls), 1)  # served from cache
+
+                # Empty upstream search returns clean 200 with places=[]
+                empty_res = self.client.get("/api/locations/search?q=emptyquery&mode=explicit")
+                self.assertEqual(empty_res.status_code, 200)
+                self.assertEqual(empty_res.get_json()["places"], [])
+
+                # Configurable autocomplete provider (photon) permits external autocomplete cleanly
+                with patch.dict(os.environ, {"GEOCODING_PROVIDER": "photon", "GEOCODING_ALLOW_AUTOCOMPLETE": "1"}, clear=False):
+                    with patch.object(
+                        campusprint,
+                        "geocode_http_json",
+                        return_value={
+                            "features": [
+                                {"geometry": {"coordinates": [72.8881, 19.0919]}, "properties": {"name": "Library", "city": "Mumbai", "postcode": "400002"}}
+                            ]
+                        },
+                    ):
+                        ph_res = self.client.get("/api/locations/search?q=Library&mode=autocomplete")
+                        self.assertEqual(ph_res.status_code, 200)
+                        self.assertTrue(ph_res.get_json()["external_autocomplete"])
+                        self.assertEqual(len(ph_res.get_json()["places"]), 1)
+
+                # Reverse geocoding returns address and validates coordinates; never stores student location
+                rev_bad = self.client.get("/api/locations/reverse?lat=999&lng=72.8")
+                self.assertEqual(rev_bad.status_code, 400)
+                rev_ok = self.client.get("/api/locations/reverse?lat=19.092000&lng=72.888000")
+                self.assertEqual(rev_ok.status_code, 200)
+                self.assertIn("Gate 4", rev_ok.get_json()["address"])
+
+            # Upstream failure degrades gracefully to 503 while still returning DB shop matches
+            with patch.object(campusprint, "geocode_http_json", side_effect=campusprint.GeocodingError("Nominatim timeout")):
+                fail_search = self.client.get("/api/locations/search?q=North&mode=explicit")
+                self.assertEqual(fail_search.status_code, 503)
+                fail_json = fail_search.get_json()
+                self.assertTrue(fail_json["geocoder_unavailable"])
+                self.assertEqual(len(fail_json["shops"]), 1)
+                fail_rev = self.client.get("/api/locations/reverse?lat=19.0800&lng=72.8800")
+                self.assertEqual(fail_rev.status_code, 503)
+
+        # 6. Moving student reference marker recalculates distances cleanly, preserves ordering without permission
+        cmp_north = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", sort_by="nearest", student_lat="19.0919", student_lng="72.8881").get_json()
+        self.assertEqual(cmp_north["eligible"][0]["shop_name"], "North Gate Print")
+        cmp_central = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", sort_by="nearest", student_lat="19.0761", student_lng="72.8778").get_json()
+        self.assertEqual(cmp_central["eligible"][0]["shop_name"], "Central Engineering Print")
+        cmp_denied = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", sort_by="best").get_json()
+        self.assertFalse(cmp_denied["location_used"])
+        self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

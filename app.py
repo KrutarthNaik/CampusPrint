@@ -416,7 +416,7 @@ def handle_bad_request(err):
     message=getattr(err,'description',None) or 'Invalid request. Check your form inputs and try again.'
     csrf_expired=bool(getattr(g,'csrf_failed',False))
     wants_json=(
-        request.path in ('/orders/quote','/orders/compare','/shop/pickup/scan-qr','/student/qr/scan')
+        request.path in ('/orders/quote','/orders/compare','/shop/pickup/scan-qr','/student/qr/scan','/api/locations/shops','/api/locations/search','/api/locations/reverse')
         or request.path.endswith(('/gateway/order','/gateway/status'))
         or request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']
     )
@@ -435,7 +435,7 @@ def security_headers(response):
     response.headers.setdefault('X-Frame-Options','SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy','strict-origin-when-cross-origin')
     response.headers.setdefault('Permissions-Policy','geolocation=(self), microphone=(), camera=(self)')
-    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
+    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
     if session.get('uid'):
         response.headers.setdefault('Cache-Control','private, no-store')
     return response
@@ -456,7 +456,7 @@ def context():
     role_now=session.get('role') if (has_request_context() and session.get('uid')) else None
     gw_cfg=gateway_config()
     gateway_info={'enabled':gw_cfg['enabled'],'mode':gw_cfg['mode'],'is_test':gw_cfg['mode']=='sandbox'}
-    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label, announcements=active_announcements(role_now), platform_cfg=platform_settings(), gateway_info=gateway_info)
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label, announcements=active_announcements(role_now), platform_cfg=platform_settings(), gateway_info=gateway_info, map_cfg=map_client_config())
 
 def client_actor():
     return request.remote_addr or 'local'
@@ -755,6 +755,269 @@ def parse_coordinates(lat_raw,lng_raw):
     if not (-90.0<=lat<=90.0) or not (-180.0<=lng<=180.0) or lat!=lat or lng!=lng:
         raise ValueError('Latitude must be between -90 and 90 and longitude between -180 and 180.')
     return round(lat,6),round(lng,6)
+
+class GeocodingError(Exception):
+    pass
+
+_GEOCODE_CACHE={}
+_GEOCODE_LAST_TS=0.0
+_GEOCODE_CACHE_TTL=3600
+
+def geocoding_config():
+    provider=(os.getenv('GEOCODING_PROVIDER','nominatim') or 'nominatim').strip().lower()
+    if provider not in ('nominatim','photon','locationiq','custom','disabled'):
+        provider='nominatim'
+    base_url=(os.getenv('GEOCODING_BASE_URL','') or '').strip().rstrip('/')
+    if not base_url:
+        if provider=='nominatim': base_url='https://nominatim.openstreetmap.org'
+        elif provider=='photon': base_url='https://photon.komoot.io'
+        elif provider=='locationiq': base_url='https://us1.locationiq.com'
+    api_key=(os.getenv('GEOCODING_API_KEY','') or '').strip()
+    ua=(os.getenv('GEOCODING_USER_AGENT','CampusPrint/1.0') or 'CampusPrint/1.0').strip()
+    contact=(os.getenv('GEOCODING_CONTACT_EMAIL','') or '').strip()
+    if contact and contact not in ua:
+        ua=f'{ua} ({contact})'
+    try:
+        min_ms=int(os.getenv('GEOCODING_MIN_INTERVAL_MS','1100' if provider=='nominatim' else '250'))
+    except (TypeError,ValueError):
+        min_ms=1100 if provider=='nominatim' else 250
+    if provider=='nominatim':
+        min_ms=max(1000,min_ms)
+    else:
+        min_ms=max(0,min_ms)
+    enabled=(provider!='disabled') and bool(base_url) and (provider!='locationiq' or bool(api_key))
+    # Public Nominatim usage policy strictly disallows autocomplete requests.
+    allow_autocomplete=False if provider=='nominatim' else (enabled and os.getenv('GEOCODING_ALLOW_AUTOCOMPLETE','0')=='1' and provider in ('photon','locationiq','custom'))
+    attribution='© OpenStreetMap contributors'
+    if provider=='locationiq':
+        attribution='Search © LocationIQ · Map data © OpenStreetMap contributors'
+    elif provider=='photon':
+        attribution='Search © Photon · Map data © OpenStreetMap contributors'
+    elif provider=='nominatim':
+        attribution='Search © Nominatim · Map data © OpenStreetMap contributors'
+    return {
+        'provider':provider,
+        'base_url':base_url,
+        'api_key':api_key,
+        'user_agent':ua,
+        'contact_email':contact,
+        'min_interval_ms':min_ms,
+        'enabled':enabled,
+        'allow_autocomplete':allow_autocomplete,
+        'attribution':attribution,
+    }
+
+def map_client_config():
+    cfg=geocoding_config()
+    tile_url=(os.getenv('MAP_TILE_URL','https://tile.openstreetmap.org/{z}/{x}/{y}.png') or 'https://tile.openstreetmap.org/{z}/{x}/{y}.png').strip()
+    return {
+        'tile_url':tile_url,
+        'attribution':'&copy; OpenStreetMap contributors',
+        'search_attribution':cfg['attribution'],
+        'external_enabled':cfg['enabled'],
+        'external_autocomplete':cfg['allow_autocomplete'],
+        'provider':cfg['provider'],
+    }
+
+def geocode_http_json(url,headers=None):
+    req_headers={'Accept':'application/json','User-Agent':headers.get('User-Agent','CampusPrint/1.0') if headers else 'CampusPrint/1.0'}
+    req=urllib.request.Request(url,headers=req_headers,method='GET')
+    try:
+        with urllib.request.urlopen(req,timeout=8) as resp:
+            raw=resp.read(256*1024).decode('utf-8')
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raise GeocodingError(f'Address lookup service returned HTTP {exc.code}. Plot your location manually on the map.') from exc
+    except (urllib.error.URLError,OSError,ValueError,UnicodeDecodeError) as exc:
+        raise GeocodingError('Address lookup service is unavailable. You can still select a registered shop, click the map, or enter coordinates.') from exc
+
+def _geocode_throttle(min_interval_ms):
+    global _GEOCODE_LAST_TS
+    if min_interval_ms<=0:
+        return
+    now=time.monotonic()
+    wait_s=(min_interval_ms/1000.0)-(now-_GEOCODE_LAST_TS)
+    if wait_s>0:
+        time.sleep(min(wait_s,2.0))
+    _GEOCODE_LAST_TS=time.monotonic()
+
+def _geocode_cache_get(key):
+    entry=_GEOCODE_CACHE.get(key)
+    if not entry:
+        return None
+    ts,val=entry
+    if time.time()-ts>_GEOCODE_CACHE_TTL:
+        _GEOCODE_CACHE.pop(key,None)
+        return None
+    return val
+
+def _geocode_cache_set(key,val):
+    if len(_GEOCODE_CACHE)>=256:
+        oldest=min(_GEOCODE_CACHE.items(),key=lambda kv:kv[1][0])[0]
+        _GEOCODE_CACHE.pop(oldest,None)
+    _GEOCODE_CACHE[key]=(time.time(),val)
+
+def _format_photon_label(props):
+    parts=[]
+    for k in ('name','street','housenumber','district','suburb','city','town','village','state','postcode','country'):
+        v=props.get(k)
+        if v and str(v) not in parts:
+            parts.append(str(v))
+    return ', '.join(parts)
+
+def geocode_search_external(query,limit=6):
+    cfg=geocoding_config()
+    if not cfg['enabled']:
+        raise GeocodingError('External address lookup is disabled or missing configuration. Use registered shops or click the map.')
+    clean_q=clean_profile_text(query,200)
+    if not clean_q or len(clean_q)<2:
+        raise ValueError('Enter at least 2 characters to search an address, college, landmark, or PIN code.')
+    cache_key=(cfg['provider'],'search',clean_q.lower(),int(limit))
+    cached=_geocode_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    _geocode_throttle(cfg['min_interval_ms'])
+    provider=cfg['provider']
+    params={'q':clean_q,'limit':str(max(1,min(10,int(limit))))}
+    if provider in ('nominatim','custom'):
+        params.update({'format':'jsonv2','addressdetails':'1'})
+        if cfg['contact_email']:
+            params['email']=cfg['contact_email']
+        endpoint=f"{cfg['base_url']}/search?{urlencode(params)}"
+    elif provider=='photon':
+        endpoint=f"{cfg['base_url']}/api?{urlencode(params)}"
+    elif provider=='locationiq':
+        params.update({'key':cfg['api_key'],'format':'json','addressdetails':'1'})
+        endpoint=f"{cfg['base_url']}/v1/search?{urlencode(params)}"
+    else:
+        raise GeocodingError('Unsupported geocoding provider.')
+    raw=geocode_http_json(endpoint,{'User-Agent':cfg['user_agent']})
+    items=[]
+    rows=raw.get('features',[]) if provider=='photon' else (raw if isinstance(raw,list) else [])
+    for entry in rows:
+        try:
+            if provider=='photon':
+                coords=(entry.get('geometry') or {}).get('coordinates') or []
+                if len(coords)<2: continue
+                lat,lng=parse_coordinates(str(coords[1]),str(coords[0]))
+                props=entry.get('properties') or {}
+                label=_format_photon_label(props) or f'{lat}, {lng}'
+                area=str(props.get('suburb') or props.get('city') or props.get('district') or '')
+                postcode=str(props.get('postcode') or '')
+            else:
+                lat,lng=parse_coordinates(str(entry.get('lat','')),str(entry.get('lon','')))
+                addr_obj=entry.get('address') or {}
+                label=str(entry.get('display_name') or '').strip() or f'{lat}, {lng}'
+                area=str(addr_obj.get('suburb') or addr_obj.get('neighbourhood') or addr_obj.get('city') or addr_obj.get('town') or '')
+                postcode=str(addr_obj.get('postcode') or '')
+        except ValueError:
+            continue
+        items.append({
+            'label':label[:260],
+            'address':label[:260],
+            'area':area[:100],
+            'postcode':postcode[:20],
+            'lat':lat,
+            'lng':lng,
+            'source':provider,
+            'attribution':cfg['attribution'],
+        })
+    _geocode_cache_set(cache_key,items)
+    return items
+
+def geocode_reverse_external(lat_raw,lng_raw):
+    lat,lng=parse_coordinates(str(lat_raw),str(lng_raw))
+    if lat is None or lng is None:
+        raise ValueError('Provide valid latitude and longitude coordinates.')
+    cfg=geocoding_config()
+    if not cfg['enabled']:
+        raise GeocodingError('Reverse geocoding is unavailable. Enter the shop address manually.')
+    cache_key=(cfg['provider'],'reverse',round(lat,5),round(lng,5))
+    cached=_geocode_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    _geocode_throttle(cfg['min_interval_ms'])
+    provider=cfg['provider']
+    if provider in ('nominatim','custom'):
+        params={'format':'jsonv2','lat':f'{lat:.6f}','lon':f'{lng:.6f}','addressdetails':'1'}
+        if cfg['contact_email']:
+            params['email']=cfg['contact_email']
+        endpoint=f"{cfg['base_url']}/reverse?{urlencode(params)}"
+    elif provider=='photon':
+        endpoint=f"{cfg['base_url']}/reverse?{urlencode({'lat':f'{lat:.6f}','lon':f'{lng:.6f}'})}"
+    elif provider=='locationiq':
+        endpoint=f"{cfg['base_url']}/v1/reverse?{urlencode({'key':cfg['api_key'],'format':'json','lat':f'{lat:.6f}','lon':f'{lng:.6f}','addressdetails':'1'})}"
+    else:
+        raise GeocodingError('Reverse geocoding unsupported.')
+    raw=geocode_http_json(endpoint,{'User-Agent':cfg['user_agent']})
+    if provider=='photon':
+        feats=raw.get('features') or []
+        props=(feats[0].get('properties') or {}) if feats else {}
+        display_name=_format_photon_label(props)
+        area=str(props.get('suburb') or props.get('city') or '')
+        postcode=str(props.get('postcode') or '')
+    else:
+        display_name=str(raw.get('display_name') or '').strip()
+        addr_obj=raw.get('address') or {}
+        area=str(addr_obj.get('suburb') or addr_obj.get('neighbourhood') or addr_obj.get('city') or addr_obj.get('town') or '')
+        postcode=str(addr_obj.get('postcode') or '')
+    if not display_name:
+        raise GeocodingError('No street address found at that point. Enter or refine the shop address manually.')
+    result={
+        'lat':lat,
+        'lng':lng,
+        'display_name':display_name[:280],
+        'address':display_name[:280],
+        'area':area[:100],
+        'postcode':postcode[:20],
+        'source':provider,
+        'attribution':cfg['attribution'],
+    }
+    _geocode_cache_set(cache_key,result)
+    return result
+
+def search_registered_shops(query='',limit=10):
+    q_norm=(query or '').strip().lower()
+    shops=active_shops_list()
+    results=[]
+    for s in shops:
+        sid=int(s['id'])
+        overview=shop_printers_overview(sid)
+        active_printers=[p for p in overview['printers'] if int(p['is_active'])]
+        printer_text=' '.join((p['name'] or '').lower() for p in active_printers)
+        haystack=' '.join([
+            (s['name'] or '').lower(),
+            (row_get(s,'location','') or '').lower(),
+            (row_get(s,'address','') or '').lower(),
+            printer_text,
+        ])
+        if q_norm and q_norm not in haystack:
+            continue
+        is_open,hours_note=shop_open_state(shop_id=sid)
+        hours=shop_hours_config(sid)
+        rates=pricing_config(sid)
+        lat_val=row_get(s,'latitude',None)
+        lng_val=row_get(s,'longitude',None)
+        results.append({
+            'id':sid,
+            'name':s['name'],
+            'location':row_get(s,'location','') or '',
+            'address':row_get(s,'address','') or '',
+            'latitude':float(lat_val) if (lat_val is not None and lat_val!='') else None,
+            'longitude':float(lng_val) if (lng_val is not None and lng_val!='') else None,
+            'shop_open':is_open,
+            'availability_state':hours_note or ('Open' if is_open else 'Closed'),
+            'open_time':hours['open_time'],
+            'close_time':hours['close_time'],
+            'bw_rupees':money(rates['bw_page_price_paise']),
+            'color_rupees':money(rates['color_page_price_paise']),
+            'binding_rupees':money(rates['spiral_binding_price_paise']),
+            'active_printers':len(active_printers),
+            'available_printers':int(overview['counts']['available']),
+        })
+        if len(results)>=limit:
+            break
+    return results
 
 def parse_printer_form(form):
     name=clean_profile_text(form.get('name',''),100)
@@ -1792,6 +2055,75 @@ def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,
         **paper,
     }
 
+@app.get('/api/locations/shops')
+@auth('student','shop','admin')
+def api_location_shops():
+    q=(request.args.get('q') or '').strip()
+    if len(q)>200:
+        return {'error':'Search query is too long.'},400
+    return {'shops':search_registered_shops(q,limit=12)},200
+
+@app.get('/api/locations/search')
+@auth('student','shop','admin')
+def api_location_search():
+    actor=f"user:{session.get('uid')}:{client_actor()}"
+    if is_rate_limited('geocode',actor,30,60):
+        return abort_rate_limited(60,'Too many address search requests. Please wait a moment.')
+    record_rate_event('geocode',actor,60); db().commit()
+    q=(request.args.get('q') or '').strip()
+    mode=(request.args.get('mode') or 'explicit').strip().lower()
+    if mode not in ('autocomplete','explicit'):
+        mode='explicit'
+    if len(q)<2:
+        return {'error':'Enter at least 2 characters to search.'},400
+    shops=search_registered_shops(q,limit=10)
+    cfg=geocoding_config()
+    if mode=='autocomplete' and not cfg['allow_autocomplete']:
+        return {
+            'shops':shops,
+            'places':[],
+            'external_enabled':cfg['enabled'],
+            'external_autocomplete':False,
+            'attribution':cfg['attribution'],
+            'notice':'Press Search to look up external addresses, colleges, landmarks, or PIN codes.',
+        },200
+    if not cfg['enabled']:
+        return {
+            'shops':shops,
+            'places':[],
+            'external_enabled':False,
+            'external_autocomplete':False,
+            'notice':'External address search is disabled. Select a registered CampusPrint shop or pin manually on the map.',
+        },200
+    try:
+        places=geocode_search_external(q,limit=6)
+        return {
+            'shops':shops,
+            'places':places,
+            'external_enabled':True,
+            'external_autocomplete':cfg['allow_autocomplete'],
+            'attribution':cfg['attribution'],
+        },200
+    except ValueError as exc:
+        return {'error':str(exc),'shops':shops,'places':[]},400
+    except GeocodingError as exc:
+        return {'error':str(exc),'shops':shops,'places':[],'geocoder_unavailable':True},503
+
+@app.get('/api/locations/reverse')
+@auth('student','shop','admin')
+def api_location_reverse():
+    actor=f"user:{session.get('uid')}:{client_actor()}"
+    if is_rate_limited('geocode',actor,30,60):
+        return abort_rate_limited(60,'Too many reverse geocoding requests. Please wait a moment.')
+    record_rate_event('geocode',actor,60); db().commit()
+    try:
+        result=geocode_reverse_external(request.args.get('lat',''),request.args.get('lng',''))
+        return result,200
+    except ValueError as exc:
+        return {'error':str(exc)},400
+    except GeocodingError as exc:
+        return {'error':str(exc),'geocoder_unavailable':True},503
+
 @app.post('/orders/compare')
 @auth('student')
 def compare_orders():
@@ -2810,6 +3142,9 @@ def shop_update_business_profile():
         return (shop(),400) if dest_shop else (render_template('shop_account.html',**shop_account_context(session['uid'])),400)
     if not shop_name or contact_phone is None or not valid_email or location is None or not valid_upi or address is None:
         flash('Enter a valid shop name, contact email/phone, address, location, and optional UPI ID.')
+        return (shop(),400) if dest_shop else (render_template('shop_account.html',**shop_account_context(session['uid'])),400)
+    if request.form.get('location_confirmation_required')=='1' and request.form.get('confirm_location') not in ('1','on','true'):
+        flash('Confirm the shop address and pinned map coordinates before saving.')
         return (shop(),400) if dest_shop else (render_template('shop_account.html',**shop_account_context(session['uid'])),400)
     hours_note=''
     if 'open_time' in request.form and 'close_time' in request.form:

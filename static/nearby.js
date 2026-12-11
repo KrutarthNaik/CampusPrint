@@ -19,17 +19,39 @@
   const applyManualBtn = document.querySelector('#apply-manual-location');
   const mapWrap = document.querySelector('#nearby-map-wrap');
   const mapSvg = document.querySelector('#nearby-map-svg');
+  const leafletHost = document.querySelector('#nearby-leaflet-map');
+  const leafletWrap = document.querySelector('#nearby-leaflet-wrap');
+
+  const searchInput = document.querySelector('#student-location-search');
+  const searchBtn = document.querySelector('#student-address-search-btn');
+  const searchResultsBox = document.querySelector('#student-search-results');
 
   const shopSelect = form.querySelector('[name="shop_id"]');
   const printerInput = form.querySelector('#selected-printer-id');
   const destinationSummary = document.querySelector('#selected-destination-summary');
 
-  // Strictly ephemeral in-memory student coordinates (never written to storage, cookies, or DB).
+  const tileUrl = panel.dataset.tileUrl || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  const mapAttribution = panel.dataset.mapAttribution || '&copy; OpenStreetMap contributors';
+  const useLeaflet = typeof window.L !== 'undefined' && Boolean(leafletHost);
+
+  // Strictly ephemeral in-memory student coordinates (never persisted to storage, cookies, or DB).
   let studentLat = null;
   let studentLng = null;
   let hasComparedOnce = false;
   let compareTimer = null;
   let compareSeq = 0;
+  let compareController = null;
+  let autoTimer = null;
+  let shopAutoSeq = 0;
+  let shopAutoController = null;
+  let addrSearchSeq = 0;
+  let addrSearchController = null;
+
+  let leafletMap = null;
+  let studentMarker = null;
+  let shopMarkersLayer = null;
+  let lastEligible = [];
+  let lastUnavailable = [];
 
   const formatRupees = (paise) => (Number(paise || 0) / 100).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
@@ -43,6 +65,20 @@
     if (label === 'Nearest') return 'badge badge-nearest';
     return 'badge';
   };
+
+  const makePinIcon = (cls) => window.L.divIcon({
+    className: '',
+    html: `<div class="cp-pin ${cls}"></div>`,
+    iconSize: [18, 18],
+    iconAnchor: [9, 18],
+    popupAnchor: [0, -18],
+  });
+
+  const escapeHtml = (str) => String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 
   const renderDestinationSummary = (shopName, printerName) => {
     if (!destinationSummary) return;
@@ -68,31 +104,108 @@
       document.querySelectorAll('.compare-card').forEach((card) => {
         card.classList.remove('compare-card-selected');
       });
+      syncMapMarkers(lastEligible, lastUnavailable);
     });
     destinationSummary.append(text, clearBtn);
     destinationSummary.hidden = false;
   };
 
-  const updateLocationControls = (note) => {
-    const hasCoords = studentLat !== null && studentLng !== null;
-    if (clearLocBtn) clearLocBtn.hidden = !hasCoords;
-    if (locStatusEl && note) locStatusEl.textContent = note;
+  const selectShopAndPrinter = (shopId, printerId, shopName, printerName) => {
+    form.dataset.programmaticSelect = '1';
+    if (shopSelect) shopSelect.value = String(shopId);
+    delete form.dataset.programmaticSelect;
+    if (printerInput) printerInput.value = printerId ? String(printerId) : '';
+    renderDestinationSummary(shopName, printerName);
+    document.querySelectorAll('.compare-card').forEach((c) => c.classList.remove('compare-card-selected'));
+    document.querySelectorAll('.select-printer-btn').forEach((b) => {
+      const matched = Number(b.dataset.shopId) === Number(shopId) && Number(b.dataset.printerId) === Number(printerId);
+      b.textContent = matched ? 'Selected for checkout' : 'Select Shop & Printer';
+      if (matched && b.closest('.compare-card')) b.closest('.compare-card').classList.add('compare-card-selected');
+    });
+    syncMapMarkers(lastEligible, lastUnavailable);
+    const orderHelper = window.campusPrintOrderForm;
+    if (orderHelper && orderHelper.hasFiles()) {
+      orderHelper.requestQuote();
+    }
+    form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
-  const renderMapSvg = (eligible, unavailable) => {
+  const setStudentCoordinates = (lat, lng, note, { centerMap = true, zoomLevel = 16 } = {}) => {
+    studentLat = Number(lat);
+    studentLng = Number(lng);
+    if (manualLatInput) manualLatInput.value = studentLat.toFixed(6);
+    if (manualLngInput) manualLngInput.value = studentLng.toFixed(6);
+    if (clearLocBtn) clearLocBtn.hidden = false;
+    if (locStatusEl && note) locStatusEl.textContent = note;
+    if (useLeaflet && leafletMap) {
+      if (!studentMarker) {
+        studentMarker = window.L.marker([studentLat, studentLng], { draggable: true, icon: makePinIcon('cp-pin-student') }).addTo(leafletMap);
+        studentMarker.bindPopup('<strong>Your reference point</strong><br>Drag marker to adjust distances.');
+        studentMarker.on('dragend', () => {
+          const pos = studentMarker.getLatLng();
+          setStudentCoordinates(
+            pos.lat,
+            pos.lng,
+            `Reference marker moved (${pos.lat.toFixed(4)}, ${pos.lng.toFixed(4)}). Never stored.`,
+            { centerMap: false },
+          );
+        });
+      } else {
+        studentMarker.setLatLng([studentLat, studentLng]);
+      }
+      if (centerMap) {
+        leafletMap.setView([studentLat, studentLng], zoomLevel);
+      }
+    }
+    runComparison();
+  };
+
+  const clearStudentCoordinates = () => {
+    studentLat = null;
+    studentLng = null;
+    if (manualLatInput) manualLatInput.value = '';
+    if (manualLngInput) manualLngInput.value = '';
+    if (clearLocBtn) clearLocBtn.hidden = true;
+    if (locStatusEl) locStatusEl.textContent = 'Temporary location cleared. Ordering remains available without location.';
+    if (useLeaflet && leafletMap && studentMarker) {
+      leafletMap.removeLayer(studentMarker);
+      studentMarker = null;
+    }
+    runComparison();
+  };
+
+  const initLeafletMap = () => {
+    if (!useLeaflet) {
+      if (leafletWrap) leafletWrap.hidden = true;
+      return;
+    }
+    leafletMap = window.L.map(leafletHost).setView([19.0760, 72.8777], 14);
+    window.L.tileLayer(tileUrl, { maxZoom: 19, attribution: mapAttribution }).addTo(leafletMap);
+    shopMarkersLayer = window.L.layerGroup().addTo(leafletMap);
+
+    leafletMap.on('click', (evt) => {
+      setStudentCoordinates(
+        evt.latlng.lat,
+        evt.latlng.lng,
+        `Map reference point selected (${evt.latlng.lat.toFixed(4)}, ${evt.latlng.lng.toFixed(4)}). Never stored.`,
+        { centerMap: false },
+      );
+    });
+  };
+
+  const renderMapSvgFallback = (eligible, unavailable) => {
     if (!mapWrap || !mapSvg) return;
+    if (useLeaflet) {
+      mapWrap.hidden = true;
+      return;
+    }
     const allItems = [...eligible, ...unavailable];
     const shopPins = [];
     const seenShops = new Set();
     allItems.forEach((item) => {
       if (item.shop_lat !== null && item.shop_lng !== null && !seenShops.has(item.shop_id)) {
         seenShops.add(item.shop_id);
-        shopPins.push({
-          id: item.shop_id,
-          name: item.shop_name,
-          lat: Number(item.shop_lat),
-          lng: Number(item.shop_lng),
-        });
+        shopPins.push({ id: item.shop_id, name: item.shop_name, lat: Number(item.shop_lat), lng: Number(item.shop_lng) });
       }
     });
     const points = [...shopPins];
@@ -113,11 +226,7 @@
     let maxLng = Math.max(...lngs);
     const padLat = Math.max(0.0025, (maxLat - minLat) * 0.25);
     const padLng = Math.max(0.0025, (maxLng - minLng) * 0.25);
-    minLat -= padLat;
-    maxLat += padLat;
-    minLng -= padLng;
-    maxLng += padLng;
-
+    minLat -= padLat; maxLat += padLat; minLng -= padLng; maxLng += padLng;
     mapSvg.dataset.minLat = String(minLat);
     mapSvg.dataset.maxLat = String(maxLat);
     mapSvg.dataset.minLng = String(minLng);
@@ -126,38 +235,102 @@
 
     const ns = 'http://www.w3.org/2000/svg';
     const bg = document.createElementNS(ns, 'rect');
-    bg.setAttribute('x', '0');
-    bg.setAttribute('y', '0');
-    bg.setAttribute('width', '360');
-    bg.setAttribute('height', '190');
-    bg.setAttribute('fill', '#eef5f1');
+    bg.setAttribute('x', '0'); bg.setAttribute('y', '0'); bg.setAttribute('width', '360'); bg.setAttribute('height', '190'); bg.setAttribute('fill', '#eef5f1');
     mapSvg.append(bg);
 
     points.forEach((pt) => {
       const x = 20 + ((pt.lng - minLng) / Math.max(1e-6, maxLng - minLng)) * 320;
       const y = 170 - ((pt.lat - minLat) / Math.max(1e-6, maxLat - minLat)) * 150;
       const circle = document.createElementNS(ns, 'circle');
-      circle.setAttribute('cx', x.toFixed(1));
-      circle.setAttribute('cy', y.toFixed(1));
+      circle.setAttribute('cx', x.toFixed(1)); circle.setAttribute('cy', y.toFixed(1));
       circle.setAttribute('r', pt.isStudent ? '7' : '6');
-      circle.setAttribute('fill', pt.isStudent ? '#1d4ed8' : '#087c66');
-      circle.setAttribute('stroke', '#ffffff');
-      circle.setAttribute('stroke-width', '2');
-
+      circle.setAttribute('fill', pt.isStudent ? '#2563eb' : '#087c66');
+      circle.setAttribute('stroke', '#ffffff'); circle.setAttribute('stroke-width', '2');
       const label = document.createElementNS(ns, 'text');
-      label.setAttribute('x', (x + 9).toFixed(1));
-      label.setAttribute('y', (y + 4).toFixed(1));
-      label.setAttribute('font-size', '11');
-      label.setAttribute('font-weight', '600');
-      label.setAttribute('fill', '#17211b');
+      label.setAttribute('x', (x + 9).toFixed(1)); label.setAttribute('y', (y + 4).toFixed(1));
+      label.setAttribute('font-size', '11'); label.setAttribute('font-weight', '600'); label.setAttribute('fill', '#17211b');
       label.textContent = pt.name.slice(0, 22);
       mapSvg.append(circle, label);
     });
   };
 
+  const syncMapMarkers = (eligible, unavailable) => {
+    renderMapSvgFallback(eligible, unavailable);
+    if (!useLeaflet || !leafletMap || !shopMarkersLayer) return;
+
+    shopMarkersLayer.clearLayers();
+    const qFilter = (searchInput ? searchInput.value : '').trim().toLowerCase();
+    const activeSid = shopSelect ? Number(shopSelect.value || 0) : 0;
+
+    // Group best option per shop for map popup
+    const byShop = new Map();
+    eligible.forEach((opt) => {
+      if (!byShop.has(opt.shop_id)) {
+        byShop.set(opt.shop_id, { best: opt, count: 1 });
+      } else {
+        byShop.get(opt.shop_id).count += 1;
+      }
+    });
+    unavailable.forEach((opt) => {
+      if (!byShop.has(opt.shop_id)) {
+        byShop.set(opt.shop_id, { best: opt, count: 0 });
+      }
+    });
+
+    const boundsPts = [];
+    if (studentLat !== null && studentLng !== null) {
+      boundsPts.push([studentLat, studentLng]);
+    }
+
+    byShop.forEach(({ best, count }) => {
+      if (best.shop_lat === null || best.shop_lng === null) return;
+      if (qFilter) {
+        const hay = `${best.shop_name} ${best.shop_location} ${best.shop_address} ${best.printer_name}`.toLowerCase();
+        // If query matches any registered shops directly, keep map pins focused on matches when helpful; otherwise show all
+        const anyMatch = Array.from(byShop.values()).some((x) => `${x.best.shop_name} ${x.best.shop_location} ${x.best.shop_address}`.toLowerCase().includes(qFilter));
+        if (anyMatch && !hay.includes(qFilter)) return;
+      }
+      const isChosenShop = activeSid > 0 && activeSid === best.shop_id;
+      const marker = window.L.marker([best.shop_lat, best.shop_lng], {
+        icon: makePinIcon(isChosenShop ? 'cp-pin-selected' : 'cp-pin-shop'),
+      });
+      const availLabel = best.shop_open ? (count > 0 ? `${count} compatible printer(s)` : (best.unavailable_reason || 'Unavailable')) : `Closed (${best.shop_hours_note})`;
+      const distLabel = best.distance_label ? ` · ${best.distance_label}` : '';
+      const etaLabel = best.earliest_pickup_minutes !== undefined ? `~${best.earliest_pickup_minutes} min` : '—';
+
+      const popupEl = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = best.shop_name;
+      const line1 = document.createElement('div');
+      line1.textContent = `${availLabel}${distLabel}`;
+      const line2 = document.createElement('div');
+      line2.textContent = `Price: ₹${formatRupees(best.total_paise)} · ETA: ${etaLabel}`;
+      popupEl.append(strong, line1, line2);
+      if (count > 0) {
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.className = 'secondary';
+        pickBtn.textContent = 'Select this shop & printer';
+        pickBtn.addEventListener('click', () => {
+          selectShopAndPrinter(best.shop_id, best.printer_id, best.shop_name, best.printer_name);
+        });
+        popupEl.append(pickBtn);
+      }
+      marker.bindPopup(popupEl);
+      marker.addTo(shopMarkersLayer);
+      boundsPts.push([best.shop_lat, best.shop_lng]);
+    });
+
+    if (!hasComparedOnce && boundsPts.length) {
+      leafletMap.fitBounds(boundsPts, { padding: [28, 28], maxZoom: 16 });
+    }
+  };
+
   const renderComparison = (data) => {
     const eligible = data.eligible || [];
     const unavailable = data.unavailable || [];
+    lastEligible = eligible;
+    lastUnavailable = unavailable;
     resultsEl.replaceChildren();
 
     const sampleHint = data.uses_sample_pages
@@ -165,7 +338,7 @@
       : `Compared for ${data.total_printed_pages} printed pages (${data.selected_pages} selected × ${data.copies} ${data.copies === 1 ? 'copy' : 'copies'}).`;
     const weightNote = data.scoring_mode === 'weighted_location'
       ? 'Sorted using distance + earliest pickup + price (35% price, 35% pickup time, 30% distance).'
-      : 'Sorted using price + pickup time (enable location to include walking distance).';
+      : 'Sorted using price + pickup time (set a reference point to include walking distance).';
     statusEl.textContent = `${eligible.length} compatible option${eligible.length === 1 ? '' : 's'} ready. ${sampleHint} ${weightNote}`;
 
     if (!eligible.length) {
@@ -229,11 +402,9 @@
         card.append(queueLine);
 
         const etaLine = document.createElement('p');
-        if (opt.walking_minutes !== null) {
-          etaLine.textContent = `Est. walking time: ~${opt.walking_minutes} min (estimate) · Earliest pickup: ~${opt.earliest_pickup_minutes} min (concurrent walk & print)`;
-        } else {
-          etaLine.textContent = `Estimated completion & pickup: ~${opt.earliest_pickup_minutes} min`;
-        }
+        etaLine.textContent = opt.walking_minutes !== null
+          ? `Est. walking time: ~${opt.walking_minutes} min (estimate) · Earliest pickup: ~${opt.earliest_pickup_minutes} min (concurrent walk & print)`
+          : `Estimated completion & pickup: ~${opt.earliest_pickup_minutes} min`;
         card.append(etaLine);
 
         const actions = document.createElement('div');
@@ -245,22 +416,7 @@
         selectBtn.dataset.printerId = String(opt.printer_id);
         selectBtn.textContent = isSelected ? 'Selected for checkout' : 'Select Shop & Printer';
         selectBtn.addEventListener('click', () => {
-          form.dataset.programmaticSelect = '1';
-          if (shopSelect) shopSelect.value = String(opt.shop_id);
-          delete form.dataset.programmaticSelect;
-          if (printerInput) printerInput.value = String(opt.printer_id);
-          renderDestinationSummary(opt.shop_name, opt.printer_name);
-
-          document.querySelectorAll('.compare-card').forEach((c) => c.classList.remove('compare-card-selected'));
-          document.querySelectorAll('.select-printer-btn').forEach((b) => { b.textContent = 'Select Shop & Printer'; });
-          card.classList.add('compare-card-selected');
-          selectBtn.textContent = 'Selected for checkout';
-
-          const orderHelper = window.campusPrintOrderForm;
-          if (orderHelper && orderHelper.hasFiles()) {
-            orderHelper.requestQuote();
-          }
-          form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          selectShopAndPrinter(opt.shop_id, opt.printer_id, opt.shop_name, opt.printer_name);
         });
         actions.append(selectBtn);
 
@@ -296,7 +452,7 @@
       unavailableWrap.hidden = true;
     }
 
-    renderMapSvg(eligible, unavailable);
+    syncMapMarkers(eligible, unavailable);
   };
 
   const runComparison = async () => {
@@ -305,7 +461,10 @@
       statusEl.textContent = 'Finish entering page selection on uploaded PDFs to compare shops.';
       return;
     }
+    if (compareController) compareController.abort();
+    compareController = new AbortController();
     const seq = ++compareSeq;
+    const isInitialLoad = !hasComparedOnce;
     hasComparedOnce = true;
     statusEl.textContent = 'Comparing active shops, compatible printers, and queue workloads…';
     if (compareBtn) compareBtn.disabled = true;
@@ -331,6 +490,7 @@
         method: 'POST',
         body: formData,
         headers: { Accept: 'application/json' },
+        signal: compareController.signal,
       });
       if (seq !== compareSeq) return;
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -341,14 +501,168 @@
       if (!response.ok) {
         throw new Error(data.error || 'Could not compare nearby printers.');
       }
+      if (isInitialLoad) hasComparedOnce = false;
       renderComparison(data);
+      hasComparedOnce = true;
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       if (seq === compareSeq) {
         statusEl.textContent = err.message || 'Could not load printer comparison.';
       }
     } finally {
       if (seq === compareSeq && compareBtn) {
         compareBtn.disabled = false;
+      }
+    }
+  };
+
+  const renderUnifiedSearchResults = ({ shops = [], places = [], notice = '' }) => {
+    if (!searchResultsBox) return;
+    searchResultsBox.replaceChildren();
+    if (!shops.length && !places.length && !notice) {
+      searchResultsBox.hidden = true;
+      return;
+    }
+
+    if (shops.length) {
+      const groupTitle = document.createElement('p');
+      groupTitle.className = 'eyebrow';
+      groupTitle.textContent = 'REGISTERED CAMPUSPRINT SHOPS';
+      searchResultsBox.append(groupTitle);
+      shops.forEach((s) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'search-result-btn';
+        const strong = document.createElement('strong');
+        strong.textContent = s.name;
+        const meta = document.createElement('span');
+        meta.className = 'muted';
+        meta.textContent = `${s.location || s.address || 'Campus shop'} · ${s.availability_state} · ₹${s.bw_rupees}/pg B&W · ${s.available_printers}/${s.active_printers} printers ready`;
+        btn.append(strong, meta);
+        btn.addEventListener('click', () => {
+          searchResultsBox.hidden = true;
+          if (useLeaflet && leafletMap && s.latitude !== null && s.longitude !== null) {
+            leafletMap.setView([s.latitude, s.longitude], 17);
+          }
+          selectShopAndPrinter(s.id, '', s.name, '');
+        });
+        searchResultsBox.append(btn);
+      });
+    }
+
+    if (places.length) {
+      const groupTitle = document.createElement('p');
+      groupTitle.className = 'eyebrow';
+      groupTitle.textContent = 'SEARCHED ADDRESSES & LANDMARKS';
+      searchResultsBox.append(groupTitle);
+      places.forEach((p) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'search-result-btn';
+        const strong = document.createElement('strong');
+        strong.textContent = p.label;
+        const meta = document.createElement('span');
+        meta.className = 'muted';
+        meta.textContent = `${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)} · ${p.attribution || 'OpenStreetMap'}`;
+        btn.append(strong, meta);
+        btn.addEventListener('click', () => {
+          searchResultsBox.hidden = true;
+          setStudentCoordinates(
+            p.lat,
+            p.lng,
+            `Reference location set to ${p.label}. Never stored.`,
+            { centerMap: true, zoomLevel: 16 },
+          );
+        });
+        searchResultsBox.append(btn);
+      });
+    }
+
+    if (notice) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = notice;
+      searchResultsBox.append(p);
+    }
+
+    searchResultsBox.hidden = false;
+  };
+
+  const runShopAutocomplete = async (query) => {
+    if (shopAutoController) shopAutoController.abort();
+    const q = (query || '').trim();
+    if (!q) {
+      if (searchResultsBox) searchResultsBox.hidden = true;
+      syncMapMarkers(lastEligible, lastUnavailable);
+      return;
+    }
+    shopAutoController = new AbortController();
+    const seq = ++shopAutoSeq;
+    const extAuto = panel.dataset.externalAutocomplete === '1' && q.length >= 2;
+    const url = extAuto
+      ? `/api/locations/search?q=${encodeURIComponent(q)}&mode=autocomplete`
+      : `/api/locations/shops?q=${encodeURIComponent(q)}`;
+    try {
+      const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: shopAutoController.signal });
+      if (seq !== shopAutoSeq) return;
+      if (!res.ok) return;
+      const data = await res.json();
+      renderUnifiedSearchResults({
+        shops: data.shops || [],
+        places: data.places || [],
+        notice: data.notice || (!extAuto && q.length >= 2 ? 'Press Search address to search external addresses, colleges, landmarks, or PIN codes.' : ''),
+      });
+      syncMapMarkers(lastEligible, lastUnavailable);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+    }
+  };
+
+  const runExplicitAddressSearch = async () => {
+    if (!searchInput) return;
+    const q = searchInput.value.trim();
+    if (q.length < 2) {
+      renderUnifiedSearchResults({ shops: [], places: [], notice: 'Enter at least 2 characters to search.' });
+      return;
+    }
+    if (addrSearchController) addrSearchController.abort();
+    addrSearchController = new AbortController();
+    const seq = ++addrSearchSeq;
+    if (searchBtn) {
+      searchBtn.disabled = true;
+      searchBtn.textContent = 'Searching…';
+    }
+    try {
+      const res = await fetch(`/api/locations/search?q=${encodeURIComponent(q)}&mode=explicit`, {
+        headers: { Accept: 'application/json' },
+        signal: addrSearchController.signal,
+      });
+      if (seq !== addrSearchSeq) return;
+      const data = await res.json();
+      if (!res.ok) {
+        renderUnifiedSearchResults({
+          shops: data.shops || [],
+          places: [],
+          notice: data.error || 'Address lookup unavailable — click the map or enter coordinates manually.',
+        });
+        return;
+      }
+      renderUnifiedSearchResults({
+        shops: data.shops || [],
+        places: data.places || [],
+        notice: (!data.places || !data.places.length) ? (data.notice || 'No matching external addresses found.') : '',
+      });
+      if (data.places && data.places.length === 1) {
+        const only = data.places[0];
+        setStudentCoordinates(only.lat, only.lng, `Reference location centered on ${only.label}. Never stored.`, { centerMap: true, zoomLevel: 16 });
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      renderUnifiedSearchResults({ shops: [], places: [], notice: 'Address search failed or was cancelled. Manual map plotting remains available.' });
+    } finally {
+      if (seq === addrSearchSeq && searchBtn) {
+        searchBtn.disabled = false;
+        searchBtn.textContent = 'Search address';
       }
     }
   };
@@ -362,37 +676,56 @@
     }, delayMs);
   };
 
+  if (searchInput) {
+    searchInput.addEventListener('input', () => {
+      if (autoTimer) window.clearTimeout(autoTimer);
+      autoTimer = window.setTimeout(() => {
+        runShopAutocomplete(searchInput.value);
+      }, 180);
+    });
+    searchInput.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Enter') {
+        evt.preventDefault();
+        runExplicitAddressSearch();
+      }
+    });
+  }
+
+  if (searchBtn) {
+    searchBtn.addEventListener('click', runExplicitAddressSearch);
+  }
+
   if (findBtn) {
     findBtn.addEventListener('click', () => {
       if (!navigator.geolocation) {
-        updateLocationControls('Browser geolocation is unavailable here. Use the manual location fallback below or compare shops without location.');
+        if (locStatusEl) locStatusEl.textContent = 'Browser geolocation unavailable. Search an address, click the map, or use manual coordinates.';
         if (manualBox) manualBox.open = true;
         runComparison();
         return;
       }
       findBtn.disabled = true;
       findBtn.textContent = 'Requesting location…';
-      updateLocationControls('Requesting your current location once (never stored)…');
+      if (locStatusEl) locStatusEl.textContent = 'Requesting your current location once (never stored)…';
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          studentLat = pos.coords.latitude;
-          studentLng = pos.coords.longitude;
-          if (manualLatInput) manualLatInput.value = studentLat.toFixed(6);
-          if (manualLngInput) manualLngInput.value = studentLng.toFixed(6);
           findBtn.disabled = false;
-          findBtn.textContent = 'Find Nearby Printers';
-          updateLocationControls(`Temporary coordinates active (${studentLat.toFixed(4)}, ${studentLng.toFixed(4)}). Never stored.`);
-          runComparison();
+          findBtn.textContent = 'Use My Current Location';
+          setStudentCoordinates(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            `Temporary coordinates active (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}). Never stored.`,
+            { centerMap: true, zoomLevel: 16 },
+          );
         },
         (err) => {
           findBtn.disabled = false;
-          findBtn.textContent = 'Find Nearby Printers';
+          findBtn.textContent = 'Use My Current Location';
           const denied = err && err.code === 1;
-          updateLocationControls(
-            denied
-              ? 'Location permission denied. Ordering stays available—enter manual coordinates below or compare without distance.'
-              : 'Could not detect your location right now. Use manual location fallback below or compare without distance.',
-          );
+          if (locStatusEl) {
+            locStatusEl.textContent = denied
+              ? 'Location permission denied. Ordering stays active — search an address, drag/click on the map, or enter coordinates.'
+              : 'Could not detect location. Search an address or plot on the map instead.';
+          }
           if (manualBox) manualBox.open = true;
           runComparison();
         },
@@ -401,26 +734,19 @@
     });
   }
 
-  if (compareBtn) {
-    compareBtn.addEventListener('click', () => runComparison());
-  }
-
-  if (sortSelect) {
-    sortSelect.addEventListener('change', () => runComparison());
-  }
+  if (compareBtn) compareBtn.addEventListener('click', () => runComparison());
+  if (sortSelect) sortSelect.addEventListener('change', () => runComparison());
+  if (clearLocBtn) clearLocBtn.addEventListener('click', clearStudentCoordinates);
 
   if (applyManualBtn) {
     applyManualBtn.addEventListener('click', () => {
       const lat = Number.parseFloat((manualLatInput ? manualLatInput.value : '').trim());
       const lng = Number.parseFloat((manualLngInput ? manualLngInput.value : '').trim());
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-        updateLocationControls('Enter valid latitude (-90 to 90) and longitude (-180 to 180).');
+        if (locStatusEl) locStatusEl.textContent = 'Enter valid latitude (-90 to 90) and longitude (-180 to 180).';
         return;
       }
-      studentLat = lat;
-      studentLng = lng;
-      updateLocationControls(`Manual temporary coordinates applied (${studentLat.toFixed(4)}, ${studentLng.toFixed(4)}). Never stored.`);
-      runComparison();
+      setStudentCoordinates(lat, lng, `Manual temporary coordinates applied (${lat.toFixed(4)}, ${lng.toFixed(4)}). Never stored.`, { centerMap: true, zoomLevel: 16 });
     });
   }
 
@@ -434,27 +760,16 @@
       const rect = mapSvg.getBoundingClientRect();
       const xRatio = Math.min(1, Math.max(0, ((event.clientX - rect.left) / Math.max(1, rect.width) * 360 - 20) / 320));
       const yRatio = Math.min(1, Math.max(0, (170 - (event.clientY - rect.top) / Math.max(1, rect.height) * 190) / 150));
-      studentLng = minLng + xRatio * (maxLng - minLng);
-      studentLat = minLat + yRatio * (maxLat - minLat);
-      if (manualLatInput) manualLatInput.value = studentLat.toFixed(6);
-      if (manualLngInput) manualLngInput.value = studentLng.toFixed(6);
-      updateLocationControls(`Map temporary coordinates applied (${studentLat.toFixed(4)}, ${studentLng.toFixed(4)}). Never stored.`);
-      runComparison();
-    });
-  }
-
-  if (clearLocBtn) {
-    clearLocBtn.addEventListener('click', () => {
-      studentLat = null;
-      studentLng = null;
-      if (manualLatInput) manualLatInput.value = '';
-      if (manualLngInput) manualLngInput.value = '';
-      updateLocationControls('Temporary location cleared. Ordering remains available without location.');
-      if (hasComparedOnce) runComparison();
+      const newLng = minLng + xRatio * (maxLng - minLng);
+      const newLat = minLat + yRatio * (maxLat - minLat);
+      setStudentCoordinates(newLat, newLng, `Map temporary coordinates applied (${newLat.toFixed(4)}, ${newLng.toFixed(4)}). Never stored.`, { centerMap: false });
     });
   }
 
   if (window.campusPrintOrderForm && window.campusPrintOrderForm.onChange) {
     window.campusPrintOrderForm.onChange(() => scheduleComparison(200));
   }
+
+  initLeafletMap();
+  runComparison();
 })();
