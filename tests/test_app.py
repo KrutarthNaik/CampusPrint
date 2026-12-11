@@ -4481,11 +4481,12 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
 
     def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
-        # 1. Verify SW push + notificationclick handlers, version v7, & notifications.html controls
+        # 1. Verify SW push + notificationclick handlers, version v8, & removed dead pickup.js
         sw_resp = self.client.get("/sw.js")
         sw_js = sw_resp.data.decode("utf-8")
         sw_resp.close()
-        self.assertIn("campusprint-static-v7", sw_js)
+        self.assertIn("campusprint-static-v8", sw_js)
+        self.assertNotIn("/static/pickup.js", sw_js)
         self.assertIn("addEventListener('push'", sw_js)
         self.assertIn("addEventListener('notificationclick'", sw_js)
         self.assertIn("rawUrl.startsWith('/') && !rawUrl.startsWith('//')", sw_js)
@@ -4617,6 +4618,229 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.post(f"/shop/{cash_oid}/accept-cash")
             self.login("other@example.test", "other-password")
             self.assertIn(f"Cash at Pickup order #{cash_oid} has been accepted".encode(), self.client.get("/notifications").data)
+
+    def test_audit_pdf_encryption_corruption_unprintable_printer_and_printing_refund_recovery(self):
+        # 1. Encrypted & corrupted PDFs are rejected before saving files
+        self.login("other@example.test", "other-password")
+        enc_writer = PdfWriter()
+        enc_writer.add_blank_page(612, 792)
+        enc_writer.encrypt("secret", algorithm="RC4-128")
+        enc_buf = io.BytesIO()
+        enc_writer.write(enc_buf)
+        enc_buf.seek(0)
+        enc_resp = self.post("/orders", pdf=(enc_buf, "locked.pdf"), copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none")
+        self.assertEqual(enc_resp.status_code, 400)
+        self.assertIn(b"Encrypted PDFs are not supported", enc_resp.data)
+
+        corrupt_resp = self.post("/orders", pdf=(io.BytesIO(b"%PDF-1.4\n%%corrupted-garbage-not-a-pdf"), "broken.pdf"), copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none")
+        self.assertEqual(corrupt_resp.status_code, 400)
+        self.assertEqual(list(self.upload_dir.glob("*.pdf")), [])
+
+        # 2. Authoritative pricing regression checks at ₹2/page on a 7-page PDF (including duplex)
+        def quote_for(**kwargs):
+            with self.client as client:
+                client.get("/login")
+                with client.session_transaction() as sess:
+                    csrf = sess["csrf"]
+                payload = {
+                    "csrf": csrf,
+                    "pdfs": (make_pdf(7), "seven.pdf"),
+                    "copies": "1",
+                    "mode": "bw",
+                    "paper_size": "A4",
+                    "sidedness": "single",
+                    "binding": "none",
+                    "page_modes": "all",
+                    "first_n_pages": "",
+                    "page_ranges": "",
+                    **kwargs,
+                }
+                return client.post("/orders/quote", data=payload)
+
+        q1 = quote_for(page_modes="first_n", first_n_pages="3", copies="1")
+        self.assertEqual(q1.get_json()["total_paise"], 600)
+        q2 = quote_for(page_modes="first_n", first_n_pages="3", copies="2")
+        self.assertEqual(q2.get_json()["total_paise"], 1200)
+        q3 = quote_for(page_modes="custom", page_ranges="3", copies="1")
+        self.assertEqual(q3.get_json()["total_paise"], 200)
+        q4 = quote_for(page_modes="all", copies="1")
+        self.assertEqual(q4.get_json()["total_paise"], 1400)
+        q_dup = quote_for(page_modes="first_n", first_n_pages="3", copies="1", sidedness="double")
+        self.assertEqual(q_dup.get_json()["total_paise"], 600)
+        self.assertEqual(q_dup.get_json()["sheets_saved"], 1)
+
+        # 3. Auto printer-capability check rejects unprintable options even when printer_id is omitted
+        with campusprint.app.app_context():
+            campusprint.ensure_default_printer(1)
+            campusprint.db().execute("UPDATE printers SET supports_color=0, supports_a3=0, supports_duplex=0 WHERE shop_id=1")
+            campusprint.db().commit()
+        unprintable = self.post("/orders", pdf=(make_pdf(2), "color.pdf"), copies="1", mode="color", paper_size="A4", sidedness="single", binding="none")
+        self.assertEqual(unprintable.status_code, 400)
+        self.assertIn(b"does not have an active printer supporting", unprintable.data)
+        self.assertEqual(list(self.upload_dir.glob("*.pdf")), [])
+
+        # Re-enable printer, verify full refund while actively Printing recovers printer & print_queue
+        with campusprint.app.app_context():
+            campusprint.db().execute("UPDATE printers SET supports_color=1 WHERE shop_id=1")
+            campusprint.db().commit()
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_rec", "RAZORPAY_KEY_SECRET": "rec_secret"}, clear=False):
+            self.create_order(payment_method="UPI")
+            with campusprint.app.app_context():
+                oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "order_rec_1", "amount": 800, "currency": "INR"}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/order").status_code, 200)
+            sig = hmac.new(b"rec_secret", b"order_rec_1|pay_rec_1", hashlib.sha256).hexdigest()
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_rec_1", "order_id": "order_rec_1", "amount": 800, "currency": "INR", "status": "captured", "captured": True, "livemode": False, "method": "upi"}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_rec_1", razorpay_payment_id="pay_rec_1", razorpay_signature=sig).status_code, 200)
+
+            self.login("shop@example.test", "shop-password")
+            self.post(f"/shop/{oid}/next")  # Queued -> Printing (printer becomes busy)
+            with campusprint.app.app_context():
+                p_busy = campusprint.db().execute("SELECT status FROM printers WHERE shop_id=1 ORDER BY id ASC LIMIT 1").fetchone()["status"]
+                self.assertEqual(p_busy, "busy")
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "rfnd_rec_1", "payment_id": "pay_rec_1", "amount": 800, "status": "processed"}):
+                rf = self.post(f"/shop/{oid}/refund", refund_reason="Cancelled mid-print")
+                self.assertEqual(rf.status_code, 200)
+            with campusprint.app.app_context():
+                db = campusprint.db()
+                ord_after = db.execute("SELECT status, payment FROM orders WHERE id=?", (oid,)).fetchone()
+                self.assertEqual((ord_after["status"], ord_after["payment"]), ("Cancelled", "Refunded"))
+                self.assertIsNone(db.execute("SELECT 1 FROM print_queue WHERE order_id=?", (oid,)).fetchone())
+                p_after = db.execute("SELECT status FROM printers WHERE shop_id=1 ORDER BY id ASC LIMIT 1").fetchone()["status"]
+                self.assertEqual(p_after, "available")
+
+    def test_audit_gateway_mode_isolation_atomic_webhook_and_test_live_analytics(self):
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_iso", "RAZORPAY_KEY_SECRET": "test_sec_1", "RAZORPAY_WEBHOOK_SECRET": "wh_sec_1"}, clear=False):
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "order_iso_1", "amount": 800, "currency": "INR"}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/order").status_code, 200)
+
+        # Cross-mode checkout verification rejected when server flips to live keys
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_live_iso", "RAZORPAY_KEY_SECRET": "live_sec_1"}, clear=False):
+            sig_live = hmac.new(b"live_sec_1", b"order_iso_1|pay_iso_1", hashlib.sha256).hexdigest()
+            mismatch = self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_iso_1", razorpay_payment_id="pay_iso_1", razorpay_signature=sig_live)
+            self.assertEqual(mismatch.status_code, 400)
+
+        # Capture cleanly in Test Mode & check analytics Test vs Live separation
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_iso", "RAZORPAY_KEY_SECRET": "test_sec_1", "RAZORPAY_WEBHOOK_SECRET": "wh_sec_1"}, clear=False):
+            sig_test = hmac.new(b"test_sec_1", b"order_iso_1|pay_iso_1", hashlib.sha256).hexdigest()
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_iso_1", "order_id": "order_iso_1", "amount": 800, "currency": "INR", "status": "captured", "captured": True, "livemode": False, "method": "upi"}):
+                self.assertEqual(self.post(f"/orders/{oid}/gateway/verify", razorpay_order_id="order_iso_1", razorpay_payment_id="pay_iso_1", razorpay_signature=sig_test).status_code, 200)
+
+            # Duplicate refund.processed webhook with identical X-Razorpay-Event-Id creates exactly 1 audit event
+            wh_body = json.dumps({"event": "refund.processed", "payload": {"refund": {"entity": {"id": "rfnd_wh_1", "payment_id": "pay_iso_1", "amount": 800}}}}).encode("utf-8")
+            wh_sig = hmac.new(b"wh_sec_1", wh_body, hashlib.sha256).hexdigest()
+            wh1 = self.client.post("/webhooks/razorpay", data=wh_body, headers={"X-Razorpay-Signature": wh_sig, "X-Razorpay-Event-Id": "evt_atomic_1"}, content_type="application/json")
+            wh2 = self.client.post("/webhooks/razorpay", data=wh_body, headers={"X-Razorpay-Signature": wh_sig, "X-Razorpay-Event-Id": "evt_atomic_1"}, content_type="application/json")
+            self.assertEqual(wh1.status_code, 200)
+            self.assertEqual(wh2.get_json()["status"], "duplicate_ignored")
+            with campusprint.app.app_context():
+                cnt = campusprint.db().execute("SELECT COUNT(*) FROM order_audit_logs WHERE order_id=? AND event_type='gateway_refund_processed'", (oid,)).fetchone()[0]
+                self.assertEqual(cnt, 1)
+
+        # Shop dashboard separates Test Mode vs Live revenue and blocks live-mode refund of test transaction
+        self.login("shop@example.test", "shop-password")
+        shop_page = self.client.get("/shop")
+        self.assertIn(b"Test Mode: \xe2\x82\xb98.00 / Live: \xe2\x82\xb90.00", shop_page.data)
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_live_iso", "RAZORPAY_KEY_SECRET": "live_sec_1"}, clear=False):
+            cross_rf = self.post(f"/shop/{oid}/refund")
+            self.assertEqual(cross_rf.status_code, 400)
+            self.assertIn(b"order payment mode does not match", cross_rf.data)
+
+    def test_audit_full_end_to_end_online_and_cash_with_simultaneous_orders_and_admin_monitoring(self):
+        # Bootstrap Admin + 2nd Student + configure 2 compatible printers at Shop #1
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin.e2e@example.test", "ADMIN_PASSWORD": "AdminE2EPass123!"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+        self.post("/register", name="Second Student", email="student2@example.test", password="student2-password")
+
+        self.login("shop@example.test", "shop-password")
+        self.post("/shop/printers", name="Secondary LaserJet", supports_bw="1", supports_color="1", supports_a4="1", supports_a3="1", supports_duplex="1", bw_ppm="40", color_ppm="20", status="available")
+        with campusprint.app.app_context():
+            pids = [r["id"] for r in campusprint.db().execute("SELECT id FROM printers WHERE shop_id=1 AND is_active=1 ORDER BY id ASC").fetchall()]
+            p1, p2 = pids[0], pids[1]
+
+        # WORKFLOW 1: ONLINE RAZORPAY TEST MODE END-TO-END
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_e2e", "RAZORPAY_KEY_SECRET": "e2e_secret"}, clear=False):
+            self.login("other@example.test", "other-password")
+            cmp_res = self.post("/orders/compare", sample_pages="4", copies="1", mode="bw", paper_size="A4", sidedness="double", binding="none", sort_by="best")
+            self.assertEqual(cmp_res.status_code, 200)
+            self.assertGreaterEqual(len(cmp_res.get_json()["eligible"]), 2)
+
+            self.create_order(payment_method="UPI", printer_id=str(p1), copies="1", pdf=(make_pdf(4), "online.pdf"))
+            with campusprint.app.app_context():
+                upi_oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "order_e2e_1", "amount": 800, "currency": "INR"}):
+                gw_ord = self.post(f"/orders/{upi_oid}/gateway/order")
+                self.assertEqual(gw_ord.get_json()["amount"], 800)
+            sig = hmac.new(b"e2e_secret", b"order_e2e_1|pay_e2e_1", hashlib.sha256).hexdigest()
+            with patch.object(campusprint, "razorpay_request", return_value={"id": "pay_e2e_1", "order_id": "order_e2e_1", "amount": 800, "currency": "INR", "status": "captured", "captured": True, "livemode": False, "method": "upi"}):
+                self.assertEqual(self.post(f"/orders/{upi_oid}/gateway/verify", razorpay_order_id="order_e2e_1", razorpay_payment_id="pay_e2e_1", razorpay_signature=sig).status_code, 200)
+
+            self.login("shop@example.test", "shop-password")
+            self.post(f"/shop/{upi_oid}/next")  # Printing
+            with patch.object(campusprint.secrets, "randbelow", return_value=4219):
+                self.post(f"/shop/{upi_oid}/next")  # Ready + PIN 004219
+
+            # Student sees QR + 6-digit PIN and CANNOT self-collect
+            self.login("other@example.test", "other-password")
+            qr_resp = self.post(f"/orders/{upi_oid}/pickup-token", next="detail")
+            self.assertEqual(qr_resp.status_code, 200)
+            self.assertIn(b"004219", self.client.get("/notifications").data)
+            self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="004219", order_id=str(upi_oid)).status_code, 403)
+
+            # Extract raw pickup QR token returned on generation to verify QR vs PIN cross-redemption guard
+            pickup_html = qr_resp.data.decode("utf-8")
+            import re
+            tok_match = re.search(r"Manual QR token: <code>([^<]+)</code>", pickup_html)
+            self.assertIsNotNone(tok_match)
+            qr_tok = tok_match.group(1)
+
+            self.login("shop@example.test", "shop-password")
+            self.assertEqual(self.post("/shop/pickup/verify-code", pin_code=qr_tok[:6]).status_code, 400)
+            self.assertEqual(self.post("/shop/pickup/lookup", code="004219").status_code, 400)
+            done_upi = self.post("/shop/pickup/confirm", code=qr_tok)
+            self.assertEqual(done_upi.status_code, 200)
+            self.assertIn(b"Pickup complete. Final payment receipt", done_upi.data)
+            self.assertIn(b"8.00", done_upi.data)
+
+        # WORKFLOW 2: SIMULTANEOUS CASH ORDERS + LEADING-ZERO PIN + INSUFFICIENT CASH GUARD
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash", printer_id=str(p1), copies="1", pdf=(make_pdf(2), "cash1.pdf"))  # ₹4
+        self.login("student2@example.test", "student2-password")
+        self.create_order(payment_method="Cash", printer_id=str(p2), copies="1", pdf=(make_pdf(3), "cash2.pdf"))  # ₹6
+        with campusprint.app.app_context():
+            c_rows = campusprint.db().execute("SELECT id FROM orders WHERE payment_method='Cash' ORDER BY id ASC").fetchall()
+            cash1_oid, cash2_oid = c_rows[0]["id"], c_rows[1]["id"]
+
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{cash1_oid}/accept-cash")
+        self.post(f"/shop/{cash2_oid}/accept-cash")
+        self.post(f"/shop/{cash1_oid}/next")  # Printing on p1
+        with patch.object(campusprint.secrets, "randbelow", return_value=7):
+            self.post(f"/shop/{cash1_oid}/next")  # Ready with PIN 000007
+
+        # Insufficient cash rejected; exact/tendered cash calculates ₹16.00 change for ₹4 order; PIN confirms delivery
+        self.assertEqual(self.post(f"/shop/{cash1_oid}/settle-cash", cash_received="2.00", return_to="pickup_pin", pin_code="000007").status_code, 400)
+        self.assertEqual(self.post("/shop/pickup/confirm-code", pin_code="000007", order_id=str(cash1_oid)).status_code, 400)
+        settled = self.post(f"/shop/{cash1_oid}/settle-cash", cash_received="20.00", return_to="pickup_pin", pin_code="000007")
+        self.assertIn(b"Change returned: \xe2\x82\xb916.00", settled.data)
+        done_cash = self.post("/shop/pickup/confirm-code", pin_code="000007", order_id=str(cash1_oid))
+        self.assertIn(b"Final payment receipt", done_cash.data)
+
+        # WORKFLOW 3: ADMIN MONITORING WITHOUT PRIVATE PDF/RECEIPT ACCESS
+        self.login("admin.e2e@example.test", "AdminE2EPass123!")
+        adm = self.client.get("/admin")
+        self.assertEqual(adm.status_code, 200)
+        self.assertIn(b"12.00", adm.data)  # ₹8 UPI + ₹4 Cash collected (unpaid cash2 excluded)
+        self.assertIn(b"Test Mode: \xe2\x82\xb98.00 / Live: \xe2\x82\xb94.00", adm.data)
+        self.assertEqual(self.client.get("/admin/platform").status_code, 200)
+        self.assertEqual(self.client.get(f"/shop/{cash1_oid}/pdf").status_code, 403)
+        self.assertEqual(self.client.get(f"/orders/{cash1_oid}/receipt").status_code, 403)
 
 
 if __name__ == "__main__":
