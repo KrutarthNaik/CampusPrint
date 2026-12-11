@@ -1,8 +1,10 @@
 {% extends 'base.html' %}
 {% block content %}
-<p class="eyebrow">SHOP OPERATIONS</p><h1>Print queue</h1>
+<p class="eyebrow">SHOP OPERATIONS · SHOP #{{ shop_info.id }}</p><h1>Print queue</h1>
+<p class="muted"><strong>{{ shop_info.name }}</strong>{% if shop_info.location %} · {{ shop_info.location }}{% endif %}{% if shop_info.contact_phone %} · {{ shop_info.contact_phone }}{% endif %}{% if shop_info.contact_email %} · {{ shop_info.contact_email }}{% endif %}</p>
 <div class="nav">
   <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan or enter pickup code</a>
+  <a class="button secondary" href="{{ url_for('shop_account') }}">Shop &amp; account settings</a>
   <a class="button secondary" href="{{ url_for('export_shop_csv') }}">Export orders &amp; financials (CSV)</a>
   {% if has_filters %}
     <a class="button secondary" href="{{ url_for('export_shop_csv', order_id=filters.order_id, student=filters.student, status=filters.status, payment_method=filters.payment_method, q=filters.q) }}">Export filtered CSV</a>
@@ -267,6 +269,7 @@
 {% endif %}
 </section>
 <section class="panel"><h2>Payment &amp; order status audit log</h2>{% for log in order_audits %}<p class="order">#{{ log.order_id }} · {{ log.event_type }}{% if log.old_status != log.new_status %} · status: {{ log.old_status or 'None' }} → {{ log.new_status }}{% endif %}{% if log.old_payment != log.new_payment %} · payment: {{ log.old_payment or 'None' }} → {{ log.new_payment }}{% endif %}{% if log.amount_paise is not none %} · ₹{{ money(log.amount_paise) }}{% endif %} · {{ log.actor_name or log.actor_role }} ({{ log.actor_role }}){% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No payment or status audit events recorded yet.</p>{% endfor %}</section>
+<section class="panel"><h2>Shop operational audit history</h2>{% for log in shop_audits %}<p class="order"><span class="tag">{{ log.event_type }}</span> · {{ log.actor_name or 'Shopkeeper' }}{% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>{% else %}<p class="muted">No shop operational changes recorded yet.</p>{% endfor %}</section>
 <section class="panel"><h2>Priority adjustment audit</h2>{% for audit in audits %}<p class="order">Order #{{ audit.order_id }} · {{ audit.old_priority }} → {{ audit.new_priority }} · {{ audit.shopkeeper }} · {{ audit.reason }} · {{ audit.created }}</p>{% else %}<p class="muted">No priority changes recorded.</p>{% endfor %}</section>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static',filename='queue.js') }}" defer></script>{% endblock %}

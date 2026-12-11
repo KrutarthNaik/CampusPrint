@@ -1,0 +1,83 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">SHOPKEEPER PORTAL</p>
+<div class="split">
+  <h1>Shop &amp; Account Settings</h1>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('shop') }}">Back to print queue</a>
+    <a class="button secondary" href="{{ url_for('pickup_page') }}">Scan pickup QR</a>
+  </div>
+</div>
+
+<section class="metrics">
+  <div class="panel">Assigned shop<strong>{{ shop_info.name }}</strong><span class="muted">Shop #{{ shop_info.id }} · Hours {{ shop_hours.open_time }}–{{ shop_hours.close_time }}{% if shop_hours.temporarily_closed %} (Temporarily closed){% endif %}</span></div>
+  <div class="panel">Confirmed net revenue<strong>₹{{ money(analytics.net_revenue_paise) }}</strong><span class="muted">UPI: ₹{{ money(analytics.upi_revenue_paise) }} · Cash: ₹{{ money(analytics.cash_revenue_paise) }}</span></div>
+  <div class="panel">Orders &amp; pages<strong>{{ analytics.total_orders }} orders</strong><span class="muted">{{ analytics.printed_pages }} printed pages · {{ analytics.paper_saved_sheets }} sheets saved</span></div>
+</section>
+
+<div class="layout">
+  <section class="panel">
+    <h2>Shop business profile &amp; contact</h2>
+    <p class="muted">Students see your shop name, campus location, opening hours, and configured UPI ID when selecting this print shop. Edit pricing and printer hours on the <a href="{{ url_for('shop') }}">Shop dashboard</a>.</p>
+    <form method="post" action="{{ url_for('shop_update_business_profile') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Shop name<input name="shop_name" maxlength="120" value="{{ shop_info.name }}" required></label>
+      <div class="settings-grid">
+        <label>Contact phone<input name="contact_phone" maxlength="30" value="{{ shop_info.contact_phone }}" placeholder="e.g. +91-9876543210"></label>
+        <label>Contact email<input type="email" name="contact_email" maxlength="254" value="{{ shop_info.contact_email }}" placeholder="e.g. northprint@campus.edu"></label>
+      </div>
+      <label>Campus location / counter<input name="location" maxlength="200" value="{{ shop_info.location }}" placeholder="e.g. Academic Block B, Ground Floor"></label>
+      <label>Shop UPI ID (optional manual UPI fallback)<input name="upi_id" maxlength="100" value="{{ shop_info.upi_id }}" placeholder="e.g. campusprint@upi"></label>
+      <button type="submit">Save shop details</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Shopkeeper profile &amp; security</h2>
+    <p class="muted">Member since {{ user.created or '—' }} · Role <span class="tag">{{ role_label(user.role) }}</span></p>
+    <form method="post" action="{{ url_for('shop_update_profile') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Full name<input name="name" maxlength="100" value="{{ user.name }}" required></label>
+      <label>Login email<input type="email" name="email" maxlength="254" value="{{ user.email }}" required></label>
+      <button type="submit">Save profile</button>
+    </form>
+    <hr>
+    <h3>Change password</h3>
+    <form method="post" action="{{ url_for('shop_change_password') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Current password<input type="password" name="current_password" maxlength="128" required></label>
+      <label>New password (8–128 characters)<input type="password" name="new_password" minlength="8" maxlength="128" required></label>
+      <label>Confirm new password<input type="password" name="confirm_password" minlength="8" maxlength="128" required></label>
+      <button type="submit">Update password</button>
+    </form>
+    <hr>
+    <div class="split">
+      <div><strong>Sign out</strong><p class="muted">End this shopkeeper session on shared shop terminals.</p></div>
+      <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary" type="submit">Sign out</button></form>
+    </div>
+  </section>
+</div>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Shop operational audit history</h2>
+  {% if shop_audits %}
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Details</th></tr></thead>
+      <tbody>
+      {% for log in shop_audits %}
+        <tr>
+          <td>{{ log.created }}</td>
+          <td><span class="tag">{{ log.event_type }}</span></td>
+          <td>{{ log.actor_name or session.name }}</td>
+          <td>{{ log.details or '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted">No shop operational changes recorded yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

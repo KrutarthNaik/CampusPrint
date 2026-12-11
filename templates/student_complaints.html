@@ -43,6 +43,15 @@
         {% endfor %}
       </select>
     </label>
+    {% if shops|length > 1 %}
+    <label>Print shop (if general complaint)
+      <select name="shop_id">
+        {% for s in shops %}
+          <option value="{{ s.id }}">{{ s.name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
     <label>Subject<input type="text" name="subject" minlength="3" maxlength="120" required placeholder="For example: Color pages had ink streaks"></label>
     <label>Description<textarea name="description" minlength="10" maxlength="1500" rows="5" required placeholder="Describe the issue clearly so the print shop or admin can resolve it."></textarea></label>
     <button type="submit">Submit complaint</button>

@@ -78,6 +78,8 @@ def init():
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
     for name, definition in [('gateway_provider',"TEXT NOT NULL DEFAULT ''"), ('gateway_order_id','TEXT'), ('gateway_payment_id','TEXT'), ('gateway_refund_id','TEXT'), ('gateway_status',"TEXT NOT NULL DEFAULT ''"), ('gateway_error',"TEXT NOT NULL DEFAULT ''")]:
         if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
+    if 'shop_id' not in columns:
+        db().execute('ALTER TABLE orders ADD COLUMN shop_id INTEGER REFERENCES shops(id)')
     db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
     db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
     db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
@@ -113,12 +115,27 @@ def init():
     db().execute('CREATE INDEX IF NOT EXISTS idx_account_audit_created ON account_audit_logs(id DESC)')
     db().execute('''CREATE TABLE IF NOT EXISTS complaints(
         id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,category TEXT NOT NULL,
-        subject TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Open',
+        order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL,
+        category TEXT NOT NULL,subject TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Open',
         resolution_note TEXT NOT NULL DEFAULT '',resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,resolved_at TEXT)''')
+    complaint_columns={row['name'] for row in db().execute('PRAGMA table_info(complaints)')}
+    if 'shop_id' not in complaint_columns:
+        db().execute('ALTER TABLE complaints ADD COLUMN shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL')
     db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_user_id ON complaints(user_id,id DESC)')
     db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status,id DESC)')
+    db().execute('''CREATE TABLE IF NOT EXISTS shops(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER UNIQUE REFERENCES users(id) ON DELETE SET NULL,
+        name TEXT NOT NULL,contact_phone TEXT NOT NULL DEFAULT '',contact_email TEXT NOT NULL DEFAULT '',
+        location TEXT NOT NULL DEFAULT '',upi_id TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('''CREATE TABLE IF NOT EXISTS shop_settings(
+        shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(shop_id,name))''')
+    db().execute('''CREATE TABLE IF NOT EXISTS shop_audit_logs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+        actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,event_type TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_shop_audit_shop_id ON shop_audit_logs(shop_id,id DESC)')
     db().execute('''CREATE TABLE IF NOT EXISTS rate_limits(
         id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,actor TEXT NOT NULL,ts INTEGER NOT NULL)''')
     db().execute('CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup ON rate_limits(scope,actor,ts)')
@@ -141,6 +158,28 @@ def init():
     password=os.getenv('SHOP_PASSWORD')
     if password:
         db().execute('INSERT OR IGNORE INTO users(name,email,password,role) VALUES(?,?,?,?)',('Print Shop',os.getenv('SHOP_EMAIL','shop@campus.local').lower(),generate_password_hash(password),'shop'))
+    shop_rows=db().execute("SELECT id,name,email FROM users WHERE role='shop' ORDER BY id ASC").fetchall()
+    if db().execute('SELECT COUNT(*) FROM shops').fetchone()[0]==0:
+        first_shop=shop_rows[0] if shop_rows else None
+        cur=db().execute('INSERT INTO shops(owner_id,name,contact_email,upi_id) VALUES(?,?,?,?)',(first_shop['id'] if first_shop else None,first_shop['name'] if first_shop else 'Campus Print Shop',first_shop['email'] if first_shop else '',UPI))
+        db().execute('INSERT OR IGNORE INTO shop_settings(shop_id,name,value) SELECT ?,name,value FROM app_settings',(cur.lastrowid,))
+    for suser in shop_rows:
+        has_shop=db().execute('SELECT id FROM shops WHERE owner_id=?',(suser['id'],)).fetchone()
+        if not has_shop:
+            unowned=db().execute('SELECT id FROM shops WHERE owner_id IS NULL ORDER BY id ASC LIMIT 1').fetchone()
+            if unowned:
+                db().execute("UPDATE shops SET owner_id=?, name=CASE WHEN name='Campus Print Shop' THEN ? ELSE name END, contact_email=CASE WHEN contact_email='' THEN ? ELSE contact_email END WHERE id=?",(suser['id'],suser['name'],suser['email'],unowned['id']))
+                db().execute('INSERT OR IGNORE INTO shop_settings(shop_id,name,value) SELECT ?,name,value FROM app_settings',(unowned['id'],))
+            else:
+                cur=db().execute('INSERT INTO shops(owner_id,name,contact_email,upi_id) VALUES(?,?,?,?)',(suser['id'],suser['name'],suser['email'],UPI))
+                db().execute('INSERT OR IGNORE INTO shop_settings(shop_id,name,value) SELECT ?,name,value FROM app_settings',(cur.lastrowid,))
+    default_shop_row=db().execute('SELECT id FROM shops ORDER BY id ASC LIMIT 1').fetchone()
+    if default_shop_row:
+        default_sid=int(default_shop_row['id'])
+        db().execute('UPDATE orders SET shop_id=? WHERE shop_id IS NULL',(default_sid,))
+        db().execute('UPDATE complaints SET shop_id=COALESCE((SELECT o.shop_id FROM orders o WHERE o.id=complaints.order_id),?) WHERE shop_id IS NULL',(default_sid,))
+    db().execute('CREATE INDEX IF NOT EXISTS idx_orders_shop_id ON orders(shop_id,id DESC)')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_shop_id ON complaints(shop_id,id DESC)')
     db().commit()
 
 def normalize_role(raw):
@@ -173,6 +212,75 @@ def log_account_audit(target_user_id,action,details='',actor_id=None,actor_role=
         actor_role=(session.get('role') if has_request_context() else None) or 'system'
     db().execute('INSERT INTO account_audit_logs(target_user_id,actor_id,actor_role,action,details) VALUES(?,?,?,?,?)',(target_user_id,actor_id,actor_role,action,(details or '')[:250]))
 
+def seed_shop_settings(shop_id):
+    db().execute('INSERT OR IGNORE INTO shop_settings(shop_id,name,value) SELECT ?,name,value FROM app_settings',(shop_id,))
+
+def ensure_shop_for_owner(uid):
+    existing=db().execute('SELECT * FROM shops WHERE owner_id=?',(uid,)).fetchone()
+    if existing: return existing
+    user=db().execute('SELECT id,name,email,role FROM users WHERE id=?',(uid,)).fetchone()
+    if not user or user['role']!='shop': return None
+    unowned=db().execute('SELECT * FROM shops WHERE owner_id IS NULL ORDER BY id ASC LIMIT 1').fetchone()
+    earliest_unassigned=db().execute("SELECT id FROM users WHERE role='shop' AND id NOT IN (SELECT owner_id FROM shops WHERE owner_id IS NOT NULL) ORDER BY id ASC LIMIT 1").fetchone()
+    if unowned and earliest_unassigned and int(earliest_unassigned['id'])==int(uid):
+        db().execute("UPDATE shops SET owner_id=?, name=CASE WHEN name='Campus Print Shop' THEN ? ELSE name END, contact_email=CASE WHEN contact_email='' THEN ? ELSE contact_email END WHERE id=?",(uid,user['name'],user['email'],unowned['id']))
+        seed_shop_settings(unowned['id'])
+        db().commit()
+        return db().execute('SELECT * FROM shops WHERE id=?',(unowned['id'],)).fetchone()
+    if earliest_unassigned and int(earliest_unassigned['id'])<int(uid):
+        ensure_shop_for_owner(earliest_unassigned['id'])
+    cur=db().execute('INSERT INTO shops(owner_id,name,contact_email,upi_id) VALUES(?,?,?,?)',(uid,user['name'],user['email'],UPI))
+    seed_shop_settings(cur.lastrowid)
+    db().commit()
+    return db().execute('SELECT * FROM shops WHERE id=?',(cur.lastrowid,)).fetchone()
+
+def active_shops_list():
+    for suser in db().execute("SELECT id FROM users WHERE role='shop' AND status='active' ORDER BY id ASC").fetchall():
+        ensure_shop_for_owner(suser['id'])
+    return db().execute("SELECT s.* FROM shops s LEFT JOIN users u ON u.id=s.owner_id WHERE s.owner_id IS NULL OR u.status='active' ORDER BY s.id ASC").fetchall()
+
+def default_shop():
+    shops=active_shops_list()
+    if shops: return shops[0]
+    row=db().execute('SELECT * FROM shops ORDER BY id ASC LIMIT 1').fetchone()
+    if row: return row
+    cur=db().execute("INSERT INTO shops(name,upi_id) VALUES('Campus Print Shop',?)",(UPI,))
+    seed_shop_settings(cur.lastrowid)
+    db().commit()
+    return db().execute('SELECT * FROM shops WHERE id=?',(cur.lastrowid,)).fetchone()
+
+def current_shop():
+    if not has_request_context() or not session.get('uid') or session.get('role')!='shop':
+        return None
+    return ensure_shop_for_owner(session['uid'])
+
+def shop_by_id(sid):
+    if not sid: return None
+    return db().execute('SELECT * FROM shops WHERE id=?',(int(sid),)).fetchone()
+
+def default_shop_id():
+    s=default_shop()
+    return int(s['id']) if s else 1
+
+def effective_shop_id(row):
+    sid=row['shop_id'] if row and 'shop_id' in row.keys() else None
+    return int(sid) if sid is not None else default_shop_id()
+
+def resolve_student_shop(raw_shop_id=None):
+    raw=(str(raw_shop_id).strip() if raw_shop_id is not None else '')
+    if not raw: return default_shop()
+    if not raw.isdigit() or int(raw)<=0:
+        raise ValueError('Select a valid print shop.')
+    target=db().execute("SELECT s.* FROM shops s LEFT JOIN users u ON u.id=s.owner_id WHERE s.id=? AND (s.owner_id IS NULL OR u.status='active')",(int(raw),)).fetchone()
+    if not target:
+        raise ValueError('Selected print shop is unavailable.')
+    return target
+
+def log_shop_audit(shop_id,event_type,details='',actor_id=None):
+    if actor_id is None and has_request_context():
+        actor_id=session.get('uid')
+    db().execute('INSERT INTO shop_audit_logs(shop_id,actor_id,event_type,details) VALUES(?,?,?,?)',(shop_id,actor_id,event_type,(details or '')[:250]))
+
 @app.before_request
 def protect():
     if request.endpoint=='razorpay_webhook': return
@@ -203,7 +311,17 @@ def security_headers(response):
 @app.context_processor
 def context():
     if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
-    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label)
+    ctx_shop_id=None
+    if has_request_context() and session.get('uid'):
+        if session.get('role')=='shop':
+            cur_shop=current_shop()
+            ctx_shop_id=cur_shop['id'] if cur_shop else None
+        elif session.get('role')=='student':
+            raw_sid=(request.args.get('shop_id') or '').strip()
+            if raw_sid.isdigit():
+                try: ctx_shop_id=resolve_student_shop(raw_sid)['id']
+                except ValueError: ctx_shop_id=default_shop()['id']
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label)
 
 def client_actor():
     return request.remote_addr or 'local'
@@ -362,7 +480,7 @@ def logout():
     response.headers['Cache-Control']='private, no-store'
     return response
 
-def pricing_config():
+def pricing_config(shop_id=None):
     defaults={
         'bw_page_price_paise':BW_PAGE_PRICE_PAISE,
         'color_page_price_paise':COLOR_PAGE_PRICE_PAISE,
@@ -374,7 +492,7 @@ def pricing_config():
     if not has_app_context(): return dict(defaults)
     config={}
     for name,default in defaults.items():
-        try: config[name]=int(setting(name,str(default)))
+        try: config[name]=int(setting(name,str(default),shop_id=shop_id))
         except (TypeError,ValueError): config[name]=default
     config['bw_page_price_paise']=min(50000,max(1,config['bw_page_price_paise']))
     config['color_page_price_paise']=min(100000,max(1,config['color_page_price_paise']))
@@ -390,8 +508,8 @@ def rate_label(paise):
 def multiplier_label(bps):
     return str(bps//100) if bps%100==0 else f'{bps/100:.2f}'.rstrip('0').rstrip('.')
 
-def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None,sidedness='single',sheets_saved=0):
-    rates=rates or pricing_config()
+def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None,sidedness='single',sheets_saved=0,shop_id=None):
+    rates=rates or pricing_config(shop_id)
     base_rate=rates['bw_page_price_paise'] if mode=='bw' else rates['color_page_price_paise']
     if paper_size=='A3':
         effective_page_rate=(base_rate*rates['a3_multiplier_bps']+50)//100
@@ -403,8 +521,8 @@ def price_breakdown(pages,copies,mode,binding,paper_size='A4',rates=None,sidedne
     binding_charge=rates['spiral_binding_price_paise']*copies if binding=='spiral' else 0
     return page_charge,binding_charge
 
-def price(pages,copies,mode,binding,paper_size='A4'):
-    return sum(price_breakdown(pages,copies,mode,binding,paper_size))
+def price(pages,copies,mode,binding,paper_size='A4',shop_id=None):
+    return sum(price_breakdown(pages,copies,mode,binding,paper_size,shop_id=shop_id))
 
 def paper_requirements(documents,copies):
     """Return sheet counts, keeping each document's duplex sides together."""
@@ -420,28 +538,41 @@ def completed_paper_savings(orders,documents_by_order):
         if order['status'] in ('Ready','Collected') and order['sidedness']=='double'
     )
 
-def setting(name,default=None):
+def setting(name,default=None,shop_id=None):
+    if shop_id is None and has_app_context():
+        if has_request_context() and session.get('uid') and session.get('role')=='shop':
+            cur=current_shop()
+            shop_id=cur['id'] if cur else None
+        if shop_id is None:
+            row_shop=db().execute('SELECT id FROM shops ORDER BY id ASC LIMIT 1').fetchone()
+            shop_id=row_shop['id'] if row_shop else None
+    if shop_id is not None:
+        row=db().execute('SELECT value FROM shop_settings WHERE shop_id=? AND name=?',(shop_id,name)).fetchone()
+        if row: return row['value']
     row=db().execute('SELECT value FROM app_settings WHERE name=?',(name,)).fetchone()
     return row['value'] if row else default
+
+def set_shop_setting(shop_id,name,value):
+    db().execute('INSERT INTO shop_settings(shop_id,name,value) VALUES(?,?,?) ON CONFLICT(shop_id,name) DO UPDATE SET value=excluded.value',(shop_id,name,str(value)))
 
 def money(paise):
     sign='-' if paise<0 else ''
     paise=abs(int(paise))
     return f'{sign}{paise//100}.{paise%100:02d}'
 
-def shop_hours_config():
+def shop_hours_config(shop_id=None):
     time_re=re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
-    open_time=setting('shop_open_time','00:00') or '00:00'
-    close_time=setting('shop_close_time','23:59') or '23:59'
+    open_time=setting('shop_open_time','00:00',shop_id=shop_id) or '00:00'
+    close_time=setting('shop_close_time','23:59',shop_id=shop_id) or '23:59'
     if not time_re.fullmatch(open_time) or not time_re.fullmatch(close_time) or open_time==close_time:
         open_time,close_time='00:00','23:59'
-    temporarily_closed=1 if setting('shop_temporarily_closed','0')=='1' else 0
-    closure_reason=(setting('shop_closure_reason','') or '').strip()
+    temporarily_closed=1 if setting('shop_temporarily_closed','0',shop_id=shop_id)=='1' else 0
+    closure_reason=(setting('shop_closure_reason','',shop_id=shop_id) or '').strip()
     return {'open_time':open_time,'close_time':close_time,'temporarily_closed':temporarily_closed,'closure_reason':closure_reason}
 
-def shop_open_state(now=None):
+def shop_open_state(now=None,shop_id=None):
     now=int(time.time() if now is None else now)
-    hours=shop_hours_config()
+    hours=shop_hours_config(shop_id=shop_id)
     if hours['temporarily_closed']:
         note=f"Temporarily closed · {hours['closure_reason']}" if hours['closure_reason'] else 'Temporarily closed'
         return False,note
@@ -452,18 +583,18 @@ def shop_open_state(now=None):
     if is_open: return True,f'{open_t}–{close_t}'
     return False,f'Closed · Hours {open_t}–{close_t}'
 
-def queue_config():
+def queue_config(shop_id=None):
     defaults={'printer_bw_ppm':30,'printer_color_ppm':12,'binding_minutes':10,'printer_paused_until':0,'printer_available':1}
     config={}
     for name,default in defaults.items():
-        try: config[name]=int(setting(name,str(default)))
+        try: config[name]=int(setting(name,str(default),shop_id=shop_id))
         except (TypeError,ValueError): config[name]=default
     config['printer_bw_ppm']=min(120,max(1,config['printer_bw_ppm']))
     config['printer_color_ppm']=min(120,max(1,config['printer_color_ppm']))
     config['binding_minutes']=min(240,max(0,config['binding_minutes']))
     config['printer_paused_until']=max(0,config['printer_paused_until'])
     config['printer_available']=1 if config['printer_available'] else 0
-    config['printer_note']=(setting('printer_note','') or '').strip()
+    config['printer_note']=(setting('printer_note','',shop_id=shop_id) or '').strip()
     return config
 
 def calculate_queue_estimates(rows,config,now=None):
@@ -482,46 +613,67 @@ def calculate_queue_estimates(rows,config,now=None):
         printer_ready=finish
     return estimates
 
-def queue_snapshot(user_id=None,now=None):
+def shop_availability_state(shop_id,now=None,has_active_rows=None):
     now=int(time.time() if now is None else now)
-    rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding
-        FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing')
-        ORDER BY q.priority DESC,q.id''').fetchall()
-    config=queue_config()
-    estimates=calculate_queue_estimates(rows,config,now)
+    config=queue_config(shop_id)
     paused_until=config['printer_paused_until']
-    is_open,hours_note=shop_open_state(now)
+    is_open,hours_note=shop_open_state(now,shop_id=shop_id)
     if not is_open:
-        availability={'state':hours_note,'until':None}
-    elif not config['printer_available']:
+        return {'state':hours_note,'until':None}
+    if not config['printer_available']:
         state=f"Temporarily unavailable · {config['printer_note']}" if config['printer_note'] else 'Temporarily unavailable · printer offline'
-        availability={'state':state,'until':paused_until if paused_until>now else None}
-    elif paused_until>now:
-        availability={'state':'Temporarily unavailable','until':paused_until}
-    elif rows:
-        availability={'state':'Open · queue active'+(f' ({hours_note})' if hours_note else ''),'until':None}
-    else:
-        availability={'state':'Open · accepting orders'+(f' ({hours_note})' if hours_note else ''),'until':None}
-    if user_id is not None:
-        own=db().execute('SELECT id,status FROM orders WHERE user_id=?',(user_id,)).fetchall()
-        estimates={int(row['id']):estimates[int(row['id'])] for row in own if int(row['id']) in estimates}
-        for row in own:
-            if row['status']=='Ready': estimates[int(row['id'])]={'position':None,'priority':0,'status':'Ready','wait_minutes':0,'pickup_epoch':now,'completion_minutes':0,'ready':True}
-        statuses={int(row['id']):row['status'] for row in own}
-    else:
-        statuses={int(row['id']):row['status'] for row in db().execute('SELECT id,status FROM orders').fetchall()}
+        return {'state':state,'until':paused_until if paused_until>now else None}
+    if paused_until>now:
+        return {'state':'Temporarily unavailable','until':paused_until}
+    if has_active_rows is None:
+        has_active_rows=bool(db().execute("SELECT 1 FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing') AND o.shop_id=? LIMIT 1",(shop_id,)).fetchone())
+    if has_active_rows:
+        return {'state':'Open · queue active'+(f' ({hours_note})' if hours_note else ''),'until':None}
+    return {'state':'Open · accepting orders'+(f' ({hours_note})' if hours_note else ''),'until':None}
+
+def queue_snapshot(user_id=None,now=None,shop_id=None):
+    now=int(time.time() if now is None else now)
+    def_sid=default_shop_id()
+    if user_id is None:
+        sid=int(shop_id) if shop_id is not None else def_sid
+        rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding
+            FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing') AND COALESCE(o.shop_id,?)=?
+            ORDER BY q.priority DESC,q.id''',(def_sid,sid)).fetchall()
+        config=queue_config(sid)
+        estimates=calculate_queue_estimates(rows,config,now)
+        availability=shop_availability_state(sid,now=now,has_active_rows=bool(rows))
+        statuses={int(row['id']):row['status'] for row in db().execute('SELECT id,status FROM orders WHERE COALESCE(shop_id,?)=?',(def_sid,sid)).fetchall()}
+        return availability,estimates,statuses
+    own=db().execute('SELECT id,status,shop_id FROM orders WHERE user_id=?',(user_id,)).fetchall()
+    active_shop_ids={effective_shop_id(row) for row in own if row['status'] in ('Queued','Printing')}
+    all_estimates={}
+    for sid in active_shop_ids:
+        shop_rows=db().execute('''SELECT q.id AS queue_id,q.order_id,q.priority,q.available_at,o.user_id,o.status,o.pages,o.selected_pages,o.copies,o.mode,o.binding
+            FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status IN ('Queued','Printing') AND COALESCE(o.shop_id,?)=?
+            ORDER BY q.priority DESC,q.id''',(def_sid,sid)).fetchall()
+        all_estimates.update(calculate_queue_estimates(shop_rows,queue_config(sid),now))
+    estimates={int(row['id']):all_estimates[int(row['id'])] for row in own if int(row['id']) in all_estimates}
+    for row in own:
+        if row['status']=='Ready':
+            estimates[int(row['id'])]={'position':None,'priority':0,'status':'Ready','wait_minutes':0,'pickup_epoch':now,'completion_minutes':0,'ready':True}
+    statuses={int(row['id']):row['status'] for row in own}
+    target_sid=int(shop_id) if shop_id is not None else def_sid
+    availability=shop_availability_state(target_sid,now=now)
     return availability,estimates,statuses
 
-def ensure_print_can_start(oid,now=None):
+def ensure_print_can_start(oid,now=None,shop_id=None):
     now=int(time.time() if now is None else now)
-    config=queue_config()
+    ord_row=order(oid)
+    def_sid=default_shop_id()
+    sid=int(shop_id) if shop_id is not None else effective_shop_id(ord_row)
+    config=queue_config(sid)
     if not config['printer_available']: abort(400)
-    if order(oid)['cancel_status']=='Pending approval': abort(400)
-    first=db().execute("SELECT q.order_id,q.available_at FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' ORDER BY q.priority DESC,q.id LIMIT 1").fetchone()
+    if ord_row['cancel_status']=='Pending approval': abort(400)
+    first=db().execute("SELECT q.order_id,q.available_at FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE o.status='Queued' AND COALESCE(o.shop_id,?)=? ORDER BY q.priority DESC,q.id LIMIT 1",(def_sid,sid)).fetchone()
     if not first or int(first['order_id'])!=oid: abort(400)
     entry=first
     if not entry or config['printer_paused_until']>now or int(entry['available_at'])>now: abort(400)
-    if db().execute("SELECT 1 FROM orders WHERE status='Printing' AND id<>? LIMIT 1",(oid,)).fetchone(): abort(400)
+    if db().execute("SELECT 1 FROM orders WHERE status='Printing' AND COALESCE(shop_id,?)=? AND id<>? LIMIT 1",(def_sid,sid,oid)).fetchone(): abort(400)
 
 def notify_student(oid,event_key,title,message):
     row=db().execute('SELECT user_id FROM orders WHERE id=?',(oid,)).fetchone()
@@ -589,11 +741,11 @@ def validate_documents(files,ranges):
         documents.append({'filename':filename,'data':data,'pages':pages,'selected_pages':chosen,'page_range':normalized})
     return documents
 
-def quote_order(form,files,ranges):
+def quote_order(form,files,ranges,shop_id=None):
     options=order_options(form); documents=validate_documents(files,ranges)
     selected=sum(doc['selected_pages'] for doc in documents)
     paper=paper_requirements(documents,options['copies'])
-    page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness=options['sidedness'],sheets_saved=paper['sheets_saved'])
+    page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness=options['sidedness'],sheets_saved=paper['sheets_saved'],shop_id=shop_id)
     total_paise=page_charge+binding_charge
     return options,documents,selected,page_charge,binding_charge,total_paise
 
@@ -653,11 +805,23 @@ def render_student(pickup_data=None):
     orders,filters,has_filters=filter_student_orders(session['uid'],request.args)
     reorder_raw=(request.args.get('reorder') or '').strip()
     reorder_prefill=db().execute('SELECT * FROM orders WHERE id=? AND user_id=?',(int(reorder_raw),session['uid'])).fetchone() if reorder_raw.isdigit() else None
-    availability,estimates,statuses=queue_snapshot(session['uid'])
+    shops=active_shops_list()
+    requested_sid=(request.args.get('shop_id') or '').strip()
+    if requested_sid.isdigit():
+        try: selected_shop=resolve_student_shop(requested_sid)
+        except ValueError: selected_shop=default_shop()
+    elif reorder_prefill and reorder_prefill['shop_id']:
+        try: selected_shop=resolve_student_shop(reorder_prefill['shop_id'])
+        except ValueError: selected_shop=default_shop()
+    else:
+        selected_shop=default_shop()
+    selected_sid=selected_shop['id'] if selected_shop else None
+    availability,estimates,statuses=queue_snapshot(session['uid'],shop_id=selected_sid)
     student_profile=db().execute('SELECT id,name,email,college,department,roll_number,created FROM users WHERE id=?',(session['uid'],)).fetchone()
     active_orders_count=sum(1 for o in all_orders if o['status'] in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready'))
     open_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE user_id=? AND status IN ('Open','In review')",(session['uid'],)).fetchone()[0]
-    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {})
+    shop_names={int(s['id']):s['name'] for s in shops}
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},shops=shops,selected_shop=selected_shop,shop_names=shop_names,pricing=pricing_config(selected_sid))
 
 def student_account_context(uid):
     user=db().execute('SELECT id,name,email,role,status,created,college,department,roll_number,deletion_status,deletion_reason,deletion_requested_at,deletion_decided_at,deletion_decision_note FROM users WHERE id=?',(uid,)).fetchone()
@@ -783,14 +947,15 @@ def render_student_complaints(selected_complaint=None,status_code=200):
             clauses.append('(LOWER(c.subject) LIKE ? OR LOWER(c.description) LIKE ? OR LOWER(c.category) LIKE ?)')
             params.extend([like,like,like])
     where='WHERE '+' AND '.join(clauses)
-    complaints=db().execute(f'''SELECT c.*, o.filename AS order_filename, o.status AS order_status
-        FROM complaints c LEFT JOIN orders o ON o.id=c.order_id
+    complaints=db().execute(f'''SELECT c.*, o.filename AS order_filename, o.status AS order_status, s.name AS shop_name
+        FROM complaints c LEFT JOIN orders o ON o.id=c.order_id LEFT JOIN shops s ON s.id=c.shop_id
         {where} ORDER BY c.id DESC''',params).fetchall()
-    student_orders=db().execute('SELECT id,filename,status,created FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 100',(session['uid'],)).fetchall()
+    student_orders=db().execute('SELECT id,filename,status,created,shop_id FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 100',(session['uid'],)).fetchall()
     return render_template(
         'student_complaints.html',
         complaints=complaints,
         student_orders=student_orders,
+        shops=active_shops_list(),
         categories=COMPLAINT_CATEGORIES,
         statuses=COMPLAINT_STATUSES,
         selected_complaint=selected_complaint,
@@ -811,13 +976,21 @@ def student_complaints():
             flash('Enter a subject (3–120 chars) and description (10–1500 chars).')
             return render_student_complaints(status_code=400)
         order_id=None
+        complaint_shop_id=None
         if order_raw:
             if not order_raw.isdigit() or int(order_raw)<=0: abort(400)
-            ord_row=db().execute('SELECT id,user_id FROM orders WHERE id=?',(int(order_raw),)).fetchone()
+            ord_row=db().execute('SELECT id,user_id,shop_id FROM orders WHERE id=?',(int(order_raw),)).fetchone()
             if not ord_row: abort(404)
             if ord_row['user_id']!=session['uid']: abort(403)
             order_id=ord_row['id']
-        cur=db().execute("INSERT INTO complaints(user_id,order_id,category,subject,description,status) VALUES(?,?,?,?,?,'Open')",(session['uid'],order_id,category,subject,description))
+            complaint_shop_id=ord_row['shop_id']
+        else:
+            try:
+                complaint_shop_id=resolve_student_shop(request.form.get('shop_id'))['id']
+            except ValueError as exc:
+                flash(str(exc))
+                return render_student_complaints(status_code=400)
+        cur=db().execute("INSERT INTO complaints(user_id,order_id,shop_id,category,subject,description,status) VALUES(?,?,?,?,?,?,'Open')",(session['uid'],order_id,complaint_shop_id,category,subject,description))
         log_account_audit(session['uid'],'complaint_submitted',f'Complaint #{cur.lastrowid}: {subject}')
         db().commit()
         flash(f'Complaint #{cur.lastrowid} submitted. Track updates below.')
@@ -827,8 +1000,8 @@ def student_complaints():
 @app.get('/student/complaints/<int:cid>')
 @auth('student')
 def student_complaint_detail(cid):
-    c=db().execute('''SELECT c.*, o.filename AS order_filename, o.status AS order_status
-        FROM complaints c LEFT JOIN orders o ON o.id=c.order_id WHERE c.id=?''',(cid,)).fetchone()
+    c=db().execute('''SELECT c.*, o.filename AS order_filename, o.status AS order_status, s.name AS shop_name
+        FROM complaints c LEFT JOIN orders o ON o.id=c.order_id LEFT JOIN shops s ON s.id=c.shop_id WHERE c.id=?''',(cid,)).fetchone()
     if not c: abort(404)
     if c['user_id']!=session['uid']: abort(403)
     return render_student_complaints(selected_complaint=c)
@@ -838,6 +1011,10 @@ def student_complaint_detail(cid):
 def update_complaint_status(cid):
     c=db().execute('SELECT * FROM complaints WHERE id=?',(cid,)).fetchone()
     if not c: abort(404)
+    if session['role']=='shop':
+        cur_shop=current_shop()
+        if not cur_shop or int(c['shop_id'] or 0)!=int(cur_shop['id']):
+            abort(403)
     new_status=(request.form.get('status') or '').strip()
     note=clean_profile_text(request.form.get('resolution_note',''),500)
     if new_status not in COMPLAINT_STATUSES or note is None: abort(400)
@@ -847,6 +1024,8 @@ def update_complaint_status(cid):
     if c['order_id']:
         notify_student(c['order_id'],f'complaint-status:{cid}:{new_status}:{int(time.time())}',f'Complaint #{cid} {new_status.lower()}',f'Complaint "{c["subject"]}" marked {new_status}.')
     log_account_audit(c['user_id'],'complaint_updated',f'Complaint #{cid} -> {new_status}')
+    if c['shop_id']:
+        log_shop_audit(c['shop_id'],'complaint_updated',f'Complaint #{cid} -> {new_status}')
     db().commit()
     flash(f'Updated complaint #{cid} to {new_status}.')
     return redirect(url_for('admin_dashboard' if session['role']=='admin' else 'shop'))
@@ -854,11 +1033,19 @@ def update_complaint_status(cid):
 @app.get('/queue/status')
 @auth('student','shop')
 def queue_status():
-    availability,estimates,statuses=queue_snapshot(session['uid'] if session['role']=='student' else None)
-    if session['role']=='student':
-        payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders WHERE user_id=?',(session['uid'],)).fetchall()}
-    else:
-        payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders').fetchall()}
+    if session['role']=='shop':
+        cur_shop=current_shop()
+        sid=cur_shop['id']
+        def_sid=default_shop_id()
+        availability,estimates,statuses=queue_snapshot(shop_id=sid)
+        payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders WHERE COALESCE(shop_id,?)=?',(def_sid,sid)).fetchall()}
+        return {'availability':availability,'orders':estimates,'statuses':statuses,'payments':payments}
+    try:
+        sid=resolve_student_shop(request.args.get('shop_id'))['id']
+    except ValueError:
+        sid=default_shop()['id']
+    availability,estimates,statuses=queue_snapshot(session['uid'],shop_id=sid)
+    payments={int(row['id']):{'method':row['payment_method'],'status':row['payment']} for row in db().execute('SELECT id,payment_method,payment FROM orders WHERE user_id=?',(session['uid'],)).fetchall()}
     return {'availability':availability,'orders':estimates,'statuses':statuses,'payments':payments}
 
 @app.get('/notifications')
@@ -913,13 +1100,16 @@ def order_quote():
     limited=enforce_upload_rate_limit()
     if limited: return limited
     try:
-        _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
+        target_shop=resolve_student_shop(request.form.get('shop_id'))
+        sid=target_shop['id']
+        _,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'),shop_id=sid)
         options=order_options(request.form)
         paper=paper_requirements(documents,options['copies'])
-        single_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='single',sheets_saved=0))
-        double_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='double',sheets_saved=paper['sheets_saved']))
+        single_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='single',sheets_saved=0,shop_id=sid))
+        double_total=sum(price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness='double',sheets_saved=paper['sheets_saved'],shop_id=sid))
         cost_savings_paise=max(0,single_total-double_total)
         payload={'documents':[{'filename':d['filename'],'pages':d['pages'],'selected_pages':d['selected_pages'],'page_range':d['page_range']} for d in documents],
+                'shop_id':sid,'shop_name':target_shop['name'],
                 'selected_pages':selected,'copies':options['copies'],'mode':options['mode'],'paper_size':options['paper_size'],
                 'sidedness':options['sidedness'],'binding':options['binding'],'page_charge_paise':page_charge,
                 'binding_charge_paise':binding_charge,'total_paise':total_paise,'total':total_paise//100,
@@ -936,9 +1126,11 @@ def create_order():
     if limited: return limited
     created=[]
     try:
-        is_open,hours_note=shop_open_state()
+        target_shop=resolve_student_shop(request.form.get('shop_id'))
+        sid=target_shop['id']
+        is_open,hours_note=shop_open_state(shop_id=sid)
         if not is_open: raise ValueError(f'The shop is currently not accepting new orders ({hours_note}).')
-        options,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'))
+        options,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'),shop_id=sid)
         total=total_paise//100
         stored_documents=[]
         for doc in documents:
@@ -946,15 +1138,15 @@ def create_order():
             stored_documents.append((doc,stored))
         db().execute('BEGIN IMMEDIATE')
         if options['payment_method']=='Cash':
-            try: pending_limit=int(setting('pending_cash_order_limit','3'))
+            try: pending_limit=int(setting('pending_cash_order_limit','3',shop_id=sid))
             except (TypeError,ValueError): pending_limit=3
-            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Cancelled','Collected')",(session['uid'],)).fetchone()[0]
+            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND shop_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Cancelled','Collected')",(session['uid'],sid)).fetchone()[0]
             if pending>=pending_limit: raise ValueError('You have reached the limit for pending Cash at Pickup orders.')
         total_pages=sum(doc['pages'] for doc in documents)
         display_name=documents[0]['filename'] if len(documents)==1 else f"{documents[0]['filename']} + {len(documents)-1} more"
         initial_status='Awaiting acceptance' if options['payment_method']=='Cash' else 'Awaiting payment'
-        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,page_charge,binding_charge,options['payment_method'],initial_status))
+        cur=db().execute('''INSERT INTO orders(user_id,shop_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],sid,display_name,stored_documents[0][1],total_pages,options['copies'],options['mode'],options['binding'],total,options['paper_size'],options['sidedness'],options['instructions'],selected,total_paise,page_charge,binding_charge,options['payment_method'],initial_status))
         for doc,stored in stored_documents:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],stored,doc['pages'],doc['selected_pages'],doc['page_range']))
@@ -1124,9 +1316,12 @@ def payment(oid):
                 log_order_audit(oid,'payment_reference_submitted',old_status=o['status'],new_status=o['status'],old_payment='Unpaid',new_payment='Pending verification',amount_paise=o['total_paise'],details=f'Reference {ref}')
                 db().commit(); return redirect(url_for('student'))
             except sqlite3.IntegrityError: db().rollback(); flash('Reference already used.')
-    link='upi://pay?'+urlencode(dict(pa=UPI,pn='CampusPrint',am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if UPI and o['payment_method']=='UPI' else None
+    order_shop=shop_by_id(o['shop_id']) or default_shop()
+    shop_upi=(order_shop['upi_id'] or UPI or '').strip() if order_shop else UPI
+    shop_name=(order_shop['name'] or 'CampusPrint') if order_shop else 'CampusPrint'
+    link='upi://pay?'+urlencode(dict(pa=shop_upi,pn=shop_name,am=money(o['total_paise']),cu='INR',tn=f'Order {oid}')) if shop_upi and o['payment_method']=='UPI' else None
     cfg=gateway_config()
-    return render_template('payment.html',o=o,documents=documents,link=link,gateway={'enabled':cfg['enabled'],'mode':cfg['mode']})
+    return render_template('payment.html',o=o,documents=documents,link=link,order_shop=order_shop,gateway={'enabled':cfg['enabled'],'mode':cfg['mode']})
 
 @app.post('/orders/<int:oid>/gateway/order')
 @auth('student')
@@ -1282,13 +1477,18 @@ def reorder_order(oid):
     if o['user_id']!=session['uid']: abort(403)
     limited=enforce_upload_rate_limit()
     if limited: return limited
-    is_open,hours_note=shop_open_state()
+    try:
+        target_shop=resolve_student_shop(o['shop_id'])
+    except ValueError:
+        target_shop=default_shop()
+    sid=target_shop['id']
+    is_open,hours_note=shop_open_state(shop_id=sid)
     if not is_open:
         flash(f'The shop is currently not accepting new orders ({hours_note}).')
         return redirect(url_for('student'))
     if o['files_deleted_at']:
         flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
-        return redirect(url_for('student',reorder=oid))
+        return redirect(url_for('student',reorder=oid,shop_id=sid))
     docs=documents_for([oid]).get(oid,[])
     source_docs=docs if docs else [{'filename':o['filename'],'stored':o['stored'],'pages':o['pages'],'selected_pages':o['selected_pages'] or o['pages'],'page_range':''}]
     resolved_docs=[]
@@ -1296,11 +1496,11 @@ def reorder_order(oid):
         src_path=resolve_private_pdf(doc['stored'])
         if not src_path:
             flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
-            return redirect(url_for('student',reorder=oid))
+            return redirect(url_for('student',reorder=oid,shop_id=sid))
         resolved_docs.append((doc,src_path))
     selected=sum(int(doc['selected_pages'] or doc['pages']) for doc,_ in resolved_docs)
     paper=paper_requirements([{'selected_pages':int(doc['selected_pages'] or doc['pages'])} for doc,_ in resolved_docs],int(o['copies']))
-    page_charge,binding_charge=price_breakdown(selected,int(o['copies']),o['mode'],o['binding'],o['paper_size'],sidedness=o['sidedness'],sheets_saved=paper['sheets_saved'])
+    page_charge,binding_charge=price_breakdown(selected,int(o['copies']),o['mode'],o['binding'],o['paper_size'],sidedness=o['sidedness'],sheets_saved=paper['sheets_saved'],shop_id=sid)
     total_paise=page_charge+binding_charge
     total=total_paise//100
     created=[]
@@ -1312,14 +1512,14 @@ def reorder_order(oid):
             stored_copies.append((doc,new_stored))
         db().execute('BEGIN IMMEDIATE')
         if o['payment_method']=='Cash':
-            try: pending_limit=int(setting('pending_cash_order_limit','3'))
+            try: pending_limit=int(setting('pending_cash_order_limit','3',shop_id=sid))
             except (TypeError,ValueError): pending_limit=3
-            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Cancelled','Collected')",(session['uid'],)).fetchone()[0]
+            pending=db().execute("SELECT COUNT(*) FROM orders WHERE user_id=? AND shop_id=? AND payment_method='Cash' AND payment='Unpaid' AND status NOT IN ('Rejected','Cancelled','Collected')",(session['uid'],sid)).fetchone()[0]
             if pending>=pending_limit: raise ValueError('You have reached the limit for pending Cash at Pickup orders.')
         total_pages=sum(int(doc['pages']) for doc,_ in resolved_docs)
         initial_status='Awaiting acceptance' if o['payment_method']=='Cash' else 'Awaiting payment'
-        cur=db().execute('''INSERT INTO orders(user_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status,reordered_from_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],o['filename'],stored_copies[0][1],total_pages,o['copies'],o['mode'],o['binding'],total,o['paper_size'],o['sidedness'],o['instructions'],selected,total_paise,page_charge,binding_charge,o['payment_method'],initial_status,oid))
+        cur=db().execute('''INSERT INTO orders(user_id,shop_id,filename,stored,pages,copies,mode,binding,total,paper_size,sidedness,instructions,selected_pages,total_paise,page_charge_paise,binding_charge_paise,payment_method,status,reordered_from_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(session['uid'],sid,o['filename'],stored_copies[0][1],total_pages,o['copies'],o['mode'],o['binding'],total,o['paper_size'],o['sidedness'],o['instructions'],selected,total_paise,page_charge,binding_charge,o['payment_method'],initial_status,oid))
         for doc,new_stored in stored_copies:
             db().execute('INSERT INTO order_documents(order_id,filename,stored,pages,selected_pages,page_range) VALUES(?,?,?,?,?,?)',
                 (cur.lastrowid,doc['filename'],new_stored,doc['pages'],doc['selected_pages'] or doc['pages'],doc['page_range'] or ''))
@@ -1447,12 +1647,12 @@ def resolve_private_pdf(stored_name):
         return None
     return resolved
 
-def retention_config():
+def retention_config(shop_id=None):
     defaults={'pdf_retention_hours':0,'abandoned_pdf_retention_hours':168}
     if not has_app_context(): return dict(defaults)
     config={}
     for name,default in defaults.items():
-        try: config[name]=int(setting(name,str(default)))
+        try: config[name]=int(setting(name,str(default),shop_id=shop_id))
         except (TypeError,ValueError): config[name]=default
     config['pdf_retention_hours']=min(720,max(0,config['pdf_retention_hours']))
     config['abandoned_pdf_retention_hours']=min(2160,max(1,config['abandoned_pdf_retention_hours']))
@@ -1481,20 +1681,23 @@ def purge_order_pdfs(oid,reason='Retention policy',actor_id=None,actor_role='sys
 def purge_order_if_immediate(oid,reason):
     o=db().execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone()
     if not o or o['status'] not in ('Collected','Cancelled','Rejected') or o['files_deleted_at']: return 0
-    if retention_config()['pdf_retention_hours']!=0: return 0
+    if retention_config(o['shop_id'])['pdf_retention_hours']!=0: return 0
     deleted=purge_order_pdfs(oid,reason=reason)
     db().commit()
     return deleted
 
-def cleanup_expired_pdfs(now=None,dry_run=False):
+def cleanup_expired_pdfs(now=None,dry_run=False,shop_id=None):
     now_ts=int(time.time() if now is None else now)
     now_dt=datetime.fromtimestamp(now_ts,timezone.utc)
-    ret=retention_config()
-    terminal_cutoff=now_dt-timedelta(hours=ret['pdf_retention_hours'])
-    abandoned_cutoff=now_dt-timedelta(hours=ret['abandoned_pdf_retention_hours'])
     orders_purged=0; files_deleted=0; orphan_files_deleted=0
-    active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL').fetchall()
+    if shop_id is not None:
+        active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL AND shop_id=?',(shop_id,)).fetchall()
+    else:
+        active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL').fetchall()
     for o in active_rows:
+        ret=retention_config(o['shop_id'])
+        terminal_cutoff=now_dt-timedelta(hours=ret['pdf_retention_hours'])
+        abandoned_cutoff=now_dt-timedelta(hours=ret['abandoned_pdf_retention_hours'])
         if o['status'] in ('Collected','Cancelled','Rejected'):
             closed_dt=parse_ts(o['collected_at']) or parse_ts(o['cancel_decided_at']) or parse_ts(o['refunded_at']) or parse_ts(o['created'])
             if closed_dt and closed_dt<=terminal_cutoff:
@@ -1510,34 +1713,42 @@ def cleanup_expired_pdfs(now=None,dry_run=False):
                     files_deleted+=purge_order_pdfs(o['id'],reason='Expired unpaid retention cleanup')
     if not dry_run:
         db().commit()
-    referenced=set()
-    for row in db().execute('SELECT stored FROM orders WHERE files_deleted_at IS NULL').fetchall():
-        if row['stored']: referenced.add(row['stored'])
-    for row in db().execute('SELECT d.stored FROM order_documents d JOIN orders o ON o.id=d.order_id WHERE o.files_deleted_at IS NULL').fetchall():
-        if row['stored']: referenced.add(row['stored'])
-    upload_root=UPLOAD.resolve()
-    if upload_root.is_dir():
-        for entry in upload_root.iterdir():
-            if entry.is_symlink() or not entry.is_file() or not entry.name.lower().endswith('.pdf'): continue
-            if entry.name in referenced: continue
-            try:
-                if entry.stat().st_mtime<=now_ts-900:
-                    orphan_files_deleted+=1
-                    if not dry_run: entry.unlink(missing_ok=True)
-            except OSError:
-                pass
+    if shop_id is None:
+        referenced=set()
+        for row in db().execute('SELECT stored FROM orders WHERE files_deleted_at IS NULL').fetchall():
+            if row['stored']: referenced.add(row['stored'])
+        for row in db().execute('SELECT d.stored FROM order_documents d JOIN orders o ON o.id=d.order_id WHERE o.files_deleted_at IS NULL').fetchall():
+            if row['stored']: referenced.add(row['stored'])
+        upload_root=UPLOAD.resolve()
+        if upload_root.is_dir():
+            for entry in upload_root.iterdir():
+                if entry.is_symlink() or not entry.is_file() or not entry.name.lower().endswith('.pdf'): continue
+                if entry.name in referenced: continue
+                try:
+                    if entry.stat().st_mtime<=now_ts-900:
+                        orphan_files_deleted+=1
+                        if not dry_run: entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return {'orders_purged':orders_purged,'files_deleted':files_deleted,'orphan_files_deleted':orphan_files_deleted,'dry_run':dry_run}
+
+def shop_order(oid,shop_id):
+    o=order(oid)
+    if effective_shop_id(o)!=int(shop_id): abort(403)
+    return o
 
 def can_download_order_pdf(o):
     return o['status'] in ('Queued','Printing','Ready') and not o['files_deleted_at'] and (o['payment'] in ('Verified','Partially refunded') or (o['payment_method']=='Cash' and o['cash_accepted'] and o['payment']=='Unpaid'))
 
-def filter_shop_orders(args):
+def filter_shop_orders(args,shop_id=None):
     order_id_raw=(args.get('order_id') or '').strip().lstrip('#')
     student_raw=(args.get('student') or '').strip()
     status_raw=(args.get('status') or '').strip()
     payment_method_raw=(args.get('payment_method') or '').strip()
     q_raw=(args.get('q') or '').strip()
     clauses=[]; params=[]
+    if shop_id is not None:
+        clauses.append('COALESCE(orders.shop_id,?)=?'); params.extend([default_shop_id(),int(shop_id)])
     if order_id_raw:
         if order_id_raw.isdigit():
             clauses.append('orders.id=?'); params.append(int(order_id_raw))
@@ -1678,10 +1889,13 @@ def compute_shop_analytics(all_orders,all_documents,now=None):
 @app.get('/shop')
 @auth('shop')
 def shop():
-    all_orders=db().execute('SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id').fetchall()
+    cur_shop=current_shop()
+    sid=cur_shop['id']
+    def_sid=default_shop_id()
+    all_orders=db().execute('SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id WHERE COALESCE(orders.shop_id,?)=? ORDER BY orders.id',(def_sid,sid)).fetchall()
     all_documents=documents_for([o['id'] for o in all_orders])
     analytics=compute_shop_analytics(all_orders,all_documents)
-    filtered_orders,filters,has_filters=filter_shop_orders(request.args)
+    filtered_orders,filters,has_filters=filter_shop_orders(request.args,shop_id=sid)
     order_groups={
         'incoming':[o for o in filtered_orders if o['status'] in ('Awaiting payment','Awaiting acceptance')],
         'queued':[o for o in filtered_orders if o['status']=='Queued'],
@@ -1690,18 +1904,21 @@ def shop():
         'completed':[o for o in filtered_orders if o['status']=='Collected'],
         'closed':[o for o in filtered_orders if o['status'] in ('Rejected','Cancelled')],
     }
-    try: pending_cash_limit=int(setting('pending_cash_order_limit','3'))
+    try: pending_cash_limit=int(setting('pending_cash_order_limit','3',shop_id=sid))
     except (TypeError,ValueError): pending_cash_limit=3
-    availability,estimates,statuses=queue_snapshot()
-    config=queue_config()
+    availability,estimates,statuses=queue_snapshot(shop_id=sid)
+    config=queue_config(sid)
     downtime_minutes=max(0,(config['printer_paused_until']-int(time.time())+59)//60)
-    audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN users u ON u.id=a.shopkeeper_id ORDER BY a.id DESC LIMIT 20''').fetchall()
-    order_audits=db().execute('''SELECT l.*,u.name AS actor_name FROM order_audit_logs l LEFT JOIN users u ON u.id=l.actor_id ORDER BY l.id DESC LIMIT 30''').fetchall()
+    audits=db().execute('''SELECT a.*,u.name AS shopkeeper FROM queue_priority_audit a JOIN orders o ON o.id=a.order_id JOIN users u ON u.id=a.shopkeeper_id WHERE COALESCE(o.shop_id,?)=? ORDER BY a.id DESC LIMIT 20''',(def_sid,sid)).fetchall()
+    order_audits=db().execute('''SELECT l.*,u.name AS actor_name FROM order_audit_logs l JOIN orders o ON o.id=l.order_id LEFT JOIN users u ON u.id=l.actor_id WHERE COALESCE(o.shop_id,?)=? ORDER BY l.id DESC LIMIT 30''',(def_sid,sid)).fetchall()
+    shop_audits=db().execute('''SELECT l.*,u.name AS actor_name FROM shop_audit_logs l LEFT JOIN users u ON u.id=l.actor_id WHERE l.shop_id=? ORDER BY l.id DESC LIMIT 30''',(sid,)).fetchall()
     complaints=db().execute('''SELECT c.*, u.name AS student_name, u.email AS student_email, o.filename AS order_filename
         FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id
-        ORDER BY CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''').fetchall()
+        WHERE COALESCE(c.shop_id,?)=?
+        ORDER BY CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''',(def_sid,sid)).fetchall()
     return render_template(
         'shop.html',
+        shop_info=cur_shop,
         orders=all_orders,
         filtered_orders=filtered_orders,
         order_groups=order_groups,
@@ -1718,16 +1935,110 @@ def shop():
         statuses=statuses,
         availability=availability,
         queue_config=config,
-        shop_hours=shop_hours_config(),
-        retention=retention_config(),
+        shop_hours=shop_hours_config(sid),
+        retention=retention_config(sid),
         downtime_minutes=downtime_minutes,
         audits=audits,
         order_audits=order_audits,
+        shop_audits=shop_audits,
         complaints=complaints,
         complaint_statuses=COMPLAINT_STATUSES,
         can_download_pdf=can_download_order_pdf,
         order_financials=order_financials,
     )
+
+def shop_account_context(uid):
+    user=db().execute('SELECT id,name,email,role,status,created FROM users WHERE id=?',(uid,)).fetchone()
+    shop_row=ensure_shop_for_owner(uid)
+    sid=shop_row['id']
+    def_sid=default_shop_id()
+    shop_orders=db().execute('SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id WHERE COALESCE(orders.shop_id,?)=?',(def_sid,sid)).fetchall()
+    docs=documents_for([o['id'] for o in shop_orders])
+    analytics=compute_shop_analytics(shop_orders,docs)
+    shop_audits=db().execute('SELECT l.*,u.name AS actor_name FROM shop_audit_logs l LEFT JOIN users u ON u.id=l.actor_id WHERE l.shop_id=? ORDER BY l.id DESC LIMIT 25',(sid,)).fetchall()
+    return dict(user=user,shop_info=shop_row,shop_hours=shop_hours_config(sid),analytics=analytics,shop_audits=shop_audits)
+
+@app.get('/shop/account')
+@auth('shop')
+def shop_account():
+    return render_template('shop_account.html',**shop_account_context(session['uid']))
+
+@app.post('/shop/account/profile')
+@auth('shop')
+def shop_update_profile():
+    name=request.form.get('name','').strip()
+    email=request.form.get('email','').strip().lower()
+    valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
+    valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
+    if not valid_name or not valid_email:
+        flash('Enter a valid name (max 100 chars) and email address.')
+        return render_template('shop_account.html',**shop_account_context(session['uid'])),400
+    cur_shop=current_shop()
+    try:
+        db().execute('UPDATE users SET name=?, email=? WHERE id=?',(name,email,session['uid']))
+        log_account_audit(session['uid'],'shopkeeper_profile_updated',email)
+        log_shop_audit(cur_shop['id'],'shopkeeper_profile_updated',f'{name} ({email})')
+        db().commit()
+        session['name']=name
+        flash('Shopkeeper profile updated.')
+        return redirect(url_for('shop_account'))
+    except sqlite3.IntegrityError:
+        db().rollback()
+        flash('Email is already registered to another account.')
+        return render_template('shop_account.html',**shop_account_context(session['uid'])),409
+
+@app.post('/shop/account/shop-profile')
+@auth('shop')
+def shop_update_business_profile():
+    cur_shop=current_shop()
+    shop_name=clean_profile_text(request.form.get('shop_name',''),120)
+    contact_phone=clean_profile_text(request.form.get('contact_phone',''),30)
+    contact_email=(request.form.get('contact_email','') or '').strip().lower()
+    location=clean_profile_text(request.form.get('location',''),200)
+    upi_id=(request.form.get('upi_id','') or '').strip()
+    valid_email=(contact_email=='') or (len(contact_email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',contact_email) is not None)
+    valid_upi=(upi_id=='') or (len(upi_id)<=100 and not any(ch.isspace() or ord(ch)<32 for ch in upi_id))
+    if not shop_name or contact_phone is None or not valid_email or location is None or not valid_upi:
+        flash('Enter a valid shop name, contact email/phone, location, and optional UPI ID.')
+        return render_template('shop_account.html',**shop_account_context(session['uid'])),400
+    db().execute('UPDATE shops SET name=?,contact_phone=?,contact_email=?,location=?,upi_id=? WHERE id=?',(shop_name,contact_phone,contact_email,location,upi_id,cur_shop['id']))
+    log_shop_audit(cur_shop['id'],'shop_profile_updated',f'{shop_name} | {contact_phone or "no phone"} | {location or "no location"}')
+    db().commit()
+    flash('Shop details updated.')
+    return redirect(url_for('shop_account'))
+
+@app.post('/shop/account/password')
+@auth('shop')
+def shop_change_password():
+    actor=f"user:{session['uid']}"
+    limit=max(1,int(app.config.get('LOGIN_RATE_LIMIT',5)))
+    window=max(1,int(app.config.get('LOGIN_RATE_WINDOW',300)))
+    if is_rate_limited('pw_change',actor,limit,window):
+        return abort_rate_limited(window,'Too many incorrect password attempts. Please wait before trying again.')
+    current_password=request.form.get('current_password','')
+    new_password=request.form.get('new_password','')
+    confirm_password=request.form.get('confirm_password','')
+    user_row=db().execute('SELECT password FROM users WHERE id=?',(session['uid'],)).fetchone()
+    if len(current_password)>128 or not user_row or not check_password_hash(user_row['password'],current_password):
+        record_rate_event('pw_change',actor,window)
+        db().commit()
+        flash('Current password is incorrect.')
+        return render_template('shop_account.html',**shop_account_context(session['uid'])),403
+    if not 8<=len(new_password)<=128:
+        flash('New password must be between 8 and 128 characters.')
+        return render_template('shop_account.html',**shop_account_context(session['uid'])),400
+    if new_password!=confirm_password:
+        flash('New password and confirmation do not match.')
+        return render_template('shop_account.html',**shop_account_context(session['uid'])),400
+    cur_shop=current_shop()
+    db().execute('UPDATE users SET password=? WHERE id=?',(generate_password_hash(new_password),session['uid']))
+    log_account_audit(session['uid'],'password_changed','Shopkeeper updated password')
+    log_shop_audit(cur_shop['id'],'shopkeeper_password_changed','Shopkeeper updated account password')
+    db().commit()
+    session['csrf']=secrets.token_hex(24)
+    session['issued_at']=int(time.time())
+    flash('Password updated successfully.')
+    return redirect(url_for('shop_account'))
 
 def csv_safe(value):
     text='' if value is None else str(value)
@@ -1738,7 +2049,8 @@ def csv_safe(value):
 @app.get('/shop/export.csv')
 @auth('shop')
 def export_shop_csv():
-    rows,_,_=filter_shop_orders(request.args)
+    sid=current_shop()['id']
+    rows,_,_=filter_shop_orders(request.args,shop_id=sid)
     output=io.StringIO()
     writer=csv.writer(output)
     writer.writerow(['order_id','created','student_name','student_email','filename','pages','selected_pages','copies','mode','paper_size','sidedness','binding','total_inr','payment_method','payment_status','reference','gross_paid_inr','refunded_inr','net_revenue_inr','order_status','payment_verified_at','ready_at','collected_at','refunded_at','refund_reason'])
@@ -1803,6 +2115,10 @@ def pickup_lookup():
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400)
     o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
+    sid=current_shop()['id']
+    if o and effective_shop_id(o)!=int(sid):
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(403)
     if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
@@ -1820,13 +2136,19 @@ def pickup_confirm():
     if not 20<=len(token)<=100:
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400)
+    sid=current_shop()['id']
+    def_sid=default_shop_id()
     db().execute('BEGIN IMMEDIATE')
     o=db().execute('SELECT orders.*,users.name AS student_name FROM orders JOIN users ON users.id=orders.user_id WHERE pickup_token_hash=?',(pickup_digest(token),)).fetchone()
+    if o and effective_shop_id(o)!=int(sid):
+        db().rollback()
+        record_rate_event('pickup_fail',actor,window); db().commit()
+        abort(403)
     if not o or not o['pickup_token_expires_at'] or o['pickup_token_expires_at']<=int(time.time()) or not pickup_eligible(o):
         db().rollback()
         record_rate_event('pickup_fail',actor,window); db().commit()
         abort(400,description='Invalid, expired, already used, or not yet payable pickup code.')
-    cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND pickup_token_hash=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],pickup_digest(token)))
+    cur=db().execute("UPDATE orders SET status='Collected',pickup_token_hash=NULL,pickup_token_expires_at=NULL,collected_at=CURRENT_TIMESTAMP,collected_by=? WHERE id=? AND COALESCE(shop_id,?)=? AND pickup_token_hash=? AND status='Ready' AND payment IN ('Verified','Partially refunded') AND ((payment_method='UPI') OR (payment_method='Cash' AND cash_received_paise IS NOT NULL))",(session['uid'],o['id'],def_sid,sid,pickup_digest(token)))
     if cur.rowcount!=1: db().rollback(); abort(400)
     notify_student(o['id'],f'order-collected:{o["id"]}','Order collected',f'Order #{o["id"]} was collected.')
     log_order_audit(o['id'],'order_collected',old_status=o['status'],new_status='Collected',old_payment=o['payment'],new_payment=o['payment'],amount_paise=o['total_paise'],details='QR/pickup code redeemed')
@@ -1847,7 +2169,10 @@ def configure_cash_limit():
     if not 0<=limit<=50:
         flash('Set the pending cash order limit between 0 and 50.')
     else:
-        db().execute("INSERT INTO app_settings(name,value) VALUES('pending_cash_order_limit',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",(str(limit),)); db().commit()
+        sid=current_shop()['id']
+        set_shop_setting(sid,'pending_cash_order_limit',limit)
+        log_shop_audit(sid,'cash_limit_updated',f'Pending cash limit set to {limit}')
+        db().commit()
         flash('Pending cash order limit updated.')
     return redirect(url_for('shop'))
 
@@ -1886,12 +2211,14 @@ def configure_pricing():
     if None in (bw,color,a4_surcharge,a3_bps,spiral,duplex_discount):
         flash('Enter valid positive prices and an A3 multiplier between 1.00 and 10.00.')
     else:
+        sid=current_shop()['id']
         for name,value in [
             ('bw_page_price_paise',bw),('color_page_price_paise',color),
             ('a4_surcharge_paise',a4_surcharge),('a3_multiplier_bps',a3_bps),
             ('spiral_binding_price_paise',spiral),('duplex_sheet_discount_paise',duplex_discount),
         ]:
-            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+            set_shop_setting(sid,name,value)
+        log_shop_audit(sid,'pricing_updated',f'B&W ₹{money(bw)}, Color ₹{money(color)}, A4 +₹{money(a4_surcharge)}, A3 {multiplier_label(a3_bps)}x, Spiral ₹{money(spiral)}')
         db().commit(); flash('Pricing updated for new orders. Existing orders keep their original prices.')
     return redirect(url_for('shop'))
 
@@ -1906,11 +2233,13 @@ def configure_hours():
     if not time_re.fullmatch(open_time) or not time_re.fullmatch(close_time) or open_time==close_time or len(closure_reason)>200:
         flash('Enter valid opening and closing times (HH:MM) and keep any closure note within 200 characters.')
     else:
+        sid=current_shop()['id']
         for name,value in [
             ('shop_open_time',open_time),('shop_close_time',close_time),
             ('shop_temporarily_closed',temporarily_closed),('shop_closure_reason',closure_reason),
         ]:
-            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,value))
+            set_shop_setting(sid,name,value)
+        log_shop_audit(sid,'shop_hours_updated',f'{open_time}-{close_time}, closed={temporarily_closed}'+(f' ({closure_reason})' if closure_reason else ''))
         db().commit(); flash('Shop hours and availability updated.')
     return redirect(url_for('shop'))
 
@@ -1929,22 +2258,26 @@ def configure_queue():
     if not 1<=bw<=120 or not 1<=color<=120 or not 0<=binding<=240 or not 0<=downtime<=10080 or len(printer_note)>160:
         flash('Use speeds from 1–120 pages/min, binding from 0–240 minutes, downtime from 0–10080 minutes, and keep printer notes within 160 characters.')
     else:
+        sid=current_shop()['id']
         paused_until=int(time.time())+downtime*60 if downtime else 0
         for name,value in [('printer_bw_ppm',bw),('printer_color_ppm',color),('binding_minutes',binding),('printer_paused_until',paused_until),('printer_available',printer_available),('printer_note',printer_note)]:
-            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+            set_shop_setting(sid,name,value)
+        log_shop_audit(sid,'printer_settings_updated',f'BW {bw} ppm, Color {color} ppm, Binding {binding}m, Online={printer_available}, Downtime={downtime}m')
         db().commit(); flash('Queue settings updated.')
     return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/priority')
 @auth('shop')
 def adjust_priority(oid):
-    order(oid)
+    sid=current_shop()['id']
+    shop_order(oid,sid)
     try: priority=int(request.form.get('priority',''))
     except (TypeError,ValueError): priority=99
     reason=request.form.get('reason','').strip()
     if not -10<=priority<=10 or not 8<=len(reason)<=250: abort(400)
+    def_sid=default_shop_id()
     db().execute('BEGIN IMMEDIATE')
-    row=db().execute("SELECT q.priority FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE q.order_id=? AND o.status='Queued'",(oid,)).fetchone()
+    row=db().execute("SELECT q.priority FROM print_queue q JOIN orders o ON o.id=q.order_id WHERE q.order_id=? AND COALESCE(o.shop_id,?)=? AND o.status='Queued'",(oid,def_sid,sid)).fetchone()
     if not row: db().rollback(); abort(400)
     old_priority=row['priority']
     cur=db().execute('UPDATE print_queue SET priority=? WHERE order_id=?',(priority,oid))
@@ -1955,14 +2288,16 @@ def adjust_priority(oid):
 @app.post('/shop/<int:oid>/delay')
 @auth('shop')
 def delay_order(oid):
-    order(oid)
+    sid=current_shop()['id']
+    shop_order(oid,sid)
     try: delay=int(request.form.get('delay_minutes',''))
     except (TypeError,ValueError): delay=-1
     if not 0<=delay<=10080: abort(400)
     entry=db().execute('SELECT available_at FROM print_queue WHERE order_id=?',(oid,)).fetchone()
     if not entry: abort(400)
     available_at=int(time.time())+delay*60 if delay else 0
-    cur=db().execute("UPDATE print_queue SET available_at=? WHERE order_id=? AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='Queued')",(available_at,oid,oid))
+    def_sid=default_shop_id()
+    cur=db().execute("UPDATE print_queue SET available_at=? WHERE order_id=? AND EXISTS (SELECT 1 FROM orders WHERE id=? AND COALESCE(shop_id,?)=? AND status='Queued')",(available_at,oid,oid,def_sid,sid))
     if cur.rowcount!=1: db().rollback(); abort(400)
     if delay and int(entry['available_at'])!=available_at:
         notify_student(oid,f'order-delayed:{oid}:{available_at}','Order delayed',f'Order #{oid} has been delayed; its pickup estimate will be recalculated.')
@@ -1979,23 +2314,29 @@ def configure_retention():
     if not 0<=completed_hours<=720 or not 1<=abandoned_hours<=2160:
         flash('Set completed/cancelled retention to 0–720 hours and unpaid abandoned retention to 1–2160 hours.')
     else:
+        sid=current_shop()['id']
         for name,value in [('pdf_retention_hours',completed_hours),('abandoned_pdf_retention_hours',abandoned_hours)]:
-            db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+            set_shop_setting(sid,name,value)
+        log_shop_audit(sid,'retention_updated',f'Terminal={completed_hours}h, Abandoned={abandoned_hours}h')
         db().commit(); flash('PDF retention settings updated.')
     return redirect(url_for('shop'))
 
 @app.post('/shop/cleanup-pdfs')
 @auth('shop')
 def run_pdf_cleanup():
-    result=cleanup_expired_pdfs()
+    sid=current_shop()['id']
+    result=cleanup_expired_pdfs(shop_id=sid)
+    log_shop_audit(sid,'manual_pdf_cleanup',f"Purged {result['orders_purged']} orders, {result['files_deleted']} files")
+    db().commit()
     flash(f"Cleanup complete: {result['orders_purged']} order(s) purged, {result['files_deleted']} order file(s) and {result['orphan_files_deleted']} orphan file(s) deleted.")
     return redirect(url_for('shop'))
 
 @app.post('/shop/<int:oid>/approve-cancel')
 @auth('shop')
 def approve_cancel(oid):
+    sid=current_shop()['id']
     db().execute('BEGIN IMMEDIATE')
-    o=order(oid)
+    o=shop_order(oid,sid)
     if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'):
         db().rollback(); abort(400)
     note=request.form.get('decision_note','').strip()
@@ -2018,8 +2359,9 @@ def approve_cancel(oid):
 @app.post('/shop/<int:oid>/reject-cancel')
 @auth('shop')
 def reject_cancel(oid):
+    sid=current_shop()['id']
     db().execute('BEGIN IMMEDIATE')
-    o=order(oid)
+    o=shop_order(oid,sid)
     if o['cancel_status']!='Pending approval' or o['status'] not in ('Awaiting payment','Awaiting acceptance','Queued'):
         db().rollback(); abort(400)
     note=request.form.get('decision_note','').strip()
@@ -2037,7 +2379,8 @@ def reject_cancel(oid):
 @app.post('/shop/<int:oid>/refund')
 @auth('shop')
 def refund_order(oid):
-    o=order(oid)
+    sid=current_shop()['id']
+    o=shop_order(oid,sid)
     if o['payment'] not in ('Verified','Partially refunded'): abort(400)
     gross,already_refunded,remaining=order_financials(o)
     if remaining<=0: abort(400)
@@ -2102,8 +2445,9 @@ def refund_order(oid):
 @app.post('/shop/<int:oid>/<action>')
 @auth('shop')
 def update(oid,action):
+    sid=current_shop()['id']
     db().execute('BEGIN IMMEDIATE')
-    o=order(oid)
+    o=shop_order(oid,sid)
     if action=='verify' and o['payment_method']=='UPI' and o['payment']=='Pending verification' and o['status']=='Awaiting payment' and o['payment_verified_at'] is None:
         cur=db().execute("UPDATE orders SET payment='Verified',status='Queued',payment_verified_at=CURRENT_TIMESTAMP,payment_amount_paise=total_paise,payment_verified_by=? WHERE id=? AND payment='Pending verification' AND payment_method='UPI' AND status='Awaiting payment' AND payment_verified_at IS NULL",(session['uid'],oid))
         if cur.rowcount!=1: db().rollback(); abort(400)
@@ -2176,7 +2520,8 @@ def update(oid,action):
 @app.get('/shop/<int:oid>/pdf')
 @auth('shop')
 def pdf(oid):
-    o=order(oid)
+    sid=current_shop()['id']
+    o=shop_order(oid,sid)
     if not can_download_order_pdf(o): abort(403)
     docs=documents_for([oid]).get(oid,[])
     selected=docs[0] if docs else {'stored':o['stored'],'filename':o['filename']}
@@ -2190,7 +2535,8 @@ def pdf(oid):
 @app.get('/shop/<int:oid>/documents/<int:document_id>/pdf')
 @auth('shop')
 def pdf_document(oid,document_id):
-    o=order(oid)
+    sid=current_shop()['id']
+    o=shop_order(oid,sid)
     if not can_download_order_pdf(o): abort(403)
     doc=db().execute('SELECT * FROM order_documents WHERE id=? AND order_id=?',(document_id,oid)).fetchone()
     if not doc: abort(404)
@@ -2273,6 +2619,7 @@ def admin_create_shopkeeper():
         cur=db().execute("INSERT INTO users(name,email,password,role,status,created,approved_by,approved_at) VALUES(?,?,?,'shop','active',CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP)",(name,email,generate_password_hash(password),session['uid']))
         log_account_audit(cur.lastrowid,'shopkeeper_created',f'{email} created active by admin')
         db().commit()
+        ensure_shop_for_owner(cur.lastrowid)
         flash(f'Shopkeeper account created for {email}.')
     except sqlite3.IntegrityError:
         existing=db().execute('SELECT id,role,status FROM users WHERE email=?',(email,)).fetchone()
@@ -2291,6 +2638,7 @@ def admin_approve_shopkeeper(uid):
     db().execute("UPDATE users SET status='active', approved_by=?, approved_at=CURRENT_TIMESTAMP, suspended_reason='' WHERE id=?",(session['uid'],uid))
     log_account_audit(uid,'shopkeeper_approved',target['email'])
     db().commit()
+    ensure_shop_for_owner(uid)
     flash(f'Approved shopkeeper account {target["email"]}.')
     return redirect(url_for('admin_dashboard'))
 
@@ -2441,6 +2789,10 @@ def setup_demo_accounts():
             entry['temporary_password']=generated_pw
         accounts.append(entry)
     db().commit()
+    for acct in accounts:
+        if acct['role']=='SHOPKEEPER':
+            row=db().execute('SELECT id FROM users WHERE email=?',(acct['email'],)).fetchone()
+            if row: ensure_shop_for_owner(row['id'])
     return {'status':'ok','accounts':accounts}
 
 @app.cli.command('cleanup-pdfs')

@@ -2002,6 +2002,195 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(student_client.get("/student", follow_redirects=False).status_code, 302)
         self.assertEqual(self.post("/login", email="other@example.test", password="other-password").status_code, 200)  # email no longer exists -> invalid credentials
 
+    def test_shopkeeper_account_shop_profile_password_and_audit(self):
+        # Role guards on /shop/account
+        self.assertEqual(self.client.get("/shop/account").status_code, 302)
+        self.login("other@example.test", "other-password")
+        self.assertEqual(self.client.get("/shop/account").status_code, 403)
+        self.assertEqual(self.post("/shop/account/shop-profile", shop_name="Hijack").status_code, 403)
+
+        # Shopkeeper updates shop business profile & personal profile
+        self.login("shop@example.test", "shop-password")
+        acct = self.client.get("/shop/account")
+        self.assertEqual(acct.status_code, 200)
+        self.assertIn(b"Shop &amp; Account Settings", acct.data)
+
+        conflict = self.post("/shop/account/profile", name="Print Owner", email="other@example.test")
+        self.assertEqual(conflict.status_code, 409)
+
+        prof = self.post("/shop/account/profile", name="Main Desk Owner", email="mainshop@example.test")
+        self.assertIn(b"Shopkeeper profile updated", prof.data)
+
+        biz = self.post(
+            "/shop/account/shop-profile",
+            shop_name="Central Library Print Hub",
+            contact_phone="+91-9000012345",
+            contact_email="libraryprint@example.test",
+            location="Library Annex, Floor 1",
+            upi_id="libraryprint@upi",
+        )
+        self.assertIn(b"Shop details updated", biz.data)
+
+        # Updated pricing & hours also record operational audit entries and display shop profile on /shop
+        self.post(
+            "/shop/settings/pricing",
+            bw_page_price="3.00",
+            color_page_price="9.00",
+            a4_surcharge="0.00",
+            a3_multiplier="2.00",
+            spiral_binding_price="25.00",
+            duplex_discount="0.00",
+        )
+        self.post("/shop/settings/hours", open_time="08:00", close_time="20:00", closure_reason="")
+        shop_page = self.client.get("/shop")
+        self.assertIn(b"Central Library Print Hub", shop_page.data)
+        self.assertIn(b"Library Annex, Floor 1", shop_page.data)
+        self.assertIn(b"pricing_updated", shop_page.data)
+        self.assertIn(b"shop_hours_updated", shop_page.data)
+        self.assertIn(b"shop_profile_updated", shop_page.data)
+
+        # Secure password change
+        self.assertEqual(
+            self.post("/shop/account/password", current_password="wrong", new_password="shop-password-new", confirm_password="shop-password-new").status_code,
+            403,
+        )
+        self.assertEqual(
+            self.post("/shop/account/password", current_password="shop-password", new_password="shop-password-new", confirm_password="mismatch").status_code,
+            400,
+        )
+        pw_ok = self.post("/shop/account/password", current_password="shop-password", new_password="shop-password-new", confirm_password="shop-password-new")
+        self.assertIn(b"Password updated successfully", pw_ok.data)
+        self.post("/logout")
+        self.assertNotIn(b"Print queue", self.login("mainshop@example.test", "shop-password").data)
+        self.assertIn(b"Print queue", self.login("mainshop@example.test", "shop-password-new").data)
+
+        # Configured shop UPI ID appears on student payment deep link
+        self.login("other@example.test", "other-password")
+        pay_page = self.create_order(payment_method="UPI")
+        self.assertIn(b"libraryprint%40upi", pay_page.data)
+        self.assertIn(b"Central Library Print Hub", pay_page.data)
+
+    def test_multi_shop_isolation_orders_payments_pickup_analytics_and_cleanup(self):
+        # Bootstrap admin and create a second independent shopkeeper
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.post("/admin/shopkeepers", name="North Campus Print", email="shop2@example.test", password="shop2-password-1")
+
+        # Resolve Shop 1 and Shop 2 IDs and give Shop 2 completely distinct pricing/settings
+        self.login("shop2@example.test", "shop2-password-1")
+        self.post("/shop/account/shop-profile", shop_name="North Campus Print", contact_phone="", contact_email="north@example.test", location="North Block", upi_id="north@upi")
+        self.post("/shop/settings/pricing", bw_page_price="5.00", color_page_price="12.00", a4_surcharge="0.00", a3_multiplier="2.00", spiral_binding_price="40.00", duplex_discount="0.00")
+
+        with campusprint.app.app_context():
+            shop1_id = campusprint.db().execute("SELECT id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='shop@example.test')").fetchone()["id"]
+            shop2_id = campusprint.db().execute("SELECT id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='shop2@example.test')").fetchone()["id"]
+            self.assertNotEqual(shop1_id, shop2_id)
+            self.assertEqual(campusprint.pricing_config(shop1_id)["bw_page_price_paise"], 200)
+            self.assertEqual(campusprint.pricing_config(shop2_id)["bw_page_price_paise"], 500)
+
+        # Student orders at Shop 1 (UPI, 2 pages * 2 copies * ₹2 = ₹8) and Shop 2 (Cash, 2 pages * 2 copies * ₹5 = ₹20)
+        self.login("other@example.test", "other-password")
+        self.create_order(shop_id=str(shop1_id), payment_method="UPI")
+        with campusprint.app.app_context():
+            oid1 = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.post(f"/orders/{oid1}/payment", reference="SHOP1-UPI-REF-1")
+
+        self.create_order(shop_id=str(shop2_id), payment_method="Cash")
+        with campusprint.app.app_context():
+            oid2 = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+            self.assertEqual(campusprint.order(oid1)["shop_id"], shop1_id)
+            self.assertEqual(campusprint.order(oid2)["shop_id"], shop2_id)
+            self.assertEqual(campusprint.order(oid1)["total_paise"], 800)
+            self.assertEqual(campusprint.order(oid2)["total_paise"], 2000)
+
+        # Student files a complaint linked to Shop 1's order
+        self.post("/student/complaints", category="Print quality", order_id=str(oid1), subject="Shop 1 streak", description="Ink streak noticed on Shop 1 printout.")
+        with campusprint.app.app_context():
+            cid1 = campusprint.db().execute("SELECT id FROM complaints ORDER BY id DESC LIMIT 1").fetchone()["id"]
+
+        # Shop 1 verifies UPI, prints -> Ready; student generates pickup token for Order 1
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid1}/verify")
+        self.post(f"/shop/{oid1}/next")
+        self.post(f"/shop/{oid1}/next")
+
+        self.login("other@example.test", "other-password")
+        tok1 = "shop1-exclusive-pickup-token-123"
+        with patch.object(campusprint.secrets, "token_urlsafe", return_value=tok1):
+            self.post(f"/orders/{oid1}/pickup-token")
+
+        # Shopkeeper 2 must be strictly isolated from Shop 1 orders, PDFs, pickup tokens, queue, CSV, analytics, complaints, and cleanup
+        self.login("shop2@example.test", "shop2-password-1")
+        dash2 = self.client.get("/shop")
+        self.assertEqual(dash2.status_code, 200)
+        self.assertNotIn(b"SHOP1-UPI-REF-1", dash2.data)
+        self.assertIn(f"#{oid2}".encode(), dash2.data)
+        # Confirmed revenue on Shop 2 is ₹0.00 (Shop 1's ₹8.00 UPI must NOT leak into Shop 2)
+        self.assertIn(b"Confirmed net revenue<strong>\xe2\x82\xb90.00</strong>", dash2.data)
+
+        csv2 = self.client.get("/shop/export.csv")
+        self.assertEqual(csv2.status_code, 200)
+        self.assertNotIn(b"SHOP1-UPI-REF-1", csv2.data)
+
+        q2 = self.client.get("/queue/status").json
+        self.assertNotIn(str(oid1), q2["statuses"])
+        self.assertIn(str(oid2), q2["statuses"])
+
+        # Cross-shop mutations & document/pickup/complaint access -> 403
+        self.assertEqual(self.client.get(f"/shop/{oid1}/pdf").status_code, 403)
+        self.assertEqual(self.post("/shop/pickup/lookup", code=tok1).status_code, 403)
+        self.assertEqual(self.post("/shop/pickup/confirm", code=tok1).status_code, 403)
+        self.assertEqual(self.post(f"/shop/{oid1}/refund", refund_amount="1.00", refund_reason="x").status_code, 403)
+        self.assertEqual(self.post(f"/complaints/{cid1}/status", status="Resolved", resolution_note="hijack").status_code, 403)
+
+        # Shopkeeper 2 running manual PDF cleanup cannot delete Shop 1's PDF files even if an expired order exists in Shop 1
+        self.post("/shop/cleanup-pdfs")
+        with campusprint.app.app_context():
+            self.assertIsNone(campusprint.order(oid1)["files_deleted_at"])
+
+        # Shopkeeper 1 processes Order 1 pickup and resolves Order 1 complaint; Order 2 stays untouched under Shop 2
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post(f"/shop/{oid2}/accept-cash").status_code, 403)
+        self.assertIn(b"Final payment receipt", self.post("/shop/pickup/confirm", code=tok1).data)
+        self.assertIn(b"Updated complaint", self.post(f"/complaints/{cid1}/status", status="Resolved", resolution_note="Reprinted cleanly.").data)
+
+    def test_legacy_database_migrates_orders_to_default_shop(self):
+        legacy_dir = tempfile.TemporaryDirectory()
+        try:
+            legacy_root = Path(legacy_dir.name)
+            (legacy_root / "uploads").mkdir()
+            conn = sqlite3.connect(legacy_root / "campus.db")
+            conn.executescript(
+                """
+                CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student');
+                CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), filename TEXT NOT NULL, stored TEXT NOT NULL, pages INTEGER NOT NULL, copies INTEGER NOT NULL, mode TEXT NOT NULL, binding TEXT NOT NULL, total INTEGER NOT NULL, payment TEXT NOT NULL DEFAULT 'Unpaid', reference TEXT UNIQUE, status TEXT NOT NULL DEFAULT 'Awaiting payment', created TEXT DEFAULT CURRENT_TIMESTAMP);
+                """
+            )
+            conn.execute("INSERT INTO users(id,name,email,password,role) VALUES(1,'Legacy Shop','legshop@example.test',?,'shop')", (generate_password_hash("legshop-pw"),))
+            conn.execute("INSERT INTO users(id,name,email,password,role) VALUES(2,'Legacy Student','legstu@example.test',?,'student')", (generate_password_hash("legstu-pw"),))
+            conn.execute("INSERT INTO orders(id,user_id,filename,stored,pages,copies,mode,binding,total,payment,status) VALUES(10,2,'old-notes.pdf','old.pdf',3,1,'bw','none',6,'Verified','Queued')")
+            conn.commit()
+            conn.close()
+
+            with patch.object(campusprint, "ROOT", legacy_root), patch.object(campusprint, "UPLOAD", legacy_root / "uploads"):
+                with campusprint.app.app_context():
+                    campusprint.init()
+                    shop_row = campusprint.db().execute("SELECT * FROM shops ORDER BY id ASC LIMIT 1").fetchone()
+                    order_row = campusprint.db().execute("SELECT shop_id, status FROM orders WHERE id=10").fetchone()
+                    self.assertIsNotNone(shop_row)
+                    self.assertEqual(shop_row["owner_id"], 1)
+                    self.assertEqual(order_row["shop_id"], shop_row["id"])
+                c = campusprint.app.test_client()
+                c.get("/login")
+                with c.session_transaction() as sess:
+                    csrf = sess["csrf"]
+                c.post("/login", data={"email": "legshop@example.test", "password": "legshop-pw", "csrf": csrf})
+                self.assertIn(b"old-notes.pdf", c.get("/shop").data)
+        finally:
+            legacy_dir.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

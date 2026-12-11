@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
 <section class="panel narrow">
-  <p class="eyebrow">ORDER #{{ o.id }}</p>
+  <p class="eyebrow">ORDER #{{ o.id }}{% if order_shop %} · {{ order_shop.name }}{% endif %}</p>
   <h1>₹{{ money(o.total_paise) }}</h1>
   {% for doc in documents %}<p>{{ doc.filename }} · {{ doc.selected_pages }} of {{ doc.pages }} pages{% if doc.page_range %} ({{ doc.page_range }}){% endif %}</p>{% else %}<p>{{ o.filename }} · {{ o.selected_pages }} selected pages</p>{% endfor %}
   <p>{{ o.copies }} copies · {{ o.mode }} · {{ o.paper_size }} · {{ 'Double-sided' if o.sidedness=='double' else 'Single-sided' }} · {{ o.binding }}</p>
