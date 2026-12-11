@@ -256,6 +256,8 @@
               {% endfor %}
             </select>
             <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Resolution note">
+            <label class="inline-check"><input type="checkbox" name="escalate" value="1" {{ 'checked' if c.escalated }}><span>Escalate to admin</span></label>
+            <input name="escalation_note" maxlength="300" value="{{ c.escalation_note }}" placeholder="Escalation reason (optional)">
             <button class="secondary">Update complaint</button>
           </form>
         </td>

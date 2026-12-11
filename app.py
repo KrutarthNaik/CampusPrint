@@ -63,7 +63,7 @@ def init():
     db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student',status TEXT NOT NULL DEFAULT 'active',created TEXT DEFAULT CURRENT_TIMESTAMP,approved_by INTEGER REFERENCES users(id),approved_at TEXT,suspended_reason TEXT NOT NULL DEFAULT '',college TEXT NOT NULL DEFAULT '',department TEXT NOT NULL DEFAULT '',roll_number TEXT NOT NULL DEFAULT '',deletion_status TEXT NOT NULL DEFAULT '',deletion_reason TEXT NOT NULL DEFAULT '',deletion_requested_at TEXT,deletion_decided_at TEXT,deletion_decision_note TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);''')
     user_columns={row['name'] for row in db().execute('PRAGMA table_info(users)')}
-    for name, definition in [('status',"TEXT NOT NULL DEFAULT 'active'"), ('created',"TEXT NOT NULL DEFAULT ''"), ('approved_by','INTEGER REFERENCES users(id)'), ('approved_at','TEXT'), ('suspended_reason',"TEXT NOT NULL DEFAULT ''"), ('college',"TEXT NOT NULL DEFAULT ''"), ('department',"TEXT NOT NULL DEFAULT ''"), ('roll_number',"TEXT NOT NULL DEFAULT ''"), ('deletion_status',"TEXT NOT NULL DEFAULT ''"), ('deletion_reason',"TEXT NOT NULL DEFAULT ''"), ('deletion_requested_at','TEXT'), ('deletion_decided_at','TEXT'), ('deletion_decision_note',"TEXT NOT NULL DEFAULT ''")]:
+    for name, definition in [('status',"TEXT NOT NULL DEFAULT 'active'"), ('created',"TEXT NOT NULL DEFAULT ''"), ('approved_by','INTEGER REFERENCES users(id)'), ('approved_at','TEXT'), ('suspended_reason',"TEXT NOT NULL DEFAULT ''"), ('college',"TEXT NOT NULL DEFAULT ''"), ('department',"TEXT NOT NULL DEFAULT ''"), ('roll_number',"TEXT NOT NULL DEFAULT ''"), ('deletion_status',"TEXT NOT NULL DEFAULT ''"), ('deletion_reason',"TEXT NOT NULL DEFAULT ''"), ('deletion_requested_at','TEXT'), ('deletion_decided_at','TEXT'), ('deletion_decision_note',"TEXT NOT NULL DEFAULT ''"), ('password_changed_at','INTEGER NOT NULL DEFAULT 0')]:
         if name not in user_columns: db().execute(f'ALTER TABLE users ADD COLUMN {name} {definition}')
     db().execute("UPDATE users SET status='active' WHERE status IS NULL OR status=''")
     db().execute("UPDATE users SET created=CURRENT_TIMESTAMP WHERE created IS NULL OR created=''")
@@ -122,12 +122,24 @@ def init():
     complaint_columns={row['name'] for row in db().execute('PRAGMA table_info(complaints)')}
     if 'shop_id' not in complaint_columns:
         db().execute('ALTER TABLE complaints ADD COLUMN shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL')
+    for name, definition in [('escalated','INTEGER NOT NULL DEFAULT 0'), ('escalation_note',"TEXT NOT NULL DEFAULT ''")]:
+        if name not in complaint_columns: db().execute(f'ALTER TABLE complaints ADD COLUMN {name} {definition}')
     db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_user_id ON complaints(user_id,id DESC)')
     db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status,id DESC)')
     db().execute('''CREATE TABLE IF NOT EXISTS shops(
         id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER UNIQUE REFERENCES users(id) ON DELETE SET NULL,
         name TEXT NOT NULL,contact_phone TEXT NOT NULL DEFAULT '',contact_email TEXT NOT NULL DEFAULT '',
-        location TEXT NOT NULL DEFAULT '',upi_id TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+        location TEXT NOT NULL DEFAULT '',upi_id TEXT NOT NULL DEFAULT '',is_active INTEGER NOT NULL DEFAULT 1,
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    shop_columns={row['name'] for row in db().execute('PRAGMA table_info(shops)')}
+    if 'is_active' not in shop_columns:
+        db().execute('ALTER TABLE shops ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1')
+    db().execute('''CREATE TABLE IF NOT EXISTS announcements(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,message TEXT NOT NULL,
+        audience TEXT NOT NULL DEFAULT 'all',is_active INTEGER NOT NULL DEFAULT 1,
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db().execute('CREATE INDEX IF NOT EXISTS idx_announcements_active ON announcements(is_active,id DESC)')
     db().execute('''CREATE TABLE IF NOT EXISTS shop_settings(
         shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
         name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(shop_id,name))''')
@@ -150,7 +162,7 @@ def init():
         event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL,
         order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
         received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168')]:
+    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168'),('allow_student_registration','1'),('allow_shopkeeper_applications','1'),('max_upload_documents',str(MAX_DOCUMENTS)),('max_upload_mb','20'),('max_pdf_pages',str(MAX_PDF_PAGES)),('global_max_pdf_retention_hours','720'),('support_email','')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
         SELECT id FROM orders WHERE status IN ('Queued','Printing')
@@ -234,10 +246,43 @@ def ensure_shop_for_owner(uid):
     db().commit()
     return db().execute('SELECT * FROM shops WHERE id=?',(cur.lastrowid,)).fetchone()
 
+def global_setting(name,default=None):
+    row=db().execute('SELECT value FROM app_settings WHERE name=?',(name,)).fetchone()
+    return row['value'] if row else default
+
+def set_global_setting(name,value):
+    db().execute('INSERT INTO app_settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',(name,str(value)))
+
+def platform_settings():
+    defaults={
+        'allow_student_registration':1,
+        'allow_shopkeeper_applications':1,
+        'max_upload_documents':MAX_DOCUMENTS,
+        'max_upload_mb':MAX_PDF_BYTES//(1024*1024),
+        'max_pdf_pages':MAX_PDF_PAGES,
+        'global_max_pdf_retention_hours':720,
+        'support_email':'',
+    }
+    if not has_app_context(): return dict(defaults)
+    cfg=dict(defaults)
+    for k in ('allow_student_registration','allow_shopkeeper_applications'):
+        cfg[k]=1 if global_setting(k,'1')=='1' else 0
+    for k,lo,hi in [('max_upload_documents',1,20),('max_upload_mb',1,20),('max_pdf_pages',1,2000),('global_max_pdf_retention_hours',0,720)]:
+        try: cfg[k]=min(hi,max(lo,int(global_setting(k,str(defaults[k])))))
+        except (TypeError,ValueError): cfg[k]=defaults[k]
+    cfg['support_email']=(global_setting('support_email','') or '').strip()
+    return cfg
+
+def active_announcements(role=None):
+    if not has_app_context(): return []
+    if role in ('student','shop','admin'):
+        return db().execute("SELECT id,title,message,audience,created FROM announcements WHERE is_active=1 AND (audience='all' OR audience=?) ORDER BY id DESC LIMIT 3",(role,)).fetchall()
+    return db().execute("SELECT id,title,message,audience,created FROM announcements WHERE is_active=1 AND audience='all' ORDER BY id DESC LIMIT 3").fetchall()
+
 def active_shops_list():
     for suser in db().execute("SELECT id FROM users WHERE role='shop' AND status='active' ORDER BY id ASC").fetchall():
         ensure_shop_for_owner(suser['id'])
-    return db().execute("SELECT s.* FROM shops s LEFT JOIN users u ON u.id=s.owner_id WHERE s.owner_id IS NULL OR u.status='active' ORDER BY s.id ASC").fetchall()
+    return db().execute("SELECT s.* FROM shops s LEFT JOIN users u ON u.id=s.owner_id WHERE COALESCE(s.is_active,1)=1 AND (s.owner_id IS NULL OR u.status='active') ORDER BY s.id ASC").fetchall()
 
 def default_shop():
     shops=active_shops_list()
@@ -271,7 +316,7 @@ def resolve_student_shop(raw_shop_id=None):
     if not raw: return default_shop()
     if not raw.isdigit() or int(raw)<=0:
         raise ValueError('Select a valid print shop.')
-    target=db().execute("SELECT s.* FROM shops s LEFT JOIN users u ON u.id=s.owner_id WHERE s.id=? AND (s.owner_id IS NULL OR u.status='active')",(int(raw),)).fetchone()
+    target=db().execute("SELECT s.* FROM shops s LEFT JOIN users u ON u.id=s.owner_id WHERE s.id=? AND COALESCE(s.is_active,1)=1 AND (s.owner_id IS NULL OR u.status='active')",(int(raw),)).fetchone()
     if not target:
         raise ValueError('Selected print shop is unavailable.')
     return target
@@ -286,13 +331,17 @@ def protect():
     if request.endpoint=='razorpay_webhook': return
     if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))): abort(400)
     if session.get('uid') and request.endpoint not in ('static','health','healthz'):
-        u=db().execute('SELECT id,name,role,status FROM users WHERE id=?',(session['uid'],)).fetchone()
+        u=db().execute('SELECT id,name,role,status,password_changed_at FROM users WHERE id=?',(session['uid'],)).fetchone()
         if not u or u['status']!='active':
             status=u['status'] if u else 'missing'
             session.clear()
             if status=='suspended': flash('Your account has been suspended. Contact an administrator.')
             elif status=='pending_approval': flash('Your shopkeeper account is awaiting administrator approval.')
             elif status=='deleted': flash('This account has been deleted.')
+            return redirect(url_for('login'))
+        if int(u['password_changed_at'] or 0) > int(session.get('issued_at') or 0):
+            session.clear()
+            flash('Your password was changed. Please sign in again.')
             return redirect(url_for('login'))
         session['name']=u['name']
         session['role']=u['role']
@@ -321,7 +370,8 @@ def context():
             if raw_sid.isdigit():
                 try: ctx_shop_id=resolve_student_shop(raw_sid)['id']
                 except ValueError: ctx_shop_id=default_shop()['id']
-    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label)
+    role_now=session.get('role') if (has_request_context() and session.get('uid')) else None
+    return dict(csrf=session['csrf'], states=STATES, money=money, pricing=pricing_config(ctx_shop_id), rate_label=rate_label, multiplier_label=multiplier_label, refund_status=order_refund_status, role_label=role_label, announcements=active_announcements(role_now), platform_cfg=platform_settings())
 
 def client_actor():
     return request.remote_addr or 'local'
@@ -381,6 +431,9 @@ def home():
 @app.route('/register',methods=['GET','POST'])
 def register():
     if request.method=='POST':
+        if not platform_settings()['allow_student_registration']:
+            flash('Student self-registration is currently disabled by an administrator.')
+            return render_template('auth.html',register=True,shop_register=False,selected_role='student'),403
         requested_role=(request.form.get('role') or '').strip().lower()
         if requested_role not in ('','student'): abort(403)
         name=request.form.get('name','').strip(); email=request.form.get('email','').strip().lower(); password=request.form.get('password','')
@@ -401,6 +454,9 @@ def register():
 @app.route('/register/shopkeeper',methods=['GET','POST'])
 def register_shopkeeper():
     if request.method=='POST':
+        if not platform_settings()['allow_shopkeeper_applications']:
+            flash('Shopkeeper self-applications are currently disabled by an administrator.')
+            return render_template('auth.html',register=False,shop_register=True,selected_role='shop'),403
         requested_role=(request.form.get('role') or '').strip().lower()
         if requested_role not in ('','shop','shopkeeper'): abort(403)
         name=request.form.get('name','').strip(); email=request.form.get('email','').strip().lower(); password=request.form.get('password','')
@@ -453,7 +509,7 @@ def handle_login(route_role=None):
                 flash('This shopkeeper account is pending administrator approval.')
                 return render_template('auth.html',register=False,shop_register=False,selected_role=expected_role or ''),403
             session.clear(); session.permanent=True
-            session.update(uid=u['id'],role=u['role'],name=u['name'],csrf=secrets.token_hex(24),issued_at=int(time.time()))
+            session.update(uid=u['id'],role=u['role'],name=u['name'],csrf=secrets.token_hex(24),issued_at=int(time.time()*1000))
             return redirect(url_for(dashboard_endpoint(u['role'])))
         if not u:
             check_password_hash(DUMMY_PASSWORD_HASH,password[:128])
@@ -711,9 +767,13 @@ def order_options(form):
     return {'copies':copies,'mode':mode,'paper_size':paper_size,'sidedness':sidedness,'binding':binding,'instructions':instructions,'payment_method':payment_method}
 
 def validate_documents(files,ranges):
+    limits=platform_settings()
+    max_docs=limits['max_upload_documents']
+    max_bytes=limits['max_upload_mb']*1024*1024
+    max_pages=limits['max_pdf_pages']
     files=[f for f in files if f and f.filename]
     if not files: raise ValueError('Choose at least one PDF document.')
-    if len(files)>MAX_DOCUMENTS: raise ValueError(f'Choose no more than {MAX_DOCUMENTS} PDF documents per order.')
+    if len(files)>max_docs: raise ValueError(f'Choose no more than {max_docs} PDF documents per order.')
     if ranges and len(ranges)!=len(files): raise ValueError('A page range is required for each document.')
     documents=[]
     total_bytes=0
@@ -722,10 +782,10 @@ def validate_documents(files,ranges):
         if not original.lower().endswith('.pdf'): raise ValueError('Every document must be a PDF file.')
         filename=secure_filename(original) or 'document.pdf'
         if not filename.lower().endswith('.pdf'): filename='document.pdf'
-        data=f.read(MAX_PDF_BYTES+1)
-        if not data or len(data)>MAX_PDF_BYTES: raise ValueError('Each PDF must be smaller than 20 MB.')
+        data=f.read(max_bytes+1)
+        if not data or len(data)>max_bytes: raise ValueError(f"Each PDF must be smaller than {limits['max_upload_mb']} MB.")
         total_bytes+=len(data)
-        if total_bytes>MAX_PDF_BYTES: raise ValueError('Combined PDF upload must be 20 MB or smaller.')
+        if total_bytes>max_bytes: raise ValueError(f"Combined PDF upload must be {limits['max_upload_mb']} MB or smaller.")
         if not data.startswith(b'%PDF-'): raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.')
         if re.search(rb'/(?:JavaScript|JS|Launch)\b',data):
             raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
@@ -736,7 +796,7 @@ def validate_documents(files,ranges):
         except Exception as exc:
             if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges','PDF documents')): raise
             raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.') from exc
-        if not 1<=pages<=MAX_PDF_PAGES: raise ValueError(f'Each PDF must contain 1–{MAX_PDF_PAGES} pages.')
+        if not 1<=pages<=max_pages: raise ValueError(f'Each PDF must contain 1–{max_pages} pages.')
         chosen,normalized=selected_page_count(ranges[index] if ranges else '',pages)
         documents.append({'filename':filename,'data':data,'pages':pages,'selected_pages':chosen,'page_range':normalized})
     return documents
@@ -884,11 +944,12 @@ def student_change_password():
     if new_password!=confirm_password:
         flash('New password and confirmation do not match.')
         return render_template('student_account.html',**student_account_context(session['uid'])),400
-    db().execute('UPDATE users SET password=? WHERE id=?',(generate_password_hash(new_password),session['uid']))
+    now_ms=int(time.time()*1000)
+    db().execute('UPDATE users SET password=?, password_changed_at=? WHERE id=?',(generate_password_hash(new_password),now_ms,session['uid']))
     log_account_audit(session['uid'],'password_changed','Student updated password')
     db().commit()
     session['csrf']=secrets.token_hex(24)
-    session['issued_at']=int(time.time())
+    session['issued_at']=now_ms
     flash('Password updated successfully.')
     return redirect(url_for('student_account'))
 
@@ -1017,18 +1078,30 @@ def update_complaint_status(cid):
             abort(403)
     new_status=(request.form.get('status') or '').strip()
     note=clean_profile_text(request.form.get('resolution_note',''),500)
-    if new_status not in COMPLAINT_STATUSES or note is None: abort(400)
+    esc_note=clean_profile_text(request.form.get('escalation_note',''),300)
+    if new_status not in COMPLAINT_STATUSES or note is None or esc_note is None: abort(400)
+    if request.form.get('escalate') in ('1','on','true'):
+        escalated=1
+    elif new_status in ('Resolved','Closed') and session['role']=='admin':
+        escalated=0
+    else:
+        escalated=int(c['escalated'] or 0)
+    final_esc_note=esc_note or (c['escalation_note'] if escalated else '')
     resolved_by=session['uid'] if new_status in ('Resolved','Closed') else c['resolved_by']
     resolved_at=datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S') if new_status in ('Resolved','Closed') else None
-    db().execute('UPDATE complaints SET status=?, resolution_note=?, resolved_by=?, resolved_at=?, updated=CURRENT_TIMESTAMP WHERE id=?',(new_status,note,resolved_by,resolved_at,cid))
+    db().execute('UPDATE complaints SET status=?, resolution_note=?, resolved_by=?, resolved_at=?, escalated=?, escalation_note=?, updated=CURRENT_TIMESTAMP WHERE id=?',(new_status,note,resolved_by,resolved_at,escalated,final_esc_note,cid))
     if c['order_id']:
         notify_student(c['order_id'],f'complaint-status:{cid}:{new_status}:{int(time.time())}',f'Complaint #{cid} {new_status.lower()}',f'Complaint "{c["subject"]}" marked {new_status}.')
-    log_account_audit(c['user_id'],'complaint_updated',f'Complaint #{cid} -> {new_status}')
+    action_name='complaint_escalated' if (escalated and not c['escalated']) else 'complaint_updated'
+    log_account_audit(c['user_id'],action_name,f'Complaint #{cid} -> {new_status}'+(' [ESCALATED]' if escalated else ''))
     if c['shop_id']:
-        log_shop_audit(c['shop_id'],'complaint_updated',f'Complaint #{cid} -> {new_status}')
+        log_shop_audit(c['shop_id'],action_name,f'Complaint #{cid} -> {new_status}'+(' [ESCALATED]' if escalated else ''))
     db().commit()
     flash(f'Updated complaint #{cid} to {new_status}.')
-    return redirect(url_for('admin_dashboard' if session['role']=='admin' else 'shop'))
+    if session['role']=='admin':
+        dest='admin_platform' if request.form.get('next')=='platform' else 'admin_dashboard'
+        return redirect(url_for(dest))
+    return redirect(url_for('shop'))
 
 @app.get('/queue/status')
 @auth('student','shop')
@@ -1654,7 +1727,8 @@ def retention_config(shop_id=None):
     for name,default in defaults.items():
         try: config[name]=int(setting(name,str(default),shop_id=shop_id))
         except (TypeError,ValueError): config[name]=default
-    config['pdf_retention_hours']=min(720,max(0,config['pdf_retention_hours']))
+    global_cap=platform_settings()['global_max_pdf_retention_hours']
+    config['pdf_retention_hours']=min(global_cap,720,max(0,config['pdf_retention_hours']))
     config['abandoned_pdf_retention_hours']=min(2160,max(1,config['abandoned_pdf_retention_hours']))
     return config
 
@@ -2031,12 +2105,13 @@ def shop_change_password():
         flash('New password and confirmation do not match.')
         return render_template('shop_account.html',**shop_account_context(session['uid'])),400
     cur_shop=current_shop()
-    db().execute('UPDATE users SET password=? WHERE id=?',(generate_password_hash(new_password),session['uid']))
+    now_ms=int(time.time()*1000)
+    db().execute('UPDATE users SET password=?, password_changed_at=? WHERE id=?',(generate_password_hash(new_password),now_ms,session['uid']))
     log_account_audit(session['uid'],'password_changed','Shopkeeper updated password')
     log_shop_audit(cur_shop['id'],'shopkeeper_password_changed','Shopkeeper updated account password')
     db().commit()
     session['csrf']=secrets.token_hex(24)
-    session['issued_at']=int(time.time())
+    session['issued_at']=now_ms
     flash('Password updated successfully.')
     return redirect(url_for('shop_account'))
 
@@ -2311,8 +2386,9 @@ def configure_retention():
         abandoned_hours=int(request.form.get('abandoned_pdf_retention_hours',''))
     except (TypeError,ValueError):
         completed_hours=abandoned_hours=-1
-    if not 0<=completed_hours<=720 or not 1<=abandoned_hours<=2160:
-        flash('Set completed/cancelled retention to 0–720 hours and unpaid abandoned retention to 1–2160 hours.')
+    max_ret=platform_settings()['global_max_pdf_retention_hours']
+    if not 0<=completed_hours<=max_ret or not 1<=abandoned_hours<=2160:
+        flash(f'Set completed/cancelled retention to 0–{max_ret} hours (global cap) and unpaid abandoned retention to 1–2160 hours.')
     else:
         sid=current_shop()['id']
         for name,value in [('pdf_retention_hours',completed_hours),('abandoned_pdf_retention_hours',abandoned_hours)]:
@@ -2551,38 +2627,76 @@ def admin_dashboard_context():
     q=(request.args.get('q') or '').strip()
     role_filter=normalize_role(request.args.get('role')) or ''
     status_filter=(request.args.get('status') or '').strip().lower()
-    if status_filter not in ('','active','suspended','pending_approval'):
+    if status_filter not in ('','active','suspended','pending_approval','deleted'):
         status_filter=''
     clauses=[]; params=[]
     if q:
         like=f'%{q}%'
         if q.isdigit():
-            clauses.append('(users.id=? OR LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?))')
-            params.extend([int(q),like,like])
+            clauses.append('(users.id=? OR LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?) OR LOWER(COALESCE(users.roll_number,"")) LIKE LOWER(?) OR LOWER(COALESCE(s.name,"")) LIKE LOWER(?))')
+            params.extend([int(q),like,like,like,like])
         else:
-            clauses.append('(LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?))')
-            params.extend([like,like])
+            clauses.append('(LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?) OR LOWER(COALESCE(users.college,"")) LIKE LOWER(?) OR LOWER(COALESCE(users.department,"")) LIKE LOWER(?) OR LOWER(COALESCE(users.roll_number,"")) LIKE LOWER(?) OR LOWER(COALESCE(s.name,"")) LIKE LOWER(?))')
+            params.extend([like,like,like,like,like,like])
     if role_filter:
         clauses.append('users.role=?'); params.append(role_filter)
     if status_filter:
         clauses.append('users.status=?'); params.append(status_filter)
     where=('WHERE '+' AND '.join(clauses)) if clauses else ''
-    users_list=db().execute(f'SELECT users.*, approver.name AS approver_name FROM users LEFT JOIN users approver ON approver.id=users.approved_by {where} ORDER BY users.id DESC',params).fetchall()
-    pending_shops=db().execute("SELECT * FROM users WHERE role='shop' AND status='pending_approval' ORDER BY id ASC").fetchall()
-    pending_deletions=db().execute("SELECT * FROM users WHERE role='student' AND deletion_status='pending' ORDER BY deletion_requested_at ASC, id ASC").fetchall()
-    complaints=db().execute('''SELECT c.*, u.name AS student_name, u.email AS student_email, o.filename AS order_filename
-        FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id
-        ORDER BY CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''').fetchall()
+    users_list=db().execute(f'''SELECT users.id, users.name, users.email, users.role, users.status, users.created,
+        users.approved_by, users.approved_at, users.suspended_reason, users.college, users.department, users.roll_number,
+        users.deletion_status, approver.name AS approver_name, s.id AS shop_id, s.name AS shop_name, COALESCE(s.is_active,1) AS shop_active
+        FROM users
+        LEFT JOIN users approver ON approver.id=users.approved_by
+        LEFT JOIN shops s ON s.owner_id=users.id
+        {where} ORDER BY users.id DESC''',params).fetchall()
+    pending_shops=db().execute("SELECT id,name,email,created FROM users WHERE role='shop' AND status='pending_approval' ORDER BY id ASC").fetchall()
+    pending_deletions=db().execute("SELECT id,name,email,college,department,roll_number,deletion_reason,deletion_requested_at FROM users WHERE role='student' AND deletion_status='pending' ORDER BY deletion_requested_at ASC, id ASC").fetchall()
+    complaints=db().execute('''SELECT c.*, u.name AS student_name, u.email AS student_email, o.filename AS order_filename, s.name AS shop_name
+        FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id LEFT JOIN shops s ON s.id=c.shop_id
+        ORDER BY c.escalated DESC, CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 40''').fetchall()
     summary_row=db().execute('''SELECT
         COUNT(*) AS total_users,
         SUM(CASE WHEN role='student' THEN 1 ELSE 0 END) AS students_count,
+        SUM(CASE WHEN role='student' AND status='active' THEN 1 ELSE 0 END) AS active_students_count,
         SUM(CASE WHEN role='shop' THEN 1 ELSE 0 END) AS shops_count,
+        SUM(CASE WHEN role='shop' AND status='active' THEN 1 ELSE 0 END) AS active_shopkeepers_count,
         SUM(CASE WHEN role='admin' THEN 1 ELSE 0 END) AS admins_count,
+        SUM(CASE WHEN role='admin' AND status='active' THEN 1 ELSE 0 END) AS active_admins_count,
         SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_count,
         SUM(CASE WHEN status='suspended' THEN 1 ELSE 0 END) AS suspended_count,
         SUM(CASE WHEN role='shop' AND status='pending_approval' THEN 1 ELSE 0 END) AS pending_shops_count
         FROM users''').fetchone()
-    order_row=db().execute("SELECT COUNT(*) AS total_orders, SUM(CASE WHEN status IN ('Queued','Printing','Ready') THEN 1 ELSE 0 END) AS active_queue FROM orders").fetchone()
+    shop_stats=db().execute('''SELECT
+        COUNT(*) AS registered_shops,
+        SUM(CASE WHEN COALESCE(s.is_active,1)=1 AND (s.owner_id IS NULL OR u.status='active') THEN 1 ELSE 0 END) AS active_shops
+        FROM shops s LEFT JOIN users u ON u.id=s.owner_id''').fetchone()
+    all_orders=db().execute('SELECT orders.*,users.name,users.email FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id DESC').fetchall()
+    all_docs=documents_for([o['id'] for o in all_orders])
+    platform_analytics=compute_shop_analytics(all_orders,all_docs)
+    pending_orders=sum(1 for o in all_orders if o['status'] in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready'))
+    completed_orders=sum(1 for o in all_orders if o['status']=='Collected')
+    closed_orders=sum(1 for o in all_orders if o['status'] in ('Cancelled','Rejected'))
+    pending_refund_orders=[o for o in all_orders if o['status']=='Cancelled' and order_financials(o)[2]>0]
+    pending_refunds_paise=sum(order_financials(o)[2] for o in pending_refund_orders)
+    pending_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE status IN ('Open','In review')").fetchone()[0]
+    escalated_complaints_count=db().execute("SELECT COUNT(*) FROM complaints WHERE escalated=1 AND status IN ('Open','In review')").fetchone()[0]
+    order_row={
+        'total_orders':len(all_orders),
+        'pending_orders':pending_orders,
+        'completed_orders':completed_orders,
+        'closed_orders':closed_orders,
+        'active_queue':sum(1 for o in all_orders if o['status'] in ('Queued','Printing','Ready')),
+        'pending_refunds_count':len(pending_refund_orders),
+        'pending_refunds_paise':pending_refunds_paise,
+        'pending_complaints_count':pending_complaints_count,
+        'escalated_complaints_count':escalated_complaints_count,
+    }
+    all_shops=db().execute('''SELECT s.*, u.name AS owner_name, u.email AS owner_email, u.status AS owner_status,
+        (SELECT COUNT(*) FROM orders o WHERE COALESCE(o.shop_id,1)=s.id) AS order_count,
+        (SELECT COALESCE(SUM(CASE WHEN o.payment IN ('Verified','Partially refunded','Refunded') THEN COALESCE(o.payment_amount_paise,o.total_paise)-COALESCE(o.refund_paise,0) ELSE 0 END),0) FROM orders o WHERE COALESCE(o.shop_id,1)=s.id) AS revenue_paise
+        FROM shops s LEFT JOIN users u ON u.id=s.owner_id ORDER BY s.id ASC''').fetchall()
+    shopkeepers_list=db().execute("SELECT id,name,email,status FROM users WHERE role='shop' AND status<>'deleted' ORDER BY name ASC, id ASC").fetchall()
     audit_logs=db().execute('''SELECT l.*, tu.name AS target_name, tu.email AS target_email, au.name AS actor_name, au.email AS actor_email
         FROM account_audit_logs l
         LEFT JOIN users tu ON tu.id=l.target_user_id
@@ -2595,7 +2709,11 @@ def admin_dashboard_context():
         complaints=complaints,
         complaint_statuses=COMPLAINT_STATUSES,
         summary=summary_row,
+        shop_stats=shop_stats,
+        platform_analytics=platform_analytics,
         order_summary=order_row,
+        all_shops=all_shops,
+        shopkeepers_list=shopkeepers_list,
         audit_logs=audit_logs,
         filters={'q':q,'role':role_filter,'status':status_filter},
         has_filters=bool(q or role_filter or status_filter),
@@ -2605,6 +2723,328 @@ def admin_dashboard_context():
 @auth('admin')
 def admin_dashboard():
     return render_template('admin.html',**admin_dashboard_context())
+
+@app.get('/admin/platform')
+@auth('admin')
+def admin_platform():
+    ctx=admin_dashboard_context()
+    shop_id_raw=(request.args.get('shop_id') or '').strip()
+    status_raw=(request.args.get('order_status') or '').strip()
+    payment_method_raw=(request.args.get('payment_method') or '').strip()
+    payment_raw=(request.args.get('payment') or '').strip()
+    oq_raw=(request.args.get('oq') or '').strip()
+    esc_only=request.args.get('escalated_only')=='1'
+    clauses=[]; params=[]
+    if shop_id_raw.isdigit():
+        clauses.append('COALESCE(orders.shop_id,?)=?'); params.extend([default_shop_id(),int(shop_id_raw)])
+    if status_raw in ('Awaiting payment','Awaiting acceptance','Queued','Printing','Ready','Collected','Cancelled','Rejected'):
+        clauses.append('orders.status=?'); params.append(status_raw)
+    if payment_method_raw in ('UPI','Cash'):
+        clauses.append('orders.payment_method=?'); params.append(payment_method_raw)
+    if payment_raw in ('Unpaid','Pending verification','Verified','Partially refunded','Refunded'):
+        clauses.append('orders.payment=?'); params.append(payment_raw)
+    if oq_raw:
+        like=f'%{oq_raw.lower()}%'
+        if oq_raw.lstrip('#').isdigit():
+            clauses.append('(orders.id=? OR LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            params.extend([int(oq_raw.lstrip('#')),like,like,like])
+        else:
+            clauses.append('(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            params.extend([like,like,like])
+    where=('WHERE '+' AND '.join(clauses)) if clauses else ''
+    platform_orders=db().execute(f'''SELECT orders.*, users.name AS student_name, users.email AS student_email, s.name AS shop_name
+        FROM orders JOIN users ON users.id=orders.user_id LEFT JOIN shops s ON s.id=COALESCE(orders.shop_id,1)
+        {where} ORDER BY orders.id DESC LIMIT 60''',params).fetchall()
+    platform_complaints=db().execute('''SELECT c.*, u.name AS student_name, u.email AS student_email, o.filename AS order_filename, s.name AS shop_name
+        FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN orders o ON o.id=c.order_id LEFT JOIN shops s ON s.id=c.shop_id
+        ''' + ('WHERE c.escalated=1 ' if esc_only else '') + '''
+        ORDER BY c.escalated DESC, CASE WHEN c.status IN ('Open','In review') THEN 0 ELSE 1 END, c.id DESC LIMIT 60''').fetchall()
+    announcements_list=db().execute('SELECT a.*, u.name AS author_name FROM announcements a LEFT JOIN users u ON u.id=a.created_by ORDER BY a.id DESC LIMIT 30').fetchall()
+    order_audits=db().execute('''SELECT l.*, u.name AS actor_name, s.name AS shop_name
+        FROM order_audit_logs l JOIN orders o ON o.id=l.order_id LEFT JOIN users u ON u.id=l.actor_id LEFT JOIN shops s ON s.id=COALESCE(o.shop_id,1)
+        ORDER BY l.id DESC LIMIT 40''').fetchall()
+    shop_audits=db().execute('''SELECT l.*, u.name AS actor_name, s.name AS shop_name
+        FROM shop_audit_logs l LEFT JOIN users u ON u.id=l.actor_id LEFT JOIN shops s ON s.id=l.shop_id
+        ORDER BY l.id DESC LIMIT 30''').fetchall()
+    now_ts=int(time.time())
+    security_summary={
+        'login_fails_recent':db().execute("SELECT COUNT(*) FROM rate_limits WHERE scope='login_fail' AND ts>?",(now_ts-3600,)).fetchone()[0],
+        'password_fails_recent':db().execute("SELECT COUNT(*) FROM rate_limits WHERE scope='pw_change' AND ts>?",(now_ts-3600,)).fetchone()[0],
+        'pickup_fails_recent':db().execute("SELECT COUNT(*) FROM rate_limits WHERE scope='pickup_fail' AND ts>?",(now_ts-3600,)).fetchone()[0],
+        'gateway_anomalies':db().execute("SELECT COUNT(*) FROM order_audit_logs WHERE event_type IN ('gateway_signature_invalid','gateway_validation_failed','duplicate_payment_detected')").fetchone()[0],
+    }
+    return render_template(
+        'admin_platform.html',
+        **ctx,
+        platform_orders=platform_orders,
+        platform_complaints=platform_complaints,
+        announcements_list=announcements_list,
+        order_audits=order_audits,
+        shop_audits=shop_audits,
+        security_summary=security_summary,
+        order_financials=order_financials,
+        order_filters={'shop_id':shop_id_raw,'order_status':status_raw,'payment_method':payment_method_raw,'payment':payment_raw,'oq':oq_raw,'escalated_only':esc_only},
+    )
+
+@app.post('/admin/users/<int:uid>/reset-password')
+@auth('admin')
+def admin_reset_user_password(uid):
+    if uid==session['uid']: abort(400)
+    target=db().execute('SELECT id,name,email,role,status,password_changed_at FROM users WHERE id=?',(uid,)).fetchone()
+    if not target: abort(404)
+    if target['status']=='deleted': abort(400)
+    supplied=request.form.get('new_password','')
+    if supplied:
+        if not 8<=len(supplied)<=128:
+            flash('Recovery password must be 8–128 characters if specified manually.')
+            return redirect(url_for('admin_dashboard'))
+        temp_pw=supplied
+        mode_note='custom recovery password set by admin'
+    else:
+        temp_pw=secrets.token_urlsafe(12)
+        mode_note='one-time recovery password generated by admin'
+    now_ms=max(int(time.time()*1000),int(target['password_changed_at'] or 0)+1)
+    db().execute('UPDATE users SET password=?, password_changed_at=? WHERE id=?',(generate_password_hash(temp_pw),now_ms,uid))
+    log_account_audit(uid,'admin_password_recovery',f'{target["email"]}: {mode_note}')
+    db().commit()
+    if supplied:
+        flash(f'Password reset for {target["email"]}. Active sessions were invalidated.')
+    else:
+        flash(f'Temporary recovery password for {target["email"]}: {temp_pw} (active sessions invalidated; share securely once).')
+    return redirect(url_for('admin_dashboard'))
+
+@app.post('/admin/shops')
+@auth('admin')
+def admin_create_shop():
+    name=clean_profile_text(request.form.get('name',''),120)
+    location=clean_profile_text(request.form.get('location',''),200)
+    contact_phone=clean_profile_text(request.form.get('contact_phone',''),30)
+    contact_email=(request.form.get('contact_email','') or '').strip().lower()
+    owner_raw=(request.form.get('owner_id') or '').strip()
+    valid_email=(contact_email=='') or (len(contact_email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',contact_email) is not None)
+    if not name or location is None or contact_phone is None or not valid_email:
+        flash('Enter a valid shop name and contact details.')
+        return redirect(url_for('admin_platform'))
+    owner_id=None
+    if owner_raw:
+        if not owner_raw.isdigit(): abort(400)
+        owner=db().execute("SELECT id,role,status FROM users WHERE id=? AND role='shop' AND status<>'deleted'",(int(owner_raw),)).fetchone()
+        if not owner: abort(400)
+        owner_id=owner['id']
+    db().execute('BEGIN IMMEDIATE')
+    if owner_id is not None:
+        db().execute('UPDATE shops SET owner_id=NULL WHERE owner_id=?',(owner_id,))
+    cur=db().execute('INSERT INTO shops(owner_id,name,contact_phone,contact_email,location,upi_id,is_active) VALUES(?,?,?,?,?,?,1)',(owner_id,name,contact_phone,contact_email,location,UPI))
+    seed_shop_settings(cur.lastrowid)
+    log_shop_audit(cur.lastrowid,'shop_created_by_admin',f'{name}'+(f' (owner #{owner_id})' if owner_id else ''))
+    log_account_audit(owner_id,'shop_created',f'Shop #{cur.lastrowid}: {name}')
+    db().commit()
+    flash(f'Created print shop "{name}" (#{cur.lastrowid}).')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/shops/<int:sid>/assign')
+@auth('admin')
+def admin_assign_shopkeeper(sid):
+    shop_row=shop_by_id(sid)
+    if not shop_row: abort(404)
+    owner_raw=(request.form.get('owner_id') or '').strip()
+    owner_id=None
+    if owner_raw:
+        if not owner_raw.isdigit(): abort(400)
+        owner=db().execute("SELECT id,email FROM users WHERE id=? AND role='shop' AND status<>'deleted'",(int(owner_raw),)).fetchone()
+        if not owner: abort(400)
+        owner_id=owner['id']
+    db().execute('BEGIN IMMEDIATE')
+    if owner_id is not None:
+        db().execute('UPDATE shops SET owner_id=NULL WHERE owner_id=? AND id<>?',(owner_id,sid))
+    db().execute('UPDATE shops SET owner_id=? WHERE id=?',(owner_id,sid))
+    log_shop_audit(sid,'shop_owner_assigned',f'Assigned shopkeeper #{owner_id}' if owner_id else 'Unassigned shopkeeper')
+    log_account_audit(owner_id,'shop_owner_assigned',f'Shop #{sid} ({shop_row["name"]})')
+    db().commit()
+    flash(f'Updated shopkeeper assignment for "{shop_row["name"]}".')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/shops/<int:sid>/toggle')
+@auth('admin')
+def admin_toggle_shop(sid):
+    shop_row=shop_by_id(sid)
+    if not shop_row: abort(404)
+    new_state=0 if int(shop_row['is_active'] if 'is_active' in shop_row.keys() else 1)==1 else 1
+    db().execute('UPDATE shops SET is_active=? WHERE id=?',(new_state,sid))
+    log_shop_audit(sid,'shop_activated' if new_state else 'shop_deactivated',shop_row['name'])
+    log_account_audit(shop_row['owner_id'],'shop_status_changed',f'Shop #{sid} is_active={new_state}')
+    db().commit()
+    flash(f'Shop "{shop_row["name"]}" {"activated" if new_state else "deactivated"}. Historical orders preserved.')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/announcements')
+@auth('admin')
+def admin_publish_announcement():
+    title=clean_profile_text(request.form.get('title',''),120)
+    message=(request.form.get('message') or '').strip()
+    audience=(request.form.get('audience') or 'all').strip().lower()
+    if title is None or len(title)<3 or not 5<=len(message)<=500 or audience not in ('all','student','shop'):
+        flash('Enter an announcement title (3–120 chars), message (5–500 chars), and valid audience.')
+        return redirect(url_for('admin_platform'))
+    cur=db().execute('INSERT INTO announcements(title,message,audience,is_active,created_by) VALUES(?,?,?,1,?)',(title,message,audience,session['uid']))
+    log_account_audit(session['uid'],'announcement_published',f'#{cur.lastrowid} [{audience}] {title}')
+    db().commit()
+    flash(f'Published announcement "{title}".')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/announcements/<int:aid>/toggle')
+@auth('admin')
+def admin_toggle_announcement(aid):
+    row=db().execute('SELECT * FROM announcements WHERE id=?',(aid,)).fetchone()
+    if not row: abort(404)
+    new_state=0 if row['is_active'] else 1
+    db().execute('UPDATE announcements SET is_active=?, updated=CURRENT_TIMESTAMP WHERE id=?',(new_state,aid))
+    log_account_audit(session['uid'],'announcement_updated',f'Announcement #{aid} active={new_state}')
+    db().commit()
+    flash(f'Announcement #{aid} {"activated" if new_state else "archived"}.')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/settings')
+@auth('admin')
+def admin_update_settings():
+    allow_reg='1' if request.form.get('allow_student_registration') in ('1','on','true') else '0'
+    allow_shop='1' if request.form.get('allow_shopkeeper_applications') in ('1','on','true') else '0'
+    support_email=(request.form.get('support_email') or '').strip().lower()
+    valid_email=(support_email=='') or (len(support_email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',support_email) is not None)
+    try:
+        max_docs=int(request.form.get('max_upload_documents',''))
+        max_mb=int(request.form.get('max_upload_mb',''))
+        max_pages=int(request.form.get('max_pdf_pages',''))
+        max_ret=int(request.form.get('global_max_pdf_retention_hours',''))
+    except (TypeError,ValueError):
+        max_docs=max_mb=max_pages=max_ret=-1
+    if not valid_email or not 1<=max_docs<=20 or not 1<=max_mb<=20 or not 1<=max_pages<=2000 or not 0<=max_ret<=720:
+        flash('Enter valid platform limits (1–20 PDFs, 1–20 MB, 1–2000 pages, 0–720h retention) and optional support email.')
+        return redirect(url_for('admin_platform'))
+    for name,value in [
+        ('allow_student_registration',allow_reg),
+        ('allow_shopkeeper_applications',allow_shop),
+        ('max_upload_documents',max_docs),
+        ('max_upload_mb',max_mb),
+        ('max_pdf_pages',max_pages),
+        ('global_max_pdf_retention_hours',max_ret),
+        ('support_email',support_email),
+    ]:
+        set_global_setting(name,value)
+    log_account_audit(session['uid'],'platform_settings_updated',f'docs={max_docs}, mb={max_mb}, pages={max_pages}, ret_cap={max_ret}h, reg={allow_reg}, shop_app={allow_shop}')
+    db().commit()
+    flash('Global platform settings updated.')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/cleanup-pdfs')
+@auth('admin')
+def admin_cleanup_pdfs():
+    result=cleanup_expired_pdfs()
+    log_account_audit(session['uid'],'admin_pdf_cleanup',f"Purged {result['orders_purged']} orders, {result['files_deleted']} files, {result['orphan_files_deleted']} orphans")
+    db().commit()
+    flash(f"Platform PDF cleanup complete: {result['orders_purged']} order(s) purged, {result['files_deleted']} file(s) deleted.")
+    return redirect(url_for('admin_platform'))
+
+@app.get('/admin/export/<report_type>.csv')
+@auth('admin')
+def admin_export_csv(report_type):
+    if report_type not in ('orders','users','audit','complaints'): abort(404)
+    output=io.StringIO()
+    writer=csv.writer(output)
+    if report_type=='orders':
+        writer.writerow(['order_id','created','shop_name','student_name','student_email','total_inr','payment_method','payment_status','gross_paid_inr','refunded_inr','net_revenue_inr','order_status','cancel_status'])
+        rows=db().execute('SELECT orders.*, users.name AS student_name, users.email AS student_email, s.name AS shop_name FROM orders JOIN users ON users.id=orders.user_id LEFT JOIN shops s ON s.id=COALESCE(orders.shop_id,1) ORDER BY orders.id DESC').fetchall()
+        for o in rows:
+            gross,refunded,net=order_financials(o)
+            writer.writerow([o['id'],csv_safe(o['created']),csv_safe(o['shop_name'] or ''),csv_safe(o['student_name']),csv_safe(o['student_email']),money(o['total_paise']),csv_safe(o['payment_method']),csv_safe(o['payment']),money(gross),money(refunded),money(net),csv_safe(o['status']),csv_safe(o['cancel_status'] or '')])
+    elif report_type=='users':
+        writer.writerow(['user_id','name','email','role','status','college','department','roll_number','assigned_shop','created'])
+        rows=db().execute('SELECT u.id,u.name,u.email,u.role,u.status,u.college,u.department,u.roll_number,u.created,s.name AS shop_name FROM users u LEFT JOIN shops s ON s.owner_id=u.id ORDER BY u.id DESC').fetchall()
+        for u in rows:
+            writer.writerow([u['id'],csv_safe(u['name']),csv_safe(u['email']),csv_safe(role_label(u['role'])),csv_safe(u['status']),csv_safe(u['college']),csv_safe(u['department']),csv_safe(u['roll_number']),csv_safe(u['shop_name'] or ''),csv_safe(u['created'])])
+    elif report_type=='audit':
+        writer.writerow(['audit_id','created','actor_role','actor_email','action','target_email','details'])
+        rows=db().execute('SELECT l.*, au.email AS actor_email, tu.email AS target_email FROM account_audit_logs l LEFT JOIN users au ON au.id=l.actor_id LEFT JOIN users tu ON tu.id=l.target_user_id ORDER BY l.id DESC LIMIT 500').fetchall()
+        for l in rows:
+            writer.writerow([l['id'],csv_safe(l['created']),csv_safe(l['actor_role']),csv_safe(l['actor_email'] or ''),csv_safe(l['action']),csv_safe(l['target_email'] or ''),csv_safe(l['details'])])
+    else:
+        writer.writerow(['complaint_id','created','shop_name','student_email','order_id','category','subject','status','escalated','resolution_note'])
+        rows=db().execute('SELECT c.*, u.email AS student_email, s.name AS shop_name FROM complaints c JOIN users u ON u.id=c.user_id LEFT JOIN shops s ON s.id=c.shop_id ORDER BY c.id DESC').fetchall()
+        for c in rows:
+            writer.writerow([c['id'],csv_safe(c['created']),csv_safe(c['shop_name'] or ''),csv_safe(c['student_email']),c['order_id'] or '',csv_safe(c['category']),csv_safe(c['subject']),csv_safe(c['status']),c['escalated'],csv_safe(c['resolution_note'])])
+    log_account_audit(session['uid'],'admin_report_exported',f'{report_type}.csv')
+    db().commit()
+    response=app.make_response(output.getvalue())
+    response.headers['Content-Type']='text/csv; charset=utf-8'
+    response.headers['Content-Disposition']=f'attachment; filename="campusprint-{report_type}.csv"'
+    response.headers['Cache-Control']='private, no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    return response
+
+def admin_account_context(uid):
+    user=db().execute('SELECT id,name,email,role,status,created FROM users WHERE id=?',(uid,)).fetchone()
+    active_admins=db().execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
+    my_audits=db().execute('SELECT l.*, tu.email AS target_email FROM account_audit_logs l LEFT JOIN users tu ON tu.id=l.target_user_id WHERE l.actor_id=? ORDER BY l.id DESC LIMIT 25',(uid,)).fetchall()
+    return dict(user=user,active_admins=active_admins,my_audits=my_audits)
+
+@app.get('/admin/account')
+@auth('admin')
+def admin_account():
+    return render_template('admin_account.html',**admin_account_context(session['uid']))
+
+@app.post('/admin/account/profile')
+@auth('admin')
+def admin_update_profile():
+    name=request.form.get('name','').strip()
+    email=request.form.get('email','').strip().lower()
+    valid_name=1<=len(name)<=100 and not any(ord(ch)<32 for ch in name)
+    valid_email=len(email)<=254 and re.fullmatch(r'^[^@\s]+@[^@\s]+\.[^@\s]+$',email) is not None
+    if not valid_name or not valid_email:
+        flash('Enter a valid name (max 100 chars) and email address.')
+        return render_template('admin_account.html',**admin_account_context(session['uid'])),400
+    try:
+        db().execute('UPDATE users SET name=?, email=? WHERE id=?',(name,email,session['uid']))
+        log_account_audit(session['uid'],'admin_profile_updated',email)
+        db().commit()
+        session['name']=name
+        flash('Administrator profile updated.')
+        return redirect(url_for('admin_account'))
+    except sqlite3.IntegrityError:
+        db().rollback()
+        flash('Email is already registered to another account.')
+        return render_template('admin_account.html',**admin_account_context(session['uid'])),409
+
+@app.post('/admin/account/password')
+@auth('admin')
+def admin_change_password():
+    actor=f"user:{session['uid']}"
+    limit=max(1,int(app.config.get('LOGIN_RATE_LIMIT',5)))
+    window=max(1,int(app.config.get('LOGIN_RATE_WINDOW',300)))
+    if is_rate_limited('pw_change',actor,limit,window):
+        return abort_rate_limited(window,'Too many incorrect password attempts. Please wait before trying again.')
+    current_password=request.form.get('current_password','')
+    new_password=request.form.get('new_password','')
+    confirm_password=request.form.get('confirm_password','')
+    user_row=db().execute('SELECT password FROM users WHERE id=?',(session['uid'],)).fetchone()
+    if len(current_password)>128 or not user_row or not check_password_hash(user_row['password'],current_password):
+        record_rate_event('pw_change',actor,window)
+        db().commit()
+        flash('Current password is incorrect.')
+        return render_template('admin_account.html',**admin_account_context(session['uid'])),403
+    if not 8<=len(new_password)<=128:
+        flash('New password must be between 8 and 128 characters.')
+        return render_template('admin_account.html',**admin_account_context(session['uid'])),400
+    if new_password!=confirm_password:
+        flash('New password and confirmation do not match.')
+        return render_template('admin_account.html',**admin_account_context(session['uid'])),400
+    now_ms=int(time.time()*1000)
+    db().execute('UPDATE users SET password=?, password_changed_at=? WHERE id=?',(generate_password_hash(new_password),now_ms,session['uid']))
+    log_account_audit(session['uid'],'password_changed','Administrator updated password')
+    db().commit()
+    session['csrf']=secrets.token_hex(24)
+    session['issued_at']=now_ms
+    flash('Administrator password updated successfully.')
+    return redirect(url_for('admin_account'))
 
 @app.post('/admin/shopkeepers')
 @auth('admin')

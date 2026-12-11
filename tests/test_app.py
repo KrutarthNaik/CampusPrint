@@ -2191,6 +2191,185 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         finally:
             legacy_dir.cleanup()
 
+    def test_admin_authorization_no_pdf_access_and_security_guards(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        # Student creates a paid queued order
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.post(f"/orders/{oid}/payment", reference="ADM-SEC-UPI-1")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid}/verify")
+
+        # Anonymous access blocked across all admin routes
+        for path in ("/admin", "/admin/platform", "/admin/account", "/admin/export/orders.csv"):
+            self.post("/logout")
+            resp = self.client.get(path, follow_redirects=False)
+            self.assertEqual(resp.status_code, 302)
+            self.assertTrue(resp.headers["Location"].endswith("/login"))
+
+        # Student and shopkeeper blocked from every admin route and action
+        for email, pw in (("other@example.test", "other-password"), ("shop@example.test", "shop-password")):
+            self.login(email, pw)
+            self.assertEqual(self.client.get("/admin").status_code, 403)
+            self.assertEqual(self.client.get("/admin/platform").status_code, 403)
+            self.assertEqual(self.client.get("/admin/account").status_code, 403)
+            self.assertEqual(self.client.get("/admin/export/orders.csv").status_code, 403)
+            self.assertEqual(self.post("/admin/shops", name="Blocked").status_code, 403)
+            self.assertEqual(self.post("/admin/announcements", title="Bad", message="Blocked").status_code, 403)
+            self.assertEqual(self.post("/admin/settings", max_upload_documents="5", max_upload_mb="10", max_pdf_pages="100", global_max_pdf_retention_hours="24").status_code, 403)
+            self.assertEqual(self.post("/admin/users/1/reset-password").status_code, 403)
+
+        # Admin cannot access private uploaded student PDFs or fabricate shopkeeper payment verifications
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.assertEqual(self.client.get(f"/shop/{oid}/pdf").status_code, 403)
+        self.assertEqual(self.post(f"/shop/{oid}/verify").status_code, 403)
+        self.assertEqual(self.post(f"/shop/{oid}/refund").status_code, 403)
+        self.assertEqual(self.client.get("/student").status_code, 403)
+
+        # HTML pages and CSV user exports must never leak password hashes
+        admin_html = self.client.get("/admin").data
+        self.assertNotIn(b"pbkdf2:", admin_html)
+        self.assertNotIn(b"scrypt:", admin_html)
+        users_csv = self.client.get("/admin/export/users.csv")
+        self.assertEqual(users_csv.status_code, 200)
+        self.assertNotIn(b"pbkdf2:", users_csv.data)
+        self.assertNotIn(b"scrypt:", users_csv.data)
+        self.assertIn(b"other@example.test", users_csv.data)
+
+    def test_admin_kpis_shops_assignment_deactivation_and_reports(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        # Place an order in Default Shop (Shop 1) and verify it so revenue & KPIs are populated
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="UPI")
+        with campusprint.app.app_context():
+            oid1 = campusprint.db().execute("SELECT id FROM orders ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.post(f"/orders/{oid1}/payment", reference="ADM-KPI-UPI-1")
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/shop/{oid1}/verify")
+
+        # Admin creates a second shopkeeper (without automatic extra shop needed -> assign to new shop)
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.post("/admin/shopkeepers", name="Library Counter", email="lib@example.test", password="lib-password-1")
+        with campusprint.app.app_context():
+            lib_uid = campusprint.db().execute("SELECT id FROM users WHERE email='lib@example.test'").fetchone()["id"]
+
+        # Create a new shop and reassign lib_uid to it; confirm reassignment works cleanly
+        created_shop = self.post("/admin/shops", name="Engineering Annex", location="Block E", contact_phone="9876543210", contact_email="eng@example.test", owner_id="")
+        self.assertIn(b"Created print shop", created_shop.data)
+        with campusprint.app.app_context():
+            eng_sid = campusprint.db().execute("SELECT id FROM shops WHERE name='Engineering Annex'").fetchone()["id"]
+        assigned = self.post(f"/admin/shops/{eng_sid}/assign", owner_id=str(lib_uid))
+        self.assertIn(b"Updated shopkeeper assignment", assigned.data)
+
+        # Admin dashboard displays KPIs and user filtering works for students and shopkeepers
+        dash = self.client.get("/admin")
+        self.assertIn(b"Aggregate net revenue", dash.data)
+        self.assertIn(b"\xe2\x82\xb98.00", dash.data)
+        filtered = self.client.get("/admin?role=shop&q=Engineering")
+        self.assertIn(b"lib@example.test", filtered.data)
+        self.assertNotIn(b"other@example.test", filtered.data)
+
+        # Deactivate Engineering Annex; students cannot submit new orders there, while historical data remains preserved
+        toggled = self.post(f"/admin/shops/{eng_sid}/toggle")
+        self.assertIn(b"deactivated", toggled.data)
+        self.login("other@example.test", "other-password")
+        blocked_order = self.create_order(shop_id=str(eng_sid))
+        self.assertIn(b"Selected print shop is unavailable", blocked_order.data)
+
+        # Authorized CSV exports (orders, complaints, audit)
+        self.login("admin@example.test", "AdminStrongPassword1")
+        for rtype in ("orders", "users", "complaints", "audit"):
+            resp = self.client.get(f"/admin/export/{rtype}.csv")
+            self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.client.get("/admin/export/unknown.csv").status_code, 404)
+
+    def test_admin_password_recovery_announcements_escalations_settings_and_account(self):
+        runner = campusprint.app.test_cli_runner()
+        with patch.dict(os.environ, {"ADMIN_EMAIL": "admin@example.test", "ADMIN_PASSWORD": "AdminStrongPassword1"}, clear=False):
+            self.assertEqual(runner.invoke(args=["bootstrap-admin"]).exit_code, 0)
+
+        # Active student session logs in and submits a complaint
+        student_client = campusprint.app.test_client()
+        student_client.get("/login")
+        with student_client.session_transaction() as sess:
+            s_csrf = sess["csrf"]
+        student_client.post("/login", data={"email": "other@example.test", "password": "other-password", "csrf": s_csrf})
+        self.assertEqual(student_client.get("/student").status_code, 200)
+
+        self.login("other@example.test", "other-password")
+        self.post("/student/complaints", category="Payment / refund", order_id="", subject="Double debit concern", description="Payment debited twice according to bank SMS.")
+        with campusprint.app.app_context():
+            cid = campusprint.db().execute("SELECT id FROM complaints ORDER BY id DESC LIMIT 1").fetchone()["id"]
+            student_uid = campusprint.db().execute("SELECT id FROM users WHERE email='other@example.test'").fetchone()["id"]
+
+        # Shopkeeper escalates complaint to admin
+        self.login("shop@example.test", "shop-password")
+        self.post(f"/complaints/{cid}/status", status="In review", resolution_note="Forwarding to admin audit", escalate="1", escalation_note="Needs gateway reconciliation check")
+
+        # Admin sees escalated complaint on /admin/platform and resolves it
+        self.login("admin@example.test", "AdminStrongPassword1")
+        plat = self.client.get("/admin/platform?escalated_only=1")
+        self.assertIn(b"ESCALATED", plat.data)
+        self.assertIn(b"Needs gateway reconciliation check", plat.data)
+        resolved = self.post(f"/complaints/{cid}/status", next="platform", status="Resolved", resolution_note="Reconciled; duplicate debit auto-reversed.")
+        self.assertIn(b"Updated complaint", resolved.data)
+
+        # Admin password recovery immediately invalidates the student's active session
+        rec = self.post(f"/admin/users/{student_uid}/reset-password", new_password="RecoveredPassword123")
+        self.assertIn(b"Active sessions were invalidated", rec.data)
+        kicked = student_client.get("/student", follow_redirects=False)
+        self.assertEqual(kicked.status_code, 302)
+        self.assertTrue(kicked.headers["Location"].endswith("/login"))
+        self.assertIn(b"Your print desk", self.login("other@example.test", "RecoveredPassword123").data)
+
+        # Admin publishes student announcement, updates global upload limits & disables student registration
+        self.login("admin@example.test", "AdminStrongPassword1")
+        self.post("/admin/announcements", title="Exam Week Notice", message="All print shops open until 10 PM.", audience="student")
+        self.post(
+            "/admin/settings",
+            max_upload_documents="1",
+            max_upload_mb="5",
+            max_pdf_pages="2",
+            global_max_pdf_retention_hours="24",
+            support_email="help@campus.test",
+            allow_shopkeeper_applications="1",
+        )
+        # Student sees announcement on /student and is blocked from uploading a 3-page PDF under global limit=2
+        self.login("other@example.test", "RecoveredPassword123")
+        s_dash = self.client.get("/student")
+        self.assertIn(b"Exam Week Notice", s_dash.data)
+        self.assertIn(b"help@campus.test", s_dash.data)
+        over_limit = self.post("/orders/quote", pdf=(make_pdf(3), "long.pdf"), copies="1", mode="bw", binding="none", paper_size="A4", sidedness="single")
+        self.assertEqual(over_limit.status_code, 400)
+        self.assertIn("1\u20132 pages", over_limit.json["error"])
+
+        # Public student registration blocked while allow_student_registration is disabled
+        reg_blocked = self.post("/register", name="Blocked", email="newstu@example.test", password="password-123")
+        self.assertEqual(reg_blocked.status_code, 403)
+
+        # Admin account profile, password rotation & cleanup trigger
+        self.login("admin@example.test", "AdminStrongPassword1")
+        with campusprint.app.app_context():
+            ann_id = campusprint.db().execute("SELECT id FROM announcements ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        self.post(f"/admin/announcements/{ann_id}/toggle")
+        self.post("/admin/cleanup-pdfs")
+
+        prof = self.post("/admin/account/profile", name="Chief Administrator", email="chief.admin@example.test")
+        self.assertIn(b"Administrator profile updated", prof.data)
+        self.assertEqual(self.post("/admin/account/password", current_password="wrong", new_password="AdminPassword2", confirm_password="AdminPassword2").status_code, 403)
+        pw_done = self.post("/admin/account/password", current_password="AdminStrongPassword1", new_password="AdminPassword2", confirm_password="AdminPassword2")
+        self.assertIn(b"Administrator password updated successfully", pw_done.data)
+        self.post("/logout")
+        self.assertIn(b"Account &amp; Role Control", self.login("chief.admin@example.test", "AdminPassword2").data)
+
 
 if __name__ == "__main__":
     unittest.main()

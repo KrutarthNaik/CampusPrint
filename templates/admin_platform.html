@@ -1,0 +1,247 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">PLATFORM OPERATIONS &amp; GOVERNANCE</p>
+<div class="split">
+  <h1>Platform &amp; Print Shops</h1>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('admin_dashboard') }}">Account &amp; Role Control</a>
+    <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='orders') }}">Export orders CSV</a>
+    <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='users') }}">Export users CSV</a>
+    <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='complaints') }}">Export complaints CSV</a>
+    <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='audit') }}">Export audit CSV</a>
+  </div>
+</div>
+
+<section class="metrics" aria-label="Security & revenue snapshot">
+  <div class="panel">Platform revenue<strong>₹{{ money(platform_analytics.net_revenue_paise) }}</strong><span class="muted">Today: ₹{{ money(platform_analytics.daily_revenue_paise) }} · Month: ₹{{ money(platform_analytics.monthly_revenue_paise) }}</span></div>
+  <div class="panel">Security activity (1h)<strong>{{ security_summary.login_fails_recent }} login fails</strong><span class="muted">{{ security_summary.password_fails_recent }} password fails · {{ security_summary.pickup_fails_recent }} pickup fails · {{ security_summary.gateway_anomalies }} gateway alerts</span></div>
+  <div class="panel">Support &amp; refunds<strong>{{ order_summary.escalated_complaints_count }} escalated</strong><span class="muted">{{ order_summary.pending_complaints_count }} open complaints · {{ order_summary.pending_refunds_count }} refunds pending</span></div>
+</section>
+
+<div class="layout">
+  <section class="panel">
+    <h2>Create participating print shop</h2>
+    <form method="post" action="{{ url_for('admin_create_shop') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Shop name<input name="name" maxlength="120" required></label>
+      <div class="settings-grid">
+        <label>Campus location<input name="location" maxlength="200" placeholder="e.g. Science Block C"></label>
+        <label>Contact phone<input name="contact_phone" maxlength="30"></label>
+      </div>
+      <div class="settings-grid">
+        <label>Contact email<input type="email" name="contact_email" maxlength="254"></label>
+        <label>Assign shopkeeper (optional)
+          <select name="owner_id">
+            <option value="">Unassigned</option>
+            {% for sk in shopkeepers_list %}
+              <option value="{{ sk.id }}">{{ sk.name }} ({{ sk.email }})</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <button type="submit">Create shop</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Publish global announcement</h2>
+    <form method="post" action="{{ url_for('admin_publish_announcement') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <div class="settings-grid">
+        <label>Title<input name="title" minlength="3" maxlength="120" required placeholder="e.g. Exam week hours extended"></label>
+        <label>Target audience
+          <select name="audience">
+            <option value="all">All users</option>
+            <option value="student">Students only</option>
+            <option value="shop">Shopkeepers only</option>
+          </select>
+        </label>
+      </div>
+      <label>Message<textarea name="message" minlength="5" maxlength="500" rows="3" required></textarea></label>
+      <button type="submit">Publish announcement</button>
+    </form>
+  </section>
+</div>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Participating print shops</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Shop &amp; Location</th><th>Assigned Shopkeeper</th><th>Orders &amp; Net Revenue</th><th>Status &amp; Assignment</th></tr></thead>
+      <tbody>
+      {% for s in all_shops %}
+        <tr>
+          <td>#{{ s.id }}</td>
+          <td><strong>{{ s.name }}</strong><br><span class="muted">{{ s.location or 'No location set' }}</span></td>
+          <td>{% if s.owner_name %}{{ s.owner_name }}<br><span class="muted">{{ s.owner_email }} ({{ s.owner_status }})</span>{% else %}<span class="muted">Unassigned</span>{% endif %}</td>
+          <td>{{ s.order_count or 0 }} orders<br><span class="muted">₹{{ money(s.revenue_paise or 0) }} net</span></td>
+          <td>
+            <form method="post" action="{{ url_for('admin_assign_shopkeeper', sid=s.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <select name="owner_id">
+                <option value="">Unassigned</option>
+                {% for sk in shopkeepers_list %}
+                  <option value="{{ sk.id }}" {{ 'selected' if s.owner_id==sk.id }}>{{ sk.name }} ({{ sk.email }})</option>
+                {% endfor %}
+              </select>
+              <button class="secondary" type="submit">Assign shopkeeper</button>
+            </form>
+            <form method="post" action="{{ url_for('admin_toggle_shop', sid=s.id) }}" data-confirm="{{ 'Deactivate' if s.is_active else 'Activate' }} shop {{ s.name }}? Historical order records remain preserved.">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="secondary" type="submit">{{ 'Deactivate shop' if s.is_active else 'Activate shop' }}</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<div class="layout" style="margin-top:24px">
+  <section class="panel">
+    <h2>Global platform &amp; upload limits</h2>
+    <form method="post" action="{{ url_for('admin_update_settings') }}" class="settings-grid">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Max PDFs per order (1–20)<input type="number" name="max_upload_documents" min="1" max="20" value="{{ platform_cfg.max_upload_documents }}" required></label>
+      <label>Max upload size (MB, 1–20)<input type="number" name="max_upload_mb" min="1" max="20" value="{{ platform_cfg.max_upload_mb }}" required></label>
+      <label>Max pages per PDF (1–2000)<input type="number" name="max_pdf_pages" min="1" max="2000" value="{{ platform_cfg.max_pdf_pages }}" required></label>
+      <label>Global max PDF retention (hours)<input type="number" name="global_max_pdf_retention_hours" min="0" max="720" value="{{ platform_cfg.global_max_pdf_retention_hours }}" required></label>
+      <label>Support email<input type="email" name="support_email" maxlength="254" value="{{ platform_cfg.support_email }}"></label>
+      <div></div>
+      <label class="inline-check"><input type="checkbox" name="allow_student_registration" value="1" {{ 'checked' if platform_cfg.allow_student_registration }}><span>Allow student self-registration</span></label>
+      <label class="inline-check"><input type="checkbox" name="allow_shopkeeper_applications" value="1" {{ 'checked' if platform_cfg.allow_shopkeeper_applications }}><span>Allow shopkeeper approval applications</span></label>
+      <div><button type="submit">Save platform settings</button></div>
+    </form>
+    <hr>
+    <form method="post" action="{{ url_for('admin_cleanup_pdfs') }}" data-confirm="Run scheduled PDF cleanup across all shops now? Order metadata and receipts remain intact.">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="secondary" type="submit">Run platform PDF cleanup now</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Announcements history</h2>
+    {% for ann in announcements_list %}
+      <article class="order">
+        <div class="split"><strong>{{ ann.title }}</strong><span class="tag">{{ 'Active' if ann.is_active else 'Archived' }} · {{ ann.audience }}</span></div>
+        <p>{{ ann.message }}</p>
+        <p class="muted">By {{ ann.author_name or 'Admin' }} · {{ ann.created }}</p>
+        <form method="post" action="{{ url_for('admin_toggle_announcement', aid=ann.id) }}" data-confirm="{{ 'Archive' if ann.is_active else 'Re-activate' }} announcement {{ ann.title }}?">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="secondary" type="submit">{{ 'Archive' if ann.is_active else 'Re-activate' }}</button>
+        </form>
+      </article>
+    {% else %}
+      <p class="muted">No global announcements published yet.</p>
+    {% endfor %}
+  </section>
+</div>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Escalated &amp; open complaints</h2>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('admin_platform', escalated_only='1') }}">Escalated only</a>
+    <a class="button secondary" href="{{ url_for('admin_platform') }}">All complaints</a>
+  </div>
+  {% if platform_complaints %}
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>ID</th><th>Student &amp; Shop</th><th>Order</th><th>Issue</th><th>Status</th><th>Resolution</th></tr></thead>
+      <tbody>
+      {% for c in platform_complaints %}
+        <tr>
+          <td>#{{ c.id }}{% if c.escalated %}<br><span class="tag">ESCALATED</span>{% endif %}</td>
+          <td>{{ c.student_name }}<br><span class="muted">{{ c.shop_name or 'Platform' }}</span></td>
+          <td>{% if c.order_id %}#{{ c.order_id }} ({{ c.order_filename }}){% else %}General{% endif %}</td>
+          <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span>{% if c.escalation_note %}<br><span class="muted">Escalation note: {{ c.escalation_note }}</span>{% endif %}</td>
+          <td><span class="tag">{{ c.status }}</span></td>
+          <td>
+            <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="next" value="platform">
+              <select name="status">
+                {% for st in complaint_statuses %}
+                  <option value="{{ st }}" {{ 'selected' if c.status==st }}>{{ st }}</option>
+                {% endfor %}
+              </select>
+              <input name="resolution_note" maxlength="500" value="{{ c.resolution_note }}" placeholder="Admin resolution note">
+              <button class="secondary" type="submit">Update</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted">No matching complaints found.</p>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-top:24px">
+  <h2>Platform order &amp; payment metadata monitor</h2>
+  <p class="muted">Read-only metadata, payment verification states, and confirmed refund tracking. Private student PDFs are restricted to assigned shopkeepers.</p>
+  <form class="filter-grid" method="get" action="{{ url_for('admin_platform') }}">
+    <label>Search ID, student, ref<input name="oq" value="{{ order_filters.oq }}"></label>
+    <label>Shop<select name="shop_id">
+      <option value="">All shops</option>
+      {% for s in all_shops %}
+        <option value="{{ s.id }}" {{ 'selected' if order_filters.shop_id == (s.id|string) }}>{{ s.name }}</option>
+      {% endfor %}
+    </select></label>
+    <label>Order status<select name="order_status">
+      <option value="">All statuses</option>
+      {% for st in ['Awaiting payment','Awaiting acceptance','Queued','Printing','Ready','Collected','Cancelled','Rejected'] %}
+        <option value="{{ st }}" {{ 'selected' if order_filters.order_status==st }}>{{ st }}</option>
+      {% endfor %}
+    </select></label>
+    <label>Payment<select name="payment">
+      <option value="">All payment states</option>
+      {% for pst in ['Unpaid','Pending verification','Verified','Partially refunded','Refunded'] %}
+        <option value="{{ pst }}" {{ 'selected' if order_filters.payment==pst }}>{{ pst }}</option>
+      {% endfor %}
+    </select></label>
+    <div><button type="submit">Filter</button><a class="button secondary" href="{{ url_for('admin_platform') }}">Reset</a></div>
+  </form>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Order</th><th>Shop &amp; Student</th><th>Totals &amp; Financials</th><th>Payment &amp; Status</th><th>Refund State</th></tr></thead>
+      <tbody>
+      {% for o in platform_orders %}
+        {% set fin = order_financials(o) %}
+        <tr>
+          <td>#{{ o.id }}<br><span class="muted">{{ o.created }}</span></td>
+          <td>{{ o.shop_name or 'Default' }}<br><span class="muted">{{ o.student_name }} ({{ o.student_email }})</span></td>
+          <td>Order: ₹{{ money(o.total_paise) }}<br><span class="muted">Paid: ₹{{ money(fin[0]) }} · Refunded: ₹{{ money(fin[1]) }}</span></td>
+          <td><span class="tag">{{ o.payment_method }} · {{ o.payment }}</span><br><span class="tag">{{ o.status }}</span>{% if o.reference %}<br><span class="muted">Ref: {{ o.reference }}</span>{% endif %}</td>
+          <td>{{ refund_status(o) or '—' }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="muted">No orders match the current filters.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<div class="layout" style="margin-top:24px">
+  <section class="panel">
+    <h2>Payment &amp; security events log</h2>
+    {% for log in order_audits %}
+      <p class="order">#{{ log.order_id }} ({{ log.shop_name or 'Default' }}) · <strong>{{ log.event_type }}</strong> · {{ log.actor_name or log.actor_role }} ({{ log.actor_role }}){% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>
+    {% else %}
+      <p class="muted">No payment/order events recorded yet.</p>
+    {% endfor %}
+  </section>
+
+  <section class="panel">
+    <h2>Shop operational audit events</h2>
+    {% for log in shop_audits %}
+      <p class="order">{{ log.shop_name or ('Shop #' ~ log.shop_id) }} · <strong>{{ log.event_type }}</strong> · {{ log.actor_name or 'System' }}{% if log.details %} · {{ log.details }}{% endif %} · {{ log.created }}</p>
+    {% else %}
+      <p class="muted">No shop operational events recorded yet.</p>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}

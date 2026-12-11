@@ -1,0 +1,67 @@
+{% extends 'base.html' %}
+{% block content %}
+<p class="eyebrow">ADMINISTRATOR ACCOUNT</p>
+<div class="split">
+  <h1>Profile &amp; Security</h1>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('admin_dashboard') }}">Account &amp; Role Control</a>
+    <a class="button secondary" href="{{ url_for('admin_platform') }}">Platform &amp; ops</a>
+  </div>
+</div>
+
+<section class="metrics">
+  <div class="panel">Administrator role<strong class="tag">{{ role_label(user.role) }}</strong><span class="muted">Status: {{ user.status }} · Member since {{ user.created or '—' }}</span></div>
+  <div class="panel">Active administrators<strong>{{ active_admins }} active</strong><span class="muted">Last active administrator cannot be suspended or deleted.</span></div>
+</section>
+
+<div class="layout">
+  <section class="panel">
+    <h2>Admin profile details</h2>
+    <form method="post" action="{{ url_for('admin_update_profile') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Full name<input name="name" maxlength="100" value="{{ user.name }}" required></label>
+      <label>Email address<input type="email" name="email" maxlength="254" value="{{ user.email }}" required></label>
+      <button type="submit">Save profile</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Change administrator password</h2>
+    <form method="post" action="{{ url_for('admin_change_password') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Current password<input type="password" name="current_password" maxlength="128" required></label>
+      <label>New password (8–128 characters)<input type="password" name="new_password" minlength="8" maxlength="128" required></label>
+      <label>Confirm new password<input type="password" name="confirm_password" minlength="8" maxlength="128" required></label>
+      <button type="submit">Update password</button>
+    </form>
+    <hr>
+    <div class="split">
+      <div><strong>Sign out</strong><p class="muted">Terminate this administrator session immediately.</p></div>
+      <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="secondary" type="submit">Sign out</button></form>
+    </div>
+  </section>
+</div>
+
+<section class="panel" style="margin-top:24px">
+  <h2>My recent administrative actions</h2>
+  {% if my_audits %}
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>When</th><th>Action</th><th>Target</th><th>Details</th></tr></thead>
+      <tbody>
+      {% for log in my_audits %}
+        <tr>
+          <td>{{ log.created }}</td>
+          <td><span class="tag">{{ log.action }}</span></td>
+          <td>{{ log.target_email or ('#' ~ log.target_user_id if log.target_user_id else '—') }}</td>
+          <td>{{ log.details or '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted">No personal administrative audit records yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

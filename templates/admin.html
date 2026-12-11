@@ -4,18 +4,27 @@
     <p class="eyebrow">PLATFORM ADMINISTRATION</p>
     <h1>Account &amp; Role Control</h1>
   </div>
+  <div class="nav">
+    <a class="button secondary" href="{{ url_for('admin_platform') }}">Platform &amp; ops</a>
+    <a class="button secondary" href="{{ url_for('admin_account') }}">Admin account</a>
+    <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='orders') }}">Export orders CSV</a>
+    <a class="button secondary" href="{{ url_for('admin_export_csv', report_type='users') }}">Export users CSV</a>
+  </div>
 </div>
 
-<section class="metrics">
-  <div class="panel">Students<strong>{{ summary.students_count or 0 }}</strong><span class="muted">Public self-registered</span></div>
-  <div class="panel">Shopkeepers<strong>{{ summary.shops_count or 0 }}</strong><span class="muted">{{ summary.pending_shops_count or 0 }} pending approval</span></div>
-  <div class="panel">Administrators<strong>{{ summary.admins_count or 0 }}</strong><span class="muted">{{ summary.active_count or 0 }} active · {{ summary.suspended_count or 0 }} suspended</span></div>
+<section class="metrics" aria-label="Platform statistics">
+  <div class="panel">Students &amp; shopkeepers<strong>{{ summary.students_count or 0 }} / {{ summary.active_shopkeepers_count or 0 }}</strong><span class="muted">{{ summary.active_students_count or 0 }} active students · {{ summary.pending_shops_count or 0 }} shop approvals pending</span></div>
+  <div class="panel">Printing shops<strong>{{ shop_stats.active_shops or 0 }} / {{ shop_stats.registered_shops or 0 }}</strong><span class="muted">Active vs. registered campus print shops</span></div>
+  <div class="panel">Orders status<strong>{{ order_summary.total_orders or 0 }} total</strong><span class="muted">{{ order_summary.pending_orders or 0 }} pending · {{ order_summary.completed_orders or 0 }} completed</span></div>
+  <div class="panel">Aggregate net revenue<strong>₹{{ money(platform_analytics.net_revenue_paise) }}</strong><span class="muted">UPI: ₹{{ money(platform_analytics.upi_revenue_paise) }} · Cash: ₹{{ money(platform_analytics.cash_revenue_paise) }} · Refunds: ₹{{ money(platform_analytics.refunded_total_paise) }}</span></div>
+  <div class="panel">Complaints &amp; refunds<strong>{{ order_summary.pending_complaints_count or 0 }} / {{ order_summary.pending_refunds_count or 0 }}</strong><span class="muted">{{ order_summary.escalated_complaints_count or 0 }} escalated · ₹{{ money(order_summary.pending_refunds_paise) }} pending refund</span></div>
+  <div class="panel">Platform volume<strong>{{ platform_analytics.printed_pages }} pages</strong><span class="muted">{{ platform_analytics.paper_saved_sheets }} sheets saved · {{ summary.active_admins_count or 0 }} active admins</span></div>
 </section>
 
 <section class="layout">
   <div class="panel">
     <h2>Create shopkeeper account</h2>
-    <p class="muted">Provision an immediately active shopkeeper account. Public admin registration is disabled.</p>
+    <p class="muted">Provision an immediately active shopkeeper account and assigned shop. Public admin registration is disabled.</p>
     <form method="post" action="{{ url_for('admin_create_shopkeeper') }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>Shopkeeper / Shop name<input name="name" maxlength="100" required></label>
@@ -27,7 +36,7 @@
 
   <div class="panel">
     <h2>Pending shopkeeper approvals</h2>
-    <p class="muted">Orders overview: {{ order_summary.total_orders or 0 }} total orders ({{ order_summary.active_queue or 0 }} active in queue).</p>
+    <p class="muted">Queue activity: {{ order_summary.active_queue or 0 }} active jobs · Today net revenue: ₹{{ money(platform_analytics.daily_revenue_paise) }}</p>
     {% if pending_shops %}
     <div class="tablewrap">
       <table>
@@ -44,7 +53,7 @@
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <button>Approve</button>
               </form>
-              <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}">
+              <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}" data-confirm="Reject and suspend shopkeeper request for {{ u.email }}?">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="action" value="suspend">
                 <input type="hidden" name="reason" value="Shopkeeper request rejected by administrator">
@@ -63,9 +72,9 @@
 </section>
 
 <section class="panel" style="margin-top:24px">
-  <h2>User accounts &amp; status control</h2>
+  <h2>User accounts, recovery &amp; status control</h2>
   <form class="filter-grid" method="get" action="{{ url_for('admin_dashboard') }}">
-    <label>Search ID, name or email<input name="q" value="{{ filters.q }}" placeholder="e.g. 2 or shop@campus.local"></label>
+    <label>Search ID, name, email, roll or shop<input name="q" value="{{ filters.q }}" placeholder="e.g. CS24 or shop@campus.local"></label>
     <label>Role<select name="role">
       <option value="">All roles</option>
       <option value="student" {{ 'selected' if filters.role=='student' }}>STUDENT</option>
@@ -77,6 +86,7 @@
       <option value="active" {{ 'selected' if filters.status=='active' }}>Active</option>
       <option value="pending_approval" {{ 'selected' if filters.status=='pending_approval' }}>Pending approval</option>
       <option value="suspended" {{ 'selected' if filters.status=='suspended' }}>Suspended</option>
+      <option value="deleted" {{ 'selected' if filters.status=='deleted' }}>Deleted</option>
     </select></label>
     <div>
       <button type="submit">Filter</button>
@@ -86,13 +96,17 @@
 
   <div class="tablewrap">
     <table>
-      <thead><tr><th>ID</th><th>User</th><th>Role</th><th>Status</th><th>Audit / Reason</th><th>Controls</th></tr></thead>
+      <thead><tr><th>ID</th><th>User</th><th>Role &amp; Shop / Profile</th><th>Status</th><th>Audit / Reason</th><th>Controls</th></tr></thead>
       <tbody>
       {% for u in users_list %}
         <tr>
           <td>#{{ u.id }}</td>
           <td><strong>{{ u.name }}</strong><br><span class="muted">{{ u.email }}</span></td>
-          <td><span class="tag">{{ role_label(u.role) }}</span></td>
+          <td>
+            <span class="tag">{{ role_label(u.role) }}</span>
+            {% if u.role=='shop' and u.shop_name %}<br><span class="muted">Shop #{{ u.shop_id }} · {{ u.shop_name }} ({{ 'active' if u.shop_active else 'inactive' }})</span>
+            {% elif u.role=='student' and (u.roll_number or u.department) %}<br><span class="muted">{{ u.roll_number or '—' }} · {{ u.department or u.college }}</span>{% endif %}
+          </td>
           <td><span class="tag">{{ u.status }}</span></td>
           <td>
             {% if u.status=='suspended' and u.suspended_reason %}{{ u.suspended_reason }}
@@ -104,7 +118,7 @@
               {% if u.id==session.uid %}
                 <span class="muted">Current session</span>
               {% else %}
-                <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}">
+                <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}" data-confirm="Suspend account {{ u.email }}? Active sessions will be terminated immediately.">
                   <input type="hidden" name="csrf" value="{{ csrf }}">
                   <input type="hidden" name="action" value="suspend">
                   <input name="reason" maxlength="200" placeholder="Suspension reason (optional)">
@@ -116,11 +130,17 @@
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <button>Approve</button>
               </form>
-            {% else %}
+            {% elif u.status!='deleted' %}
               <form method="post" action="{{ url_for('admin_update_user_status', uid=u.id) }}">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="action" value="activate">
                 <button>Activate</button>
+              </form>
+            {% endif %}
+            {% if u.id!=session.uid and u.status!='deleted' %}
+              <form method="post" action="{{ url_for('admin_reset_user_password', uid=u.id) }}" data-confirm="Generate a new recovery password for {{ u.email }} and log out all active sessions?">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="secondary">Reset password</button>
               </form>
             {% endif %}
           </td>
@@ -147,7 +167,7 @@
           <td>{{ u.college or '—' }} / {{ u.department or '—' }} ({{ u.roll_number or '—' }})</td>
           <td>{{ u.deletion_reason }}<br><span class="muted">{{ u.deletion_requested_at }}</span></td>
           <td>
-            <form method="post" action="{{ url_for('admin_process_deletion_request', uid=u.id) }}">
+            <form method="post" action="{{ url_for('admin_process_deletion_request', uid=u.id) }}" data-confirm="Approve deletion and permanently anonymize profile #{{ u.id }} ({{ u.email }})? Financial & order records are retained.">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <input name="note" maxlength="200" placeholder="Decision note (optional)">
               <button name="decision" value="approve">Approve &amp; anonymize</button>
@@ -169,14 +189,14 @@
   {% if complaints %}
   <div class="tablewrap">
     <table>
-      <thead><tr><th>ID</th><th>Student</th><th>Order</th><th>Issue</th><th>Status</th><th>Update</th></tr></thead>
+      <thead><tr><th>ID</th><th>Student &amp; Shop</th><th>Order</th><th>Issue</th><th>Status</th><th>Update</th></tr></thead>
       <tbody>
       {% for c in complaints %}
         <tr>
-          <td>#{{ c.id }}</td>
-          <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}</span></td>
+          <td>#{{ c.id }}{% if c.escalated %}<br><span class="tag">ESCALATED</span>{% endif %}</td>
+          <td>{{ c.student_name }}<br><span class="muted">{{ c.student_email }}{% if c.shop_name %} · {{ c.shop_name }}{% endif %}</span></td>
           <td>{% if c.order_id %}#{{ c.order_id }}{% else %}General{% endif %}</td>
-          <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span></td>
+          <td><strong>{{ c.category }}: {{ c.subject }}</strong><br><span class="muted">{{ c.description }}</span>{% if c.escalation_note %}<br><span class="muted">Escalation note: {{ c.escalation_note }}</span>{% endif %}</td>
           <td><span class="tag">{{ c.status }}</span></td>
           <td>
             <form method="post" action="{{ url_for('update_complaint_status', cid=c.id) }}">
