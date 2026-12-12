@@ -10,6 +10,11 @@
       Check live counter rates and wait times across campus, pay by UPI or cash, and collect at the desk with a 6-digit code.
     </p>
 
+    <div class="hero-actions">
+      <a class="button" href="/register">Create student account</a>
+      <a class="button secondary" href="/register/shopkeeper">Register a print shop</a>
+    </div>
+
     <div class="print3d-card" data-print3d-stage="demo" data-mode="bw" data-paper="A4" data-sides="double" data-binding="none" data-copies="2" data-stack="medium" data-flipped="false">
       <div class="print3d-top">
         <span class="print3d-spec" data-print3d-spec>A4 · B&amp;W · Double-sided · Loose sheets · 2 copies</span>
@@ -96,21 +101,49 @@
   </form>
 </section>
 
-<section class="ledger-strip" aria-label="Core workflow notes">
-  <div class="ledger-item">
-    <p class="ledger-num">01 · PAGE MATH</p>
-    <h2>Select exact pages before paying</h2>
-    <p>Print all pages, the first N, or custom ranges. Double-sided saves physical sheets with upfront shop pricing.</p>
+<section aria-label="How CampusPrint works">
+  <div class="how-grid">
+    <div class="panel">
+      <p class="ledger-num">01 · UPLOAD PDFS</p>
+      <h2>Select exact pages before paying</h2>
+      <p class="muted">Upload multiple PDFs, choose all pages, first N pages, or custom ranges, and preview sheets in 3D.</p>
+    </div>
+    <div class="panel">
+      <p class="ledger-num">02 · COMPARE SHOPS</p>
+      <h2>Inspect open campus counters</h2>
+      <p class="muted">Compare compatible A4/A3/color printers by walking distance, server quote, and live queue ETA.</p>
+    </div>
+    <div class="panel">
+      <p class="ledger-num">03 · CHECKOUT</p>
+      <h2>Pay online via UPI or Cash</h2>
+      <p class="muted">Pay via Razorpay Checkout (UPI QR, cards, wallets) or reserve with Cash at Pickup where allowed.</p>
+    </div>
+    <div class="panel">
+      <p class="ledger-num">04 · COLLECT</p>
+      <h2>Verify with PIN or single-use QR</h2>
+      <p class="muted">Receive alerts when ready, present your 6-digit counter code or QR, and auto-purge PDFs afterward.</p>
+    </div>
   </div>
-  <div class="ledger-item">
-    <p class="ledger-num">02 · LIVE COUNTERS</p>
-    <h2>Compare open shops nearby</h2>
-    <p>Check printer availability, walking distance, paper sizes, and queue wait times before confirming an order.</p>
-  </div>
-  <div class="ledger-item">
-    <p class="ledger-num">03 · COUNTER PICKUP</p>
-    <h2>Private files, single-use pickup</h2>
-    <p>PDFs stay off public URLs, release at the desk via QR or 6-digit code, and purge automatically after collection.</p>
+
+  <div class="benefits-grid">
+    <article class="panel">
+      <p class="eyebrow">FOR STUDENTS</p>
+      <h2>Transparent pricing &amp; zero queue guesswork</h2>
+      <ul class="benefit-list">
+        <li>Authoritative integer-paise quotes synced across preview, checkout, and printable receipts.</li>
+        <li>One-click double-sided eco recommendations showing sheet and cost savings.</li>
+        <li>Searchable order history, one-click reorders, and status-tracked support tickets.</li>
+      </ul>
+    </article>
+    <article class="panel">
+      <p class="eyebrow">FOR PRINT SHOPS</p>
+      <h2>Multi-printer routing &amp; reconciled collections</h2>
+      <ul class="benefit-list">
+        <li>Route incoming jobs across compatible B&amp;W, color, A3, and duplex printers automatically.</li>
+        <li>Camera QR scanner + 6-digit PIN desk with cash tendered and change calculation.</li>
+        <li>Configurable rates, shop hours, downtime controls, analytics, and authorized CSV exports.</li>
+      </ul>
+    </article>
   </div>
 </section>
 

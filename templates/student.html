@@ -17,12 +17,12 @@
 </div>
 
 <nav class="flow-stepper" aria-label="Print ordering workflow">
-  <a class="flow-step" href="#drop-zone"><span class="flow-step-num">1</span><span>Upload PDF</span></a>
-  <a class="flow-step" href="#order-form"><span class="flow-step-num">2</span><span>Customize</span></a>
-  <a class="flow-step" href="#nearby-discovery"><span class="flow-step-num">3</span><span>Select printer</span></a>
-  <a class="flow-step" href="#quote"><span class="flow-step-num">4</span><span>Review price</span></a>
-  <a class="flow-step" href="#confirm-order"><span class="flow-step-num">5</span><span>Payment</span></a>
-  <a class="flow-step" href="#my-orders"><span class="flow-step-num">6</span><span>Track order</span></a>
+  <a class="flow-step is-active" data-flow-step="1" href="#drop-zone"><span class="flow-step-num">1</span><span>Upload PDFs</span></a>
+  <a class="flow-step" data-flow-step="2" href="#order-form"><span class="flow-step-num">2</span><span>Customize</span></a>
+  <a class="flow-step" data-flow-step="3" href="#nearby-discovery"><span class="flow-step-num">3</span><span>Select printer</span></a>
+  <a class="flow-step" data-flow-step="4" href="#quote"><span class="flow-step-num">4</span><span>Review price</span></a>
+  <a class="flow-step" data-flow-step="5" href="#confirm-order"><span class="flow-step-num">5</span><span>Payment</span></a>
+  <a class="flow-step" data-flow-step="6" href="#my-orders"><span class="flow-step-num">6</span><span>Track order</span></a>
 </nav>
 
 <section class="metrics" aria-label="Student portal overview">
@@ -73,36 +73,42 @@
 
   <p class="muted" id="nearby-location-status" aria-live="polite">Your location is optional and never stored. Use current location, search an address, click the map, or drag the blue pin to compare distances.</p>
 
-  <div id="nearby-leaflet-wrap" class="location-map">
-    <div class="split">
-      <span class="muted">Interactive map · Blue pin = temporary reference (draggable) · Green/Amber = registered shops</span>
-      <span class="muted">{{ map_cfg.attribution }}</span>
-    </div>
-    <div id="nearby-leaflet-map" class="leaflet-map-canvas" aria-label="Interactive nearby print shops and reference location map"></div>
-  </div>
-
-  <details id="manual-location-box" class="refund-box">
-    <summary>Manual coordinates &amp; offline grid fallback (optional)</summary>
-    <div class="filter-grid">
-      <label>Latitude<input id="manual-lat" type="number" step="0.000001" min="-90" max="90" placeholder="e.g. 19.076000"></label>
-      <label>Longitude<input id="manual-lng" type="number" step="0.000001" min="-180" max="180" placeholder="e.g. 72.877700"></label>
-      <div class="nav">
-        <button id="apply-manual-location" type="button" class="secondary">Apply coordinates</button>
+  <div class="nearby-split">
+    <div>
+      <div id="nearby-leaflet-wrap" class="location-map">
+        <div class="split">
+          <span class="muted">Interactive map · Blue pin = temporary reference (draggable) · Green/Amber = registered shops</span>
+          <span class="muted">{{ map_cfg.attribution }}</span>
+        </div>
+        <div id="nearby-leaflet-map" class="leaflet-map-canvas" aria-label="Interactive nearby print shops and reference location map"></div>
       </div>
-    </div>
-    <div class="location-map" id="nearby-map-wrap" hidden>
-      <p class="muted">Fallback coordinate grid — click anywhere to set a temporary search point.</p>
-      <svg id="nearby-map-svg" class="location-svg" viewBox="0 0 360 190" role="img" aria-label="Interactive temporary campus printer distance map"></svg>
-    </div>
-  </details>
 
-  <p id="nearby-status" class="muted" aria-live="polite"></p>
-  <div id="nearby-results" class="compare-grid" aria-live="polite"></div>
+      <details id="manual-location-box" class="refund-box">
+        <summary>Manual coordinates &amp; offline grid fallback (optional)</summary>
+        <div class="filter-grid">
+          <label>Latitude<input id="manual-lat" type="number" step="0.000001" min="-90" max="90" placeholder="e.g. 19.076000"></label>
+          <label>Longitude<input id="manual-lng" type="number" step="0.000001" min="-180" max="180" placeholder="e.g. 72.877700"></label>
+          <div class="nav">
+            <button id="apply-manual-location" type="button" class="secondary">Apply coordinates</button>
+          </div>
+        </div>
+        <div class="location-map" id="nearby-map-wrap" hidden>
+          <p class="muted">Fallback coordinate grid — click anywhere to set a temporary search point.</p>
+          <svg id="nearby-map-svg" class="location-svg" viewBox="0 0 360 190" role="img" aria-label="Interactive temporary campus printer distance map"></svg>
+        </div>
+      </details>
+    </div>
 
-  <details id="nearby-unavailable-wrap" class="refund-box" hidden>
-    <summary id="nearby-unavailable-summary">Unavailable or incompatible printers</summary>
-    <div id="nearby-unavailable" class="compare-unavailable-list"></div>
-  </details>
+    <div>
+      <p id="nearby-status" class="muted" aria-live="polite"></p>
+      <div id="nearby-results" class="compare-grid" aria-live="polite"></div>
+
+      <details id="nearby-unavailable-wrap" class="refund-box" hidden>
+        <summary id="nearby-unavailable-summary">Unavailable or incompatible printers</summary>
+        <div id="nearby-unavailable" class="compare-unavailable-list"></div>
+      </details>
+    </div>
+  </div>
 
   <section id="student-qr-scanner" class="qr-scanner-panel" data-qr-scanner="student" data-scan-url="{{ url_for('student_scan_qr') }}" data-csrf="{{ csrf }}" aria-label="Student camera QR scanner">
     <div class="split">
@@ -163,6 +169,7 @@
     </div>
 
     <label class="drop-zone" id="drop-zone" for="pdfs">
+      <svg class="nav-icon" style="width:24px;height:24px;margin:0 auto;color:var(--brand)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
       <strong>Drop PDF files here or browse</strong>
       <span>Up to {{ platform_cfg.max_upload_documents }} PDFs · {{ platform_cfg.max_upload_mb }} MB total · {{ platform_cfg.max_pdf_pages }} pages per PDF</span>
       <input id="pdfs" type="file" name="pdfs" accept="application/pdf,.pdf" multiple>
@@ -317,6 +324,17 @@
 
         <div class="order-progress">
           <p style="margin:0 0 6px">Order progress: <strong data-progress-label>{{ o.status }}</strong></p>
+          {% set tl_steps = ['Placed', 'Queued', 'Printing', 'Ready', 'Collected'] %}
+          {% set tl_idx = 0 if o.status in ('Awaiting payment', 'Awaiting acceptance') else (1 if o.status in ('Queued', 'Cancellation requested') else (2 if o.status == 'Printing' else (3 if o.status == 'Ready' else (4 if o.status == 'Collected' else -1)))) %}
+          <ol class="order-timeline" data-order-timeline aria-label="Order {{ o.id }} status stages">
+            {% for step_name in tl_steps %}
+              {% if tl_idx == -1 %}
+                <li class="timeline-step {{ 'is-terminal' if loop.first else '' }}" data-timeline-step="{{ loop.index0 }}"><span class="timeline-dot" aria-hidden="true"></span><span>{{ o.status if loop.first else step_name }}</span></li>
+              {% else %}
+                <li class="timeline-step {{ 'is-done' if loop.index0 < tl_idx else ('is-current' if loop.index0 == tl_idx else '') }}" data-timeline-step="{{ loop.index0 }}"><span class="timeline-dot" aria-hidden="true"></span><span>{{ step_name }}</span></li>
+              {% endif %}
+            {% endfor %}
+          </ol>
           <progress data-order-progress max="{{ states|length }}" value="{{ states.index(o.status)+1 if o.status in states else 0 }}" aria-label="Order {{ o.id }} progress"></progress>
         </div>
 

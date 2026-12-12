@@ -28,6 +28,29 @@
     maximumFractionDigits: 2,
   });
 
+  const formatFileSize = (bytes) => {
+    const size = Number(bytes || 0);
+    if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+    return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const syncFlowStepper = () => {
+    const steps = document.querySelectorAll('[data-flow-step]');
+    if (!steps.length) return;
+    const hasFiles = files.length > 0;
+    const hasPrinter = Boolean(printerInput && printerInput.value);
+    const activeNum = !hasFiles ? 1 : (!quoteValid ? (hasPrinter ? 4 : 2) : 5);
+    steps.forEach((el) => {
+      const n = Number(el.dataset.flowStep || 0);
+      const isDone = (n === 1 && hasFiles)
+        || (n === 2 && hasFiles)
+        || (n === 3 && hasFiles && hasPrinter)
+        || (n === 4 && quoteValid);
+      el.classList.toggle('is-done', isDone && n < activeNum);
+      el.classList.toggle('is-active', n === activeNum);
+    });
+  };
+
   const showError = (message) => {
     quoteError.textContent = message || '';
     quoteError.hidden = !message;
@@ -43,6 +66,8 @@
     quotePanel.append(heading, hint);
     delete quotePanel.dataset.stale;
     quotePanel.hidden = false;
+    quoteValid = true;
+    syncFlowStepper();
   };
 
   const updateSubmitLabel = () => {
@@ -174,6 +199,8 @@
         files[idx].knownPages = doc.pages;
         const firstInput = list.querySelector(`.document-card[data-doc-index="${idx}"] input[name="first_n_pages"]`);
         if (firstInput) firstInput.max = String(doc.pages);
+        const metaBadge = list.querySelector(`.document-card[data-doc-index="${idx}"] .doc-pages-badge`);
+        if (metaBadge) metaBadge.textContent = `${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'}`;
         const summaryEl = list.querySelector(`.document-card[data-doc-index="${idx}"] .doc-selection-summary`);
         if (summaryEl) {
           summaryEl.textContent = doc.selection_summary || `${doc.selected_pages} of ${doc.pages} pages selected`;
@@ -245,6 +272,8 @@
     }
     delete quotePanel.dataset.stale;
     quotePanel.hidden = false;
+    quoteValid = true;
+    syncFlowStepper();
   };
 
   const requestQuote = async () => {
@@ -318,9 +347,18 @@
       card.dataset.docIndex = String(index);
 
       const title = document.createElement('div');
-      title.className = 'split';
+      title.className = 'doc-header-row';
+      const metaGroup = document.createElement('div');
+      metaGroup.className = 'doc-file-meta';
       const name = document.createElement('strong');
-      name.textContent = `${item.file.name} · ${(item.file.size / (1024 * 1024)).toFixed(2)} MB`;
+      name.textContent = item.file.name;
+      const sizeBadge = document.createElement('span');
+      sizeBadge.className = 'tag';
+      sizeBadge.textContent = formatFileSize(item.file.size);
+      const pagesBadge = document.createElement('span');
+      pagesBadge.className = 'tag tag-brand doc-pages-badge';
+      pagesBadge.textContent = item.knownPages ? `${item.knownPages} ${item.knownPages === 1 ? 'page' : 'pages'}` : 'Counting pages…';
+      metaGroup.append(name, sizeBadge, pagesBadge);
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'secondary remove-document';
@@ -333,8 +371,9 @@
         renderFiles();
         showError('');
         scheduleQuote(100);
+        syncFlowStepper();
       });
-      title.append(name, remove);
+      title.append(metaGroup, remove);
 
       const summaryNote = document.createElement('p');
       summaryNote.className = 'doc-selection-summary';
@@ -553,4 +592,5 @@
   });
 
   updateSubmitLabel();
+  syncFlowStepper();
 })();

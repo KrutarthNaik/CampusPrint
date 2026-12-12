@@ -467,6 +467,25 @@
     const isInitialLoad = !hasComparedOnce;
     hasComparedOnce = true;
     statusEl.textContent = 'Comparing active shops, compatible printers, and queue workloads…';
+    if (!resultsEl.children.length) {
+      resultsEl.replaceChildren();
+      for (let i = 0; i < 2; i += 1) {
+        const sk = document.createElement('div');
+        sk.className = 'skeleton-card';
+        sk.setAttribute('aria-hidden', 'true');
+        const l1 = document.createElement('div');
+        l1.className = 'skeleton-line';
+        l1.style.width = '68%';
+        const l2 = document.createElement('div');
+        l2.className = 'skeleton-line';
+        l2.style.width = '45%';
+        const l3 = document.createElement('div');
+        l3.className = 'skeleton-line';
+        l3.style.width = '88%';
+        sk.append(l1, l2, l3);
+        resultsEl.append(sk);
+      }
+    }
     if (compareBtn) compareBtn.disabled = true;
 
     try {

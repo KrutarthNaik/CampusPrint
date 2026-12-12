@@ -41,6 +41,24 @@
         const progressLabel = card.querySelector('[data-progress-label]');
         if (progress && status) progress.value = ['Queued', 'Printing', 'Ready', 'Collected'].indexOf(status) + 1;
         if (progressLabel && status) progressLabel.textContent = status;
+        const timeline = card.querySelector('[data-order-timeline]');
+        if (timeline && status) {
+          const idx = (status === 'Awaiting payment' || status === 'Awaiting acceptance')
+            ? 0
+            : (status === 'Queued' || status === 'Cancellation requested'
+              ? 1
+              : (status === 'Printing' ? 2 : (status === 'Ready' ? 3 : (status === 'Collected' ? 4 : -1))));
+          timeline.querySelectorAll('[data-timeline-step]').forEach((stepEl, i) => {
+            stepEl.classList.remove('is-done', 'is-current', 'is-terminal');
+            if (idx === -1) {
+              if (i === 0) stepEl.classList.add('is-terminal');
+            } else if (i < idx) {
+              stepEl.classList.add('is-done');
+            } else if (i === idx) {
+              stepEl.classList.add('is-current');
+            }
+          });
+        }
         let line = card.querySelector('[data-queue-estimate]');
         if (!estimate) {
           if (line && status === 'Awaiting acceptance') line.textContent = 'Waiting for shopkeeper acceptance';
