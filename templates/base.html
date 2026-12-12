@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}">
   {% block head %}{% endblock %}
 </head>
-<body>
+<body class="{{ 'has-bottom-nav' if session.uid else '' }}">
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
   <header class="site-header">
@@ -49,28 +49,55 @@
         {% if session.uid %}
           {% set dash_ep = 'admin_dashboard' if session.role=='admin' else ('shop' if session.role=='shop' else 'student') %}
           <a class="nav-link {{ 'is-active' if request.endpoint == dash_ep }}" href="{{ url_for(dash_ep) }}">
-            {{ 'Admin dashboard' if session.role=='admin' else ('Shop dashboard' if session.role=='shop' else 'Print desk') }}
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+            <span>{{ 'Admin dashboard' if session.role=='admin' else ('Shop dashboard' if session.role=='shop' else 'Print desk') }}</span>
           </a>
 
           {% if session.role=='student' %}
-            <a class="nav-link {{ 'is-active' if request.endpoint in ('student_complaints', 'student_complaint_detail') }}" href="{{ url_for('student_complaints') }}">Complaints</a>
-            <a class="nav-link {{ 'is-active' if request.endpoint == 'student_account' }}" href="{{ url_for('student_account') }}">Account</a>
+            <a class="nav-link {{ 'is-active' if request.endpoint in ('student_complaints', 'student_complaint_detail') }}" href="{{ url_for('student_complaints') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+              <span>Complaints</span>
+            </a>
+            <a class="nav-link {{ 'is-active' if request.endpoint == 'student_account' }}" href="{{ url_for('student_account') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+              <span>Account</span>
+            </a>
             <a class="nav-link {{ 'is-active' if request.endpoint == 'notification_history' }}" href="{{ url_for('notification_history') }}" aria-label="Notifications">
-              🔔 Notifications <span id="notification-unread-count" class="tag" aria-live="polite">0</span>
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
+              <span>Notifications</span> <span id="notification-unread-count" class="tag" aria-live="polite">0</span>
             </a>
           {% elif session.role=='shop' %}
-            <a class="nav-link {{ 'is-active' if request.endpoint in ('pickup_page', 'pickup') }}" href="{{ url_for('pickup_page') }}">Pickup scanner</a>
-            <a class="nav-link {{ 'is-active' if request.endpoint == 'shop_qr_page' }}" href="{{ url_for('shop_qr_page') }}">Shop ID QR</a>
-            <a class="nav-link {{ 'is-active' if request.endpoint == 'shop_account' }}" href="{{ url_for('shop_account') }}">Shop &amp; account</a>
+            <a class="nav-link {{ 'is-active' if request.endpoint in ('pickup_page', 'pickup') }}" href="{{ url_for('pickup_page') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><rect x="7" y="7" width="10" height="10" rx="1"></rect></svg>
+              <span>Pickup scanner</span>
+            </a>
+            <a class="nav-link {{ 'is-active' if request.endpoint == 'shop_qr_page' }}" href="{{ url_for('shop_qr_page') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect><path d="M14 14h3v3h-3z"></path><path d="M20 14v3"></path><path d="M14 20h6"></path></svg>
+              <span>Shop ID QR</span>
+            </a>
+            <a class="nav-link {{ 'is-active' if request.endpoint == 'shop_account' }}" href="{{ url_for('shop_account') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+              <span>Shop &amp; account</span>
+            </a>
           {% elif session.role=='admin' %}
-            <a class="nav-link {{ 'is-active' if request.endpoint == 'admin_platform' }}" href="{{ url_for('admin_platform') }}">Platform &amp; ops</a>
-            <a class="nav-link {{ 'is-active' if request.endpoint == 'admin_account' }}" href="{{ url_for('admin_account') }}">Admin account</a>
+            <a class="nav-link {{ 'is-active' if request.endpoint == 'admin_platform' }}" href="{{ url_for('admin_platform') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
+              <span>Platform &amp; ops</span>
+            </a>
+            <a class="nav-link {{ 'is-active' if request.endpoint == 'admin_account' }}" href="{{ url_for('admin_account') }}">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+              <span>Admin account</span>
+            </a>
           {% endif %}
 
           <span class="user-chip">
             <span class="tag tag-brand">{{ role_label(session.role) }}</span>
             <span>{{ session.name }}</span>
           </span>
+          <button id="theme-toggle-btn" type="button" class="secondary btn-sm theme-toggle-btn" aria-label="Toggle color theme" aria-pressed="false" title="Switch light or dark theme">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg>
+            <span class="theme-toggle-label">Dark</span>
+          </button>
           <form class="inline-form" method="post" action="/logout">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <button class="secondary btn-sm" type="submit">Sign out</button>
@@ -79,6 +106,10 @@
           <a class="nav-link {{ 'is-active' if request.path in ('/', '/login') }}" href="/login">Sign in</a>
           <a class="nav-link {{ 'is-active' if request.path == '/register' }}" href="/register">Student signup</a>
           <a class="nav-link {{ 'is-active' if request.path == '/register/shopkeeper' }}" href="/register/shopkeeper">Shopkeeper signup</a>
+          <button id="theme-toggle-btn" type="button" class="secondary btn-sm theme-toggle-btn" aria-label="Toggle color theme" aria-pressed="false" title="Switch light or dark theme">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></svg>
+            <span class="theme-toggle-label">Dark</span>
+          </button>
         {% endif %}
       </nav>
     </div>
@@ -123,6 +154,76 @@
       </span>
     </div>
   </footer>
+
+  {% if session.uid %}
+  <nav class="mobile-bottom-nav no-print" aria-label="Mobile quick navigation">
+    {% if session.role=='student' %}
+      <a class="{{ 'is-active' if request.endpoint == 'student' }}" href="{{ url_for('student') }}#order-form">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+        <span>Desk</span>
+      </a>
+      <a href="{{ url_for('student') }}#nearby-discovery">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>
+        <span>Nearby</span>
+      </a>
+      <a href="{{ url_for('student') }}#my-orders">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+        <span>Orders</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint == 'notification_history' }}" href="{{ url_for('notification_history') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
+        <span>Alerts</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint == 'student_account' }}" href="{{ url_for('student_account') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+        <span>Account</span>
+      </a>
+    {% elif session.role=='shop' %}
+      <a class="{{ 'is-active' if request.endpoint == 'shop' }}" href="{{ url_for('shop') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+        <span>Queue</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint in ('pickup_page', 'pickup') }}" href="{{ url_for('pickup_page') }}#verify-qr-section">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><rect x="7" y="7" width="10" height="10" rx="1"></rect></svg>
+        <span>Scan QR</span>
+      </a>
+      <a href="{{ url_for('pickup_page') }}#verify-pin-section">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+        <span>PIN Desk</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint == 'shop_qr_page' }}" href="{{ url_for('shop_qr_page') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect><path d="M14 14h6v6h-6z"></path></svg>
+        <span>Shop QR</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint == 'shop_account' }}" href="{{ url_for('shop_account') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+        <span>Settings</span>
+      </a>
+    {% elif session.role=='admin' %}
+      <a class="{{ 'is-active' if request.endpoint == 'admin_dashboard' }}" href="{{ url_for('admin_dashboard') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+        <span>Users</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint == 'admin_platform' }}" href="{{ url_for('admin_platform') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
+        <span>Platform</span>
+      </a>
+      <a class="{{ 'is-active' if request.endpoint == 'admin_account' }}" href="{{ url_for('admin_account') }}">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+        <span>Security</span>
+      </a>
+    {% endif %}
+  </nav>
+  {% endif %}
+
+  <dialog id="cp-confirm-dialog" class="cp-dialog no-print" aria-labelledby="cp-confirm-title">
+    <h2 id="cp-confirm-title">Confirm action</h2>
+    <p id="cp-confirm-message"></p>
+    <div class="cp-dialog-actions">
+      <button id="cp-confirm-cancel" type="button" class="secondary btn-sm">Cancel</button>
+      <button id="cp-confirm-accept" type="button" class="btn-danger btn-sm">Confirm</button>
+    </div>
+  </dialog>
 
   <script src="{{ url_for('static',filename='confirm.js') }}" defer></script>
   <script src="{{ url_for('static',filename='pwa.js') }}" defer></script>

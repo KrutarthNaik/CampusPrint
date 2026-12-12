@@ -4481,11 +4481,11 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
 
     def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
-        # 1. Verify SW push + notificationclick handlers, version v10, & print3d.js allowlisted
+        # 1. Verify SW push + notificationclick handlers, version v11, & print3d.js allowlisted
         sw_resp = self.client.get("/sw.js")
         sw_js = sw_resp.data.decode("utf-8")
         sw_resp.close()
-        self.assertIn("campusprint-static-v10", sw_js)
+        self.assertIn("campusprint-static-v11", sw_js)
         self.assertIn("/static/print3d.js", sw_js)
         self.assertNotIn("/static/pickup.js", sw_js)
         self.assertIn("addEventListener('push'", sw_js)

@@ -1,5 +1,5 @@
 /* CampusPrint Service Worker — public static assets & offline fallback only. */
-const CACHE_VERSION = 'campusprint-static-v10';
+const CACHE_VERSION = 'campusprint-static-v11';
 
 const PRECACHE_ASSETS = [
   '/offline',
