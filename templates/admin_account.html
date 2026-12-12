@@ -12,6 +12,12 @@
   </div>
 </div>
 
+<nav class="auth-tabs" aria-label="Administrator sections">
+  <a href="{{ url_for('admin_dashboard') }}">Users &amp; Approvals</a>
+  <a href="{{ url_for('admin_platform') }}">Shops, Printers &amp; Governance</a>
+  <a class="is-active" href="{{ url_for('admin_account') }}">Admin Security</a>
+</nav>
+
 <section class="metrics" aria-label="Administrator status">
   <div class="panel">Administrator role<strong class="tag tag-brand">{{ role_label(user.role) }}</strong><span class="muted">Status: {{ user.status }} · Member since {{ user.created or '—' }}</span></div>
   <div class="panel">Active administrators<strong>{{ active_admins }} active</strong><span class="muted">Last active administrator cannot be suspended or deleted.</span></div>
@@ -49,7 +55,7 @@
   <h2>My recent administrative actions</h2>
   {% if my_audits %}
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>When</th><th>Action</th><th>Target</th><th>Details</th></tr></thead>
       <tbody>
       {% for log in my_audits %}

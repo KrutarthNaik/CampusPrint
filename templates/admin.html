@@ -14,6 +14,12 @@
   </div>
 </div>
 
+<nav class="auth-tabs" aria-label="Administrator sections">
+  <a class="is-active" href="{{ url_for('admin_dashboard') }}">Users &amp; Approvals</a>
+  <a href="{{ url_for('admin_platform') }}">Shops, Printers &amp; Governance</a>
+  <a href="{{ url_for('admin_account') }}">Admin Security</a>
+</nav>
+
 <section class="metrics" aria-label="Platform statistics">
   <div class="panel">Students &amp; shopkeepers<strong>{{ summary.students_count or 0 }} / {{ summary.active_shopkeepers_count or 0 }}</strong><span class="muted">{{ summary.active_students_count or 0 }} active students · {{ summary.pending_shops_count or 0 }} shop approvals pending</span></div>
   <div class="panel">Printing shops<strong>{{ shop_stats.active_shops or 0 }} / {{ shop_stats.registered_shops or 0 }}</strong><span class="muted">Active shops · Printers: {{ printer_stats.available if printer_stats is defined else 0 }} available / {{ printer_stats.active if printer_stats is defined else 0 }} active</span></div>
@@ -97,7 +103,7 @@
   </form>
 
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>ID</th><th>User</th><th>Role &amp; Shop / Profile</th><th>Status</th><th>Audit / Reason</th><th>Controls</th></tr></thead>
       <tbody>
       {% for u in users_list %}
@@ -191,7 +197,7 @@
   <h2>Student complaints overview</h2>
   {% if complaints %}
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>ID</th><th>Student &amp; Shop</th><th>Order</th><th>Issue</th><th>Status</th><th>Update</th></tr></thead>
       <tbody>
       {% for c in complaints %}
@@ -226,7 +232,7 @@
 <section class="panel section-gap">
   <h2>Recent account audit log</h2>
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>When</th><th>Action</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
       <tbody>
       {% for log in audit_logs %}

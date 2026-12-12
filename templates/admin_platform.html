@@ -15,6 +15,12 @@
   </div>
 </div>
 
+<nav class="auth-tabs" aria-label="Administrator sections">
+  <a href="{{ url_for('admin_dashboard') }}">Users &amp; Approvals</a>
+  <a class="is-active" href="{{ url_for('admin_platform') }}">Shops, Printers &amp; Governance</a>
+  <a href="{{ url_for('admin_account') }}">Admin Security</a>
+</nav>
+
 <section class="metrics" aria-label="Security &amp; revenue snapshot">
   <div class="panel">Platform revenue<strong>₹{{ money(platform_analytics.net_revenue_paise) }}</strong><span class="muted">Today: ₹{{ money(platform_analytics.daily_revenue_paise) }} · Month: ₹{{ money(platform_analytics.monthly_revenue_paise) }}</span></div>
   <div class="panel">Security activity (1h)<strong>{{ security_summary.login_fails_recent }} login fails</strong><span class="muted">{{ security_summary.password_fails_recent }} password fails · {{ security_summary.pickup_fails_recent }} pickup fails · {{ security_summary.gateway_anomalies }} gateway alerts</span></div>
@@ -74,7 +80,7 @@
 <section class="panel section-gap">
   <h2>Participating print shops</h2>
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>ID</th><th>Shop &amp; Location</th><th>Assigned Shopkeeper</th><th>Orders &amp; Net Revenue</th><th>Status &amp; Assignment</th></tr></thead>
       <tbody>
       {% for s in all_shops %}
@@ -110,7 +116,7 @@
   <h2>Registered printers &amp; availability monitor</h2>
   <p class="muted">Platform printers: {{ printer_stats.available if printer_stats is defined else 0 }} available · {{ printer_stats.busy if printer_stats is defined else 0 }} busy · {{ printer_stats.offline if printer_stats is defined else 0 }} offline · {{ printer_stats.maintenance if printer_stats is defined else 0 }} maintenance · {{ printer_stats.deactivated if printer_stats is defined else 0 }} deactivated.</p>
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>ID</th><th>Shop &amp; Printer</th><th>Capabilities &amp; Speed</th><th>Availability</th><th>Assigned Workload</th></tr></thead>
       <tbody>
       {% for p in all_printers %}
@@ -178,7 +184,7 @@
   </div>
   {% if platform_complaints %}
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>ID</th><th>Student &amp; Shop</th><th>Order</th><th>Issue</th><th>Status</th><th>Resolution</th></tr></thead>
       <tbody>
       {% for c in platform_complaints %}
@@ -237,7 +243,7 @@
     <div class="nav"><button type="submit">Filter</button><a class="button secondary" href="{{ url_for('admin_platform') }}">Reset</a></div>
   </form>
   <div class="tablewrap">
-    <table>
+    <table data-paginate-table="12">
       <thead><tr><th>Order</th><th>Shop &amp; Student</th><th>Totals &amp; Financials</th><th>Payment &amp; Status</th><th>Refund State</th></tr></thead>
       <tbody>
       {% for o in platform_orders %}
