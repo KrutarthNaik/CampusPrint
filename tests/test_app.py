@@ -4862,6 +4862,42 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertIn(b'data-print3d-stage="order"', stu.data)
         self.assertIn(b'data-print3d-spec', stu.data)
 
+    def test_saas_design_system_theme_timeline_and_dialog_shell(self):
+        # Verify Figma-aligned CSS tokens, theme support, bottom nav, dialog, and timeline styles
+        css_resp = self.client.get("/static/style.css")
+        self.assertEqual(css_resp.status_code, 200)
+        css_text = css_resp.data.decode("utf-8")
+        css_resp.close()
+        for token in ("--brand: #4f46e5;", 'html[data-theme="dark"]', ".mobile-bottom-nav", ".order-timeline", ".cp-dialog"):
+            self.assertIn(token, css_text)
+
+        confirm_resp = self.client.get("/static/confirm.js")
+        self.assertEqual(confirm_resp.status_code, 200)
+        confirm_js = confirm_resp.data.decode("utf-8")
+        confirm_resp.close()
+        self.assertIn("cp-confirm-dialog", confirm_js)
+        self.assertIn("pwd-toggle-btn", confirm_js)
+        self.assertIn("cp-theme", confirm_js)
+
+        # Public landing includes theme toggle & accessible confirm dialog without CSP violations
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        home_html = home.data.decode("utf-8")
+        self.assertIn('id="theme-toggle-btn"', home_html)
+        self.assertIn('id="cp-confirm-dialog"', home_html)
+        self.assertNotIn("onclick=", home_html.lower())
+
+        # Authenticated student receives bottom nav, 6-step workflow stepper, and visual order timeline
+        self.login("other@example.test", "other-password")
+        self.create_order(payment_method="Cash")
+        stu = self.client.get("/student")
+        self.assertEqual(stu.status_code, 200)
+        stu_html = stu.data.decode("utf-8")
+        self.assertIn('class="mobile-bottom-nav no-print"', stu_html)
+        self.assertIn('data-flow-step="6"', stu_html)
+        self.assertIn('data-order-timeline', stu_html)
+        self.assertNotIn("onclick=", stu_html.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
