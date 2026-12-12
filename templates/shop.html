@@ -32,13 +32,14 @@
 <div class="panel-subtle" style="margin-bottom:18px">
   <div class="split">
     <p id="shop-availability" style="margin:0"><strong>Shop availability:</strong> {{ availability.state }}{% if availability.until %} · until <time data-eta="{{ availability.until }}">{{ availability.until }}</time>{% endif %}</p>
-    <div class="nav">
-      <a class="nav-link" href="#orders-incoming">Incoming ({{ order_groups.incoming|length }})</a>
-      <a class="nav-link" href="#orders-queued">Queued ({{ order_groups.queued|length }})</a>
-      <a class="nav-link" href="#orders-printing">Printing ({{ order_groups.printing|length }})</a>
-      <a class="nav-link" href="#orders-ready">Ready ({{ order_groups.ready|length }})</a>
-      <a class="nav-link" href="#printers-panel">Printers ({{ printers_overview.counts.available }}/{{ printers_overview.counts.active }})</a>
-      <a class="nav-link" href="#shop-location">Shop location</a>
+    <div class="stage-pill-bar" role="navigation" aria-label="Order stage jump links">
+      <a class="stage-pill" href="#orders-incoming">Incoming <span class="tag tag-warn">{{ order_groups.incoming|length }}</span></a>
+      <a class="stage-pill" href="#orders-queued">Queued <span class="tag tag-brand">{{ order_groups.queued|length }}</span></a>
+      <a class="stage-pill" href="#orders-printing">Printing <span class="tag tag-info">{{ order_groups.printing|length }}</span></a>
+      <a class="stage-pill" href="#orders-ready">Ready <span class="tag tag-success">{{ order_groups.ready|length }}</span></a>
+      <a class="stage-pill" href="#orders-completed">Completed <span class="tag">{{ order_groups.completed|length }}</span></a>
+      <a class="stage-pill" href="#printers-panel">Printers <span class="tag">{{ printers_overview.counts.available }}/{{ printers_overview.counts.active }}</span></a>
+      <a class="stage-pill" href="#shop-location">Shop location</a>
     </div>
   </div>
 </div>
@@ -125,12 +126,12 @@
   </form>
   <p class="muted">Showing {{ filtered_orders|length }} of {{ orders|length }} orders.</p>
 
-  {% macro render_order_group(title, section_id, items, empty_message, badge_cls) %}
+  {% macro render_order_group(title, section_id, items, empty_message, badge_cls, paginate=False) %}
     <section id="{{ section_id }}" class="order-stage">
       <h3><span>{{ title }}</span> <span class="tag {{ badge_cls }}">{{ items|length }}</span></h3>
       {% if items %}
         <div class="tablewrap">
-          <table>
+          <table{% if paginate %} data-paginate-table="12"{% endif %}>
             <thead><tr><th>Order / student</th><th>Print details</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {% for o in items %}
@@ -237,9 +238,9 @@
   {{ render_order_group('Queued orders', 'orders-queued', order_groups.queued, 'No orders currently queued.', 'tag-info') }}
   {{ render_order_group('Printing orders', 'orders-printing', order_groups.printing, 'No orders currently printing.', 'tag-info') }}
   {{ render_order_group('Ready for pickup', 'orders-ready', order_groups.ready, 'No orders ready for pickup.', 'tag-success') }}
-  {{ render_order_group('Completed orders', 'orders-completed', order_groups.completed, 'No collected orders yet.', 'tag-success') }}
+  {{ render_order_group('Completed orders', 'orders-completed', order_groups.completed, 'No collected orders yet.', 'tag-success', True) }}
   {% if order_groups.closed or has_filters %}
-    {{ render_order_group('Cancelled & rejected orders', 'orders-closed', order_groups.closed, 'No cancelled or rejected orders.', 'tag-danger') }}
+    {{ render_order_group('Cancelled & rejected orders', 'orders-closed', order_groups.closed, 'No cancelled or rejected orders.', 'tag-danger', True) }}
   {% endif %}
 </section>
 

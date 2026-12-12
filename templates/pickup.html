@@ -12,7 +12,8 @@
   </div>
 </div>
 
-<section class="panel narrow" id="verify-qr-section" data-qr-scanner="shopkeeper" data-scan-url="{{ url_for('shop_scan_student_qr') }}" data-csrf="{{ csrf }}">
+<div class="layout">
+<section class="panel" id="verify-qr-section" data-qr-scanner="shopkeeper" data-scan-url="{{ url_for('shop_scan_student_qr') }}" data-csrf="{{ csrf }}">
   <div class="split">
     <div>
       <p class="eyebrow">ORDER COLLECTION · CAMERA QR SCANNER</p>
@@ -38,23 +39,11 @@
       <input type="file" accept="image/*" data-qr-file>
     </label>
   </div>
-  <p class="muted" data-qr-status aria-live="polite">Use the camera scanner above, upload a QR image, or use the 6-digit / manual token forms below.</p>
+  <p class="muted" data-qr-status aria-live="polite">Use the camera scanner above, upload a QR image, or use the 6-digit / manual token forms.</p>
   <div data-qr-result aria-live="polite" hidden></div>
 </section>
 
-{% if collection_qr_data %}
-<section class="panel narrow section-gap qr-card-shop" id="collection-qr-display">
-  <p class="eyebrow">SHOPKEEPER-AUTHORIZED COLLECTION QR · ORDER #{{ collection_qr_data.order.id }}</p>
-  <h2>Student confirmation QR ready</h2>
-  <p>Show this QR to <strong>{{ collection_qr_data.order.student_name }}</strong> ({{ collection_qr_data.order.student_email }}) to let them scan &amp; confirm collection on their own device.</p>
-  <div class="pickup-code">
-    <img src="{{ collection_qr_data.qr }}" alt="Authorized collection QR for order {{ collection_qr_data.order.id }}" width="220" height="220">
-    <p class="muted" style="margin-bottom:0">Single-use collection QR (authorized by shopkeeper · valid until <time data-eta="{{ collection_qr_data.expires }}">{{ collection_qr_data.expires }}</time>). Payment status: <strong>{{ collection_qr_data.order.payment_method }} · {{ collection_qr_data.order.payment }}</strong>.</p>
-  </div>
-</section>
-{% endif %}
-
-<section class="panel narrow section-gap" id="verify-pin-section">
+<section class="panel" id="verify-pin-section">
   <p class="eyebrow">NUMERIC VERIFICATION FALLBACK</p>
   <h2>Verify 6-digit pickup code</h2>
   <p class="muted">Enter the student's 6-digit pickup code from their ready order details or notification (valid {{ pin_ttl_minutes or 15 }} minutes, single use).</p>
@@ -104,6 +93,19 @@
   </section>
   {% endif %}
 </section>
+</div>
+
+{% if collection_qr_data %}
+<section class="panel narrow section-gap qr-card-shop" id="collection-qr-display">
+  <p class="eyebrow">SHOPKEEPER-AUTHORIZED COLLECTION QR · ORDER #{{ collection_qr_data.order.id }}</p>
+  <h2>Student confirmation QR ready</h2>
+  <p>Show this QR to <strong>{{ collection_qr_data.order.student_name }}</strong> ({{ collection_qr_data.order.student_email }}) to let them scan &amp; confirm collection on their own device.</p>
+  <div class="pickup-code">
+    <img src="{{ collection_qr_data.qr }}" alt="Authorized collection QR for order {{ collection_qr_data.order.id }}" width="220" height="220">
+    <p class="muted" style="margin-bottom:0">Single-use collection QR (authorized by shopkeeper · valid until <time data-eta="{{ collection_qr_data.expires }}">{{ collection_qr_data.expires }}</time>). Payment status: <strong>{{ collection_qr_data.order.payment_method }} · {{ collection_qr_data.order.payment }}</strong>.</p>
+  </div>
+</section>
+{% endif %}
 
 <section class="panel narrow section-gap" id="verify-qr-manual-section">
   <p class="eyebrow">MANUAL QR TOKEN FALLBACK</p>
