@@ -10,7 +10,7 @@
     <span class="tag {{ 'tag-info' if o.gateway_mode == 'test' else 'tag-success' }}">{{ o.payment }}{% if o.gateway_mode == 'test' %} · TEST MODE{% endif %}</span>
   </div>
 
-  {% if o.gateway_mode == 'test' %}<p class="notice"><strong>Test Mode transaction:</strong> Verified in Razorpay Test Mode. No real payment was charged.</p>{% endif %}
+  {% if o.gateway_mode == 'test' %}<p class="notice"><strong>Test Mode transaction:</strong> Razorpay sandbox. No real payment charged.</p>{% endif %}
   {% if pickup_confirmed %}<p class="notice" role="status">Pickup complete. Final payment receipt</p>{% endif %}
 
   <div class="panel-subtle" style="margin:14px 0">

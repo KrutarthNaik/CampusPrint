@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#087c66">
-  <meta name="description" content="CampusPrint — upload PDFs, compare nearby campus print shops, pay securely, and pick up with QR or 6-digit codes.">
+  <meta name="description" content="CampusPrint — drop a PDF, check campus shop prices and wait times, and pick up with a 6-digit code.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="CampusPrint">
-  <title>{% block title %}CampusPrint — Smart Campus Document Printing{% endblock %}</title>
+  <title>{% block title %}CampusPrint — Campus Print Counters{% endblock %}</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static',filename='icons/icon.svg') }}">
   <link rel="icon" type="image/png" sizes="192x192" href="{{ url_for('static',filename='icons/icon-192.png') }}">
@@ -24,7 +24,7 @@
     <div class="header-inner">
       <a href="/" class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="6 9 6 2 18 2 18 9"></polyline>
             <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
             <rect x="6" y="14" width="12" height="8"></rect>
@@ -77,7 +77,7 @@
           </form>
         {% else %}
           <a class="nav-link {{ 'is-active' if request.path in ('/', '/login') }}" href="/login">Sign in</a>
-          <a class="nav-link {{ 'is-active' if request.path == '/register' }}" href="/register">Student registration</a>
+          <a class="nav-link {{ 'is-active' if request.path == '/register' }}" href="/register">Student signup</a>
           <a class="nav-link {{ 'is-active' if request.path == '/register/shopkeeper' }}" href="/register/shopkeeper">Shopkeeper signup</a>
         {% endif %}
       </nav>
@@ -88,7 +88,7 @@
     <div id="pwa-connection-banner" class="pwa-banner pwa-conn-offline no-print" role="status" aria-live="polite" hidden></div>
 
     <div id="pwa-update-banner" class="pwa-banner pwa-update-banner no-print" role="status" aria-live="polite" hidden>
-      <span>A newer version of CampusPrint is ready.</span>
+      <span>A newer version is ready.</span>
       <div class="nav">
         <button id="pwa-update-apply" type="button" class="btn-sm">Update now</button>
         <button id="pwa-update-dismiss" type="button" class="secondary btn-sm">Later</button>
@@ -116,16 +116,17 @@
 
   <footer class="site-footer no-print">
     <div class="footer-inner">
-      <span><strong>CampusPrint</strong> · Print smarter, skip the queue.</span>
+      <span><strong>CampusPrint</strong> · Campus print counters</span>
       <span>
         {% if platform_cfg.support_email %}Support: {{ platform_cfg.support_email }} · {% endif %}
-        <a href="/offline">Offline mode</a>
+        <a href="/offline">Offline status</a>
       </span>
     </div>
   </footer>
 
   <script src="{{ url_for('static',filename='confirm.js') }}" defer></script>
   <script src="{{ url_for('static',filename='pwa.js') }}" defer></script>
+  <script src="{{ url_for('static',filename='print3d.js') }}" defer></script>
   {% if session.uid and session.role=='student' %}
     <script src="{{ url_for('static',filename='notifications.js') }}" defer></script>
   {% endif %}

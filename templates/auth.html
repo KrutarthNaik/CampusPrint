@@ -1,26 +1,67 @@
 {% extends 'base.html' %}
-{% block title %}{{ 'Request Shopkeeper Account' if shop_register else ('Create Student Account' if register else 'CampusPrint — Smart Campus Document Printing') }}{% endblock %}
+{% block title %}{{ 'Apply as a Print Shop' if shop_register else ('Create Student Account' if register else 'CampusPrint — Drop a PDF. Pick it up printed.') }}{% endblock %}
 {% block content %}
 {% if not register and not shop_register %}
 <section class="hero-grid" aria-label="CampusPrint introduction and sign in">
   <div class="hero-copy">
-    <p class="eyebrow">CAMPUS PRINT PLATFORM · INSTALLABLE PWA</p>
-    <h1>Print smarter on campus.<br>Skip the counter queue.</h1>
+    <p class="eyebrow">CAMPUS PRINT COUNTERS</p>
+    <h1>Drop a PDF.<br>Pick it up printed.</h1>
     <p class="hero-lead">
-      Upload PDFs from your phone or laptop, compare nearby registered print shops by price, distance, and live queue ETA, pay securely via Razorpay UPI or Cash at Pickup, and collect with single-use QR or six-digit verification codes.
+      Check live counter rates and wait times across campus, pay by UPI or cash, and collect at the desk with a 6-digit code.
     </p>
 
-    <div class="hero-actions">
-      <a class="button" href="/register">Create Student Account</a>
-      <a class="button secondary" href="/register/shopkeeper">Apply as Print Shop</a>
-      <button type="button" class="secondary" data-pwa-install-trigger>Install CampusPrint App</button>
+    <div class="print3d-card" data-print3d-stage="demo" data-mode="bw" data-paper="A4" data-sides="double" data-binding="none" data-copies="2" data-stack="medium" data-flipped="false">
+      <div class="print3d-top">
+        <span class="print3d-spec" data-print3d-spec>A4 · B&amp;W · Double-sided · Loose sheets · 2 copies</span>
+        <button type="button" class="pill-toggle" data-print3d-flip aria-pressed="false">Flip sheet</button>
+      </div>
+      <div class="print3d-scene" aria-hidden="true">
+        <div class="print3d-rig">
+          <div class="print3d-stack-layer print3d-stack-3"></div>
+          <div class="print3d-stack-layer print3d-stack-2"></div>
+          <div class="print3d-stack-layer print3d-stack-1"></div>
+          <div class="print3d-top-sheet">
+            <div class="print3d-face print3d-face-front">
+              <div class="print3d-doc-head">
+                <span class="print3d-doc-bar"></span>
+                <span class="print3d-size-tag" data-print3d-paper-label>A4 · 210×297</span>
+              </div>
+              <div class="print3d-lines"><span></span><span></span><span></span><span></span></div>
+              <div class="print3d-figure"></div>
+              <div class="print3d-lines"><span></span><span></span><span></span></div>
+              <div class="print3d-page-foot"><span>PAGE 01</span><span data-print3d-foot>2 COPIES</span></div>
+            </div>
+            <div class="print3d-face print3d-face-back">
+              <div class="print3d-back-content">
+                <div class="print3d-lines"><span></span><span></span><span></span><span></span><span></span></div>
+                <div class="print3d-figure"></div>
+                <div class="print3d-lines"><span></span><span></span></div>
+              </div>
+              <span class="print3d-back-label" data-print3d-back-label>BACK · PRINTED</span>
+            </div>
+          </div>
+          <div class="print3d-spiral"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="print3d-ticket-float">
+          <span>Counter code</span>
+          <strong>042819</strong>
+        </div>
+      </div>
+      <div class="print3d-controls">
+        <div class="print3d-pills" role="group" aria-label="Interactive print preview options">
+          <button type="button" class="pill-toggle" data-print3d-toggle="mode" aria-pressed="false">Color</button>
+          <button type="button" class="pill-toggle is-on" data-print3d-toggle="sides" aria-pressed="true">Double-sided</button>
+          <button type="button" class="pill-toggle" data-print3d-toggle="binding" aria-pressed="false">Spiral coil</button>
+          <button type="button" class="pill-toggle" data-print3d-toggle="paper" aria-pressed="false">A3 size</button>
+        </div>
+      </div>
     </div>
 
-    <div class="role-pills" aria-label="Role sign-in portals">
+    <div class="role-pills" aria-label="Role portals">
       <span class="muted">Role portals:</span>
-      <a class="tag {{ 'tag-brand' if selected_role == 'student' else '' }}" href="/login/student">Student Portal</a>
-      <a class="tag {{ 'tag-brand' if selected_role == 'shop' else '' }}" href="/login/shopkeeper">Shopkeeper Portal</a>
-      <a class="tag {{ 'tag-brand' if selected_role == 'admin' else '' }}" href="/login/admin">Admin Console</a>
+      <a class="tag {{ 'tag-brand' if selected_role == 'student' else '' }}" href="/login/student">Student</a>
+      <a class="tag {{ 'tag-brand' if selected_role == 'shop' else '' }}" href="/login/shopkeeper">Shopkeeper</a>
+      <a class="tag {{ 'tag-brand' if selected_role == 'admin' else '' }}" href="/login/admin">Admin</a>
     </div>
   </div>
 
@@ -30,8 +71,8 @@
       <a href="/register">Student signup</a>
       <a href="/register/shopkeeper">Shopkeeper signup</a>
     </div>
-    <h2>Welcome back</h2>
-    <p class="muted">Sign in to access your Student Print Desk, Shopkeeper Operations, or Administrator Console.</p>
+    <h2>Sign in</h2>
+    <p class="muted" style="margin-top:-6px">Access your print desk, shop queue, or admin console.</p>
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Account role
       <select name="role">
@@ -41,13 +82,13 @@
         <option value="admin" {{ 'selected' if selected_role=='admin' }}>Admin</option>
       </select>
     </label>
-    <label>Email address
+    <label>Email
       <input type="email" name="email" maxlength="254" autocomplete="email" required placeholder="you@campus.edu">
     </label>
     <label>Password
-      <input type="password" name="password" minlength="8" maxlength="128" autocomplete="current-password" required placeholder="Minimum 8 characters">
+      <input type="password" name="password" minlength="8" maxlength="128" autocomplete="current-password" required placeholder="At least 8 characters">
     </label>
-    <button type="submit" class="btn-block">Sign in to CampusPrint</button>
+    <button type="submit" class="btn-block">Sign in</button>
     <div class="split" style="margin-top:12px">
       <a href="/register">New student? Create account</a>
       <a href="/register/shopkeeper">Shopkeeper? Request approval</a>
@@ -55,130 +96,39 @@
   </form>
 </section>
 
-<section id="how-it-works" class="landing-section" aria-labelledby="how-heading">
-  <div class="section-heading">
-    <p class="eyebrow">HOW CAMPUSPRINT WORKS</p>
-    <h2 id="how-heading">Four straightforward steps from PDF to pickup</h2>
+<section class="ledger-strip" aria-label="Core workflow notes">
+  <div class="ledger-item">
+    <p class="ledger-num">01 · PAGE MATH</p>
+    <h2>Select exact pages before paying</h2>
+    <p>Print all pages, the first N, or custom ranges. Double-sided saves physical sheets with upfront shop pricing.</p>
   </div>
-  <div class="steps-grid">
-    <article class="panel">
-      <span class="tag tag-brand">Step 1</span>
-      <h3 style="margin-top:10px">Upload PDFs &amp; customize</h3>
-      <p class="muted">Upload one or more PDFs, preview pages right in your browser, pick All, First N, or custom page ranges, and choose color, duplex, size, and binding.</p>
-    </article>
-    <article class="panel">
-      <span class="tag tag-brand">Step 2</span>
-      <h3 style="margin-top:10px">Compare nearby printers</h3>
-      <p class="muted">Check compatible registered shops sorted by nearest, cheapest, fastest completion, or best overall match using live printer speeds and queue workloads.</p>
-    </article>
-    <article class="panel">
-      <span class="tag tag-brand">Step 3</span>
-      <h3 style="margin-top:10px">Pay via UPI or Cash</h3>
-      <p class="muted">Complete checkout securely with Razorpay UPI/cards/wallets where enabled or choose Cash at Pickup, backed by authoritative server-side pricing.</p>
-    </article>
-    <article class="panel">
-      <span class="tag tag-brand">Step 4</span>
-      <h3 style="margin-top:10px">Pick up with QR or PIN</h3>
-      <p class="muted">Receive in-app and optional browser push updates when ready, then verify at the counter with a single-use QR code or six-digit pickup code.</p>
-    </article>
+  <div class="ledger-item">
+    <p class="ledger-num">02 · LIVE COUNTERS</p>
+    <h2>Compare open shops nearby</h2>
+    <p>Check printer availability, walking distance, paper sizes, and queue wait times before confirming an order.</p>
   </div>
-</section>
-
-<section id="features" class="landing-section" aria-labelledby="features-heading">
-  <div class="section-heading">
-    <p class="eyebrow">PLATFORM CAPABILITIES</p>
-    <h2 id="features-heading">Built for reliability, transparency, and privacy</h2>
-  </div>
-  <div class="feature-grid">
-    <article class="panel">
-      <div class="card-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
-      </div>
-      <h3>Exact Itemized Pricing</h3>
-      <p class="muted">Transparent server-verified per-page, paper-size, and spiral-binding rates before checkout, while historical order receipts remain unchanged when rates update.</p>
-    </article>
-    <article class="panel">
-      <div class="card-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>
-      </div>
-      <h3>Synchronized Shop Discovery</h3>
-      <p class="muted">Search campus landmarks or use current location (never permanently stored) to measure Haversine distance, walking estimates, and earliest pickup time.</p>
-    </article>
-    <article class="panel">
-      <div class="card-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
-      </div>
-      <h3>Private Document Handling</h3>
-      <p class="muted">PDFs are validated, stored outside public static URLs with randomized filenames, restricted strictly to the student and assigned shop, and auto-cleaned by retention policy.</p>
-    </article>
-    <article class="panel">
-      <div class="card-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
-      </div>
-      <h3>Camera QR &amp; 6-Digit Pickup</h3>
-      <p class="muted">Distinct shop-ID, pickup, and payment QR handling plus a cryptographic 6-digit pickup code fallback with atomic single-use collection confirmation.</p>
-    </article>
-    <article class="panel">
-      <div class="card-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"></path><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"></path></svg>
-      </div>
-      <h3>Eco-Friendly Print Savings</h3>
-      <p class="muted">Automatic sheet-saving calculations and one-click double-sided suggestions track sheets saved per student and across every shop.</p>
-    </article>
-    <article class="panel">
-      <div class="card-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
-      </div>
-      <h3>Live Queue &amp; Alerts</h3>
-      <p class="muted">Real-time queue position, ETA updates, notification bell history, and optional Web Push alerts that protect sensitive codes on lock screens.</p>
-    </article>
-  </div>
-</section>
-
-<section class="landing-section" aria-labelledby="benefits-heading">
-  <div class="section-heading">
-    <p class="eyebrow">BUILT FOR CAMPUS ROLES</p>
-    <h2 id="benefits-heading">Dedicated portals for students and print shops</h2>
-  </div>
-  <div class="benefit-grid">
-    <div class="panel">
-      <span class="tag tag-success">For Students</span>
-      <h3 style="margin-top:10px">Order ahead from anywhere on campus</h3>
-      <ul class="benefit-list">
-        <li>Upload multiple PDFs with explicit page selection and live browser previews.</li>
-        <li>See upfront price breakdowns and double-sided sheet savings before paying.</li>
-        <li>Track live queue progress, save digital receipts, and reorder in one click.</li>
-        <li>Request eligible cancellations before printing or file support complaints.</li>
-      </ul>
-    </div>
-    <div class="panel">
-      <span class="tag tag-info">For Campus Print Shops</span>
-      <h3 style="margin-top:10px">Streamline queues, printers, and settlements</h3>
-      <ul class="benefit-list">
-        <li>Organize incoming, queued, printing, ready, and completed jobs in one view.</li>
-        <li>Manage multiple printers with B&amp;W/Color, A4/A3, duplex capabilities, and downtime.</li>
-        <li>Verify UPI payments, calculate cash change accurately, and prevent unpaid pickups.</li>
-        <li>Monitor daily/weekly/monthly revenue, peak hours, and export authorized CSV reports.</li>
-      </ul>
-    </div>
+  <div class="ledger-item">
+    <p class="ledger-num">03 · COUNTER PICKUP</p>
+    <h2>Private files, single-use pickup</h2>
+    <p>PDFs stay off public URLs, release at the desk via QR or 6-digit code, and purge automatically after collection.</p>
   </div>
 </section>
 
 {% else %}
 <section class="auth">
   <div>
-    <p class="eyebrow">THE CAMPUS PRINT HUB</p>
-    <h1>{{ 'Partner with CampusPrint.' if shop_register else 'Less waiting. More learning.' }}</h1>
+    <p class="eyebrow">CAMPUS PRINT COUNTERS</p>
+    <h1>{{ 'Register a campus print shop.' if shop_register else 'Open a student print desk.' }}</h1>
     <p class="hero-lead">
       {% if shop_register %}
-        Request a shopkeeper account to manage printing queues, multi-printer capacities, pricing, and QR pickups after administrator approval.
+        Manage queues, multi-printer capacities, pricing, and QR pickups once approved by an administrator.
       {% else %}
-        Create your student account to upload PDFs, compare nearby campus print shops, apply eco-saving options, and track pickups live.
+        Upload PDFs, compare open campus counters, and collect prints with QR or 6-digit codes.
       {% endif %}
     </p>
     <div class="panel-subtle">
-      <strong>Role separation &amp; security</strong>
-      <p class="muted" style="margin:6px 0 0">Public registration creates Student accounts. Shopkeeper accounts require Administrator review before activation.</p>
+      <strong>Access control</strong>
+      <p class="muted" style="margin:4px 0 0">Student signups activate right away. Shopkeeper accounts require admin review.</p>
     </div>
   </div>
 
@@ -195,16 +145,16 @@
     </label>
     {% if register %}
       <div class="settings-grid">
-        <label>College (optional)<input name="college" maxlength="120" placeholder="e.g. School of Engineering"></label>
-        <label>Department (optional)<input name="department" maxlength="120" placeholder="e.g. Computer Science"></label>
+        <label>College (optional)<input name="college" maxlength="120" placeholder="School of Engineering"></label>
+        <label>Department (optional)<input name="department" maxlength="120" placeholder="Computer Science"></label>
       </div>
-      <label>Roll number (optional)<input name="roll_number" maxlength="50" placeholder="e.g. CS24B018"></label>
+      <label>Roll number (optional)<input name="roll_number" maxlength="50" placeholder="CS24B018"></label>
     {% endif %}
-    <label>Email address
+    <label>Email
       <input type="email" name="email" maxlength="254" autocomplete="email" required placeholder="you@campus.edu">
     </label>
     <label>Password (8–128 characters)
-      <input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required placeholder="Use at least 8 characters">
+      <input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required placeholder="At least 8 characters">
     </label>
     <button type="submit" class="btn-block">{{ 'Submit shopkeeper request' if shop_register else 'Register' }}</button>
     <div class="split" style="margin-top:12px">

@@ -4,8 +4,8 @@
 <section class="panel narrow">
   <div class="split">
     <div>
-      <p class="eyebrow">READY ORDER PICKUP · ORDER #{{ o.id }}</p>
-      <h1 style="margin-bottom:6px">Order #{{ o.id }} pickup details</h1>
+      <p class="eyebrow">COUNTER PICKUP PASS · ORDER #{{ o.id }}</p>
+      <h1 style="margin-bottom:4px">Order #{{ o.id }} pickup details</h1>
     </div>
     <span class="tag {{ 'tag-success' if o.status in ('Ready','Collected') else 'tag-info' }}">{{ o.status }}</span>
   </div>
@@ -13,7 +13,7 @@
   <p>
     Payment: <strong>{{ o.payment_method }} · {{ o.payment }}</strong>
     {% if amount_due_paise > 0 %} · <span class="tag tag-warn">Amount due at counter: ₹{{ money(amount_due_paise) }}</span>
-    {% else %} · Total: <strong>₹{{ money(o.total_paise) }}</strong>{% endif %}
+    {% else %} · Total: <strong class="mono">₹{{ money(o.total_paise) }}</strong>{% endif %}
   </p>
 
   <div class="panel-subtle" style="margin:12px 0">
@@ -23,7 +23,7 @@
     {% if order_printer %}
       <p style="margin:4px 0"><strong>Assigned printer:</strong> {{ order_printer.name }}</p>
     {% endif %}
-    <h2 style="font-size:16px;margin:10px 0 6px">Documents &amp; print summary</h2>
+    <h2 style="font-size:15.5px;margin:10px 0 6px">Documents &amp; specs</h2>
     {% if documents %}
       <ul style="margin:4px 0;padding-left:18px">
         {% for doc in documents %}
@@ -37,28 +37,28 @@
     {% if o.instructions %}<p style="margin:6px 0 0"><strong>Print instructions:</strong> {{ o.instructions }}</p>{% endif %}
   </div>
 
-  <section class="pickup-code" aria-label="6-digit numerical pickup verification">
-    <h2>Six-digit pickup verification code</h2>
+  <section class="pickup-code ticket-pass" aria-label="6-digit numerical pickup verification">
+    <h2>Six-digit pickup code</h2>
     {% if o.status == 'Collected' %}
-      <p class="notice">This order was already collected{% if o.collected_at %} at {{ o.collected_at }}{% endif %}.</p>
+      <p class="notice">Already collected{% if o.collected_at %} at {{ o.collected_at }}{% endif %}.</p>
     {% elif o.status != 'Ready' %}
-      <p class="muted">Your 6-digit pickup code will be generated automatically once printing finishes and the shopkeeper marks this order Ready for Pickup.</p>
+      <p class="muted">Generated automatically once printing finishes.</p>
     {% elif pin_info and pin_info.code %}
       <p class="pin-display"><code id="detail-pin-{{ o.id }}">{{ pin_info.code }}</code></p>
       <div class="nav" style="justify-content:center">
         <button type="button" class="secondary copy-pin-btn" data-copy-target="detail-pin-{{ o.id }}" data-copy-status="detail-copy-status-{{ o.id }}">Copy 6-digit code</button>
       </div>
       <p id="detail-copy-status-{{ o.id }}" class="muted" aria-live="polite"></p>
-      <p class="muted">Show or read this 6-digit code to the shopkeeper at {{ order_shop.name if order_shop else 'the counter' }}. Valid until <time data-eta="{{ pin_info.expires_at }}">{{ pin_info.expires_at }}</time>{% if amount_due_paise > 0 %} · Pay ₹{{ money(amount_due_paise) }} cash at the counter before delivery confirmation{% endif %}.</p>
+      <p class="muted">Valid until <time data-eta="{{ pin_info.expires_at }}">{{ pin_info.expires_at }}</time>{% if amount_due_paise > 0 %} · Pay ₹{{ money(amount_due_paise) }} cash at {{ order_shop.name if order_shop else 'counter' }}{% endif %}.</p>
       {% if can_regenerate_pin %}
         <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <input type="hidden" name="next" value="detail">
-          <button class="secondary">Regenerate 6-digit code</button>
+          <button class="secondary btn-sm">Regenerate 6-digit code</button>
         </form>
       {% endif %}
     {% else %}
-      <p class="notice error-notice">Your previous 6-digit pickup code expired or has not been issued yet.</p>
+      <p class="notice error-notice">Previous 6-digit code expired or not issued yet.</p>
       {% if can_regenerate_pin %}
         <form method="post" action="{{ url_for('regenerate_pickup_pin', oid=o.id) }}">
           <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -67,11 +67,11 @@
         </form>
       {% endif %}
     {% endif %}
-    <p class="muted" style="margin-bottom:0"><strong>Pickup instructions:</strong> Present either this single-use 6-digit numerical code or your QR token at the counter. Collection confirms delivery permanently and invalidates all other credentials for this order.</p>
+    <p class="muted" style="margin-bottom:0"><strong>Pickup instructions:</strong> Single-use at the counter. Collection invalidates other credentials for this order.</p>
   </section>
 
   {% if can_generate_qr %}
-    <section class="pickup-code" aria-label="Single-use QR pickup">
+    <section class="pickup-code ticket-pass" aria-label="Single-use QR pickup">
       <h2>Single-use QR pickup</h2>
       {% if qr_data and qr_data.get('qr') %}
         <img alt="Single-use pickup QR code for order {{ o.id }}" width="220" height="220" src="{{ qr_data.qr }}">
@@ -84,7 +84,7 @@
       </form>
     </section>
   {% elif o.payment_method == 'Cash' and o.payment == 'Unpaid' and o.status == 'Ready' %}
-    <p class="muted">Single-use QR pickup becomes available once the shopkeeper records cash payment at the counter; you can already present your 6-digit code above for counter verification and cash settlement.</p>
+    <p class="muted">Pickup QR unlocks after counter cash settlement; present the 6-digit code above first.</p>
   {% endif %}
 
   <div class="nav">

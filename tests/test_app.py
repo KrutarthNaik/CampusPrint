@@ -4481,11 +4481,12 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
 
     def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
-        # 1. Verify SW push + notificationclick handlers, version v8, & removed dead pickup.js
+        # 1. Verify SW push + notificationclick handlers, version v10, & print3d.js allowlisted
         sw_resp = self.client.get("/sw.js")
         sw_js = sw_resp.data.decode("utf-8")
         sw_resp.close()
-        self.assertIn("campusprint-static-v8", sw_js)
+        self.assertIn("campusprint-static-v10", sw_js)
+        self.assertIn("/static/print3d.js", sw_js)
         self.assertNotIn("/static/pickup.js", sw_js)
         self.assertIn("addEventListener('push'", sw_js)
         self.assertIn("addEventListener('notificationclick'", sw_js)
@@ -4841,6 +4842,25 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.get("/admin/platform").status_code, 200)
         self.assertEqual(self.client.get(f"/shop/{cash1_oid}/pdf").status_code, 403)
         self.assertEqual(self.client.get(f"/orders/{cash1_oid}/receipt").status_code, 403)
+
+    def test_tactile_3d_print_preview_stage_and_sw_asset(self):
+        # Landing page includes interactive 3D physical sheet preview stage without inline script violations
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn(b'data-print3d-stage="demo"', home.data)
+        self.assertIn(b'data-print3d-flip', home.data)
+        self.assertIn(b"/static/print3d.js", home.data)
+        js_resp = self.client.get("/static/print3d.js")
+        self.assertEqual(js_resp.status_code, 200)
+        self.assertIn(b"data-print3d-stage", js_resp.data)
+        js_resp.close()
+
+        # Student print desk includes live order-synced 3D stage
+        self.login("other@example.test", "other-password")
+        stu = self.client.get("/student")
+        self.assertEqual(stu.status_code, 200)
+        self.assertIn(b'data-print3d-stage="order"', stu.data)
+        self.assertIn(b'data-print3d-spec', stu.data)
 
 
 if __name__ == "__main__":

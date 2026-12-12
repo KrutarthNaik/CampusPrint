@@ -42,7 +42,7 @@
   <div class="split nearby-header">
     <div>
       <h2>Compare nearby print shops &amp; printers</h2>
-      <p class="muted">Compare active shops and compatible printers by exact order cost, queue workload, availability, and estimated walking time.</p>
+      <p class="muted">Compare active shops by total order cost, queue wait, and walking time.</p>
     </div>
     <div class="nav nearby-controls">
       <button id="find-nearby-btn" type="button">Use My Current Location</button>
@@ -170,6 +170,41 @@
 
     <div id="document-list" class="document-list" aria-live="polite"></div>
 
+    <div class="print3d-card print3d-stage-sm" data-print3d-stage="order" data-mode="{{ prefill.mode if prefill and prefill.mode=='color' else 'bw' }}" data-paper="{{ prefill.paper_size if prefill and prefill.paper_size=='A3' else 'A4' }}" data-sides="{{ prefill.sidedness if prefill and prefill.sidedness=='double' else 'single' }}" data-binding="{{ prefill.binding if prefill and prefill.binding=='spiral' else 'none' }}" data-copies="{{ prefill.copies if prefill and prefill.copies else 1 }}" data-stack="1" data-flipped="false">
+      <div class="print3d-top">
+        <span class="print3d-spec" data-print3d-spec>A4 · B&amp;W · Single-sided · Loose sheets · 1 copy</span>
+        <button type="button" class="pill-toggle" data-print3d-flip aria-pressed="false">Flip sheet</button>
+      </div>
+      <div class="print3d-scene" aria-hidden="true">
+        <div class="print3d-rig">
+          <div class="print3d-stack-layer print3d-stack-3"></div>
+          <div class="print3d-stack-layer print3d-stack-2"></div>
+          <div class="print3d-stack-layer print3d-stack-1"></div>
+          <div class="print3d-top-sheet">
+            <div class="print3d-face print3d-face-front">
+              <div class="print3d-doc-head">
+                <span class="print3d-doc-bar"></span>
+                <span class="print3d-size-tag" data-print3d-paper-label>A4 · 210×297</span>
+              </div>
+              <div class="print3d-lines"><span></span><span></span><span></span><span></span></div>
+              <div class="print3d-figure"></div>
+              <div class="print3d-lines"><span></span><span></span><span></span></div>
+              <div class="print3d-page-foot"><span>PAGE 01</span><span data-print3d-foot>1 COPY</span></div>
+            </div>
+            <div class="print3d-face print3d-face-back">
+              <div class="print3d-back-content">
+                <div class="print3d-lines"><span></span><span></span><span></span><span></span><span></span></div>
+                <div class="print3d-figure"></div>
+                <div class="print3d-lines"><span></span><span></span></div>
+              </div>
+              <span class="print3d-back-label" data-print3d-back-label>BACK · BLANK</span>
+            </div>
+          </div>
+          <div class="print3d-spiral"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+      </div>
+    </div>
+
     <div class="settings-grid">
       <label>Copies<input type="number" name="copies" min="1" max="50" value="{{ prefill.copies if prefill and prefill.copies else 1 }}" required></label>
       <label>Print type
@@ -196,14 +231,13 @@
           <option value="spiral" {% if prefill and prefill.binding=='spiral' %}selected{% endif %}>Spiral · ₹{{ rate_label(pricing.spiral_binding_price_paise) }}/copy</option>
         </select>
       </label>
+      <label>Payment method
+        <select name="payment_method">
+          <option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gw_info.enabled %}Online · Razorpay{% if gw_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option>
+          <option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option>
+        </select>
+      </label>
     </div>
-
-    <label>Payment method
-      <select name="payment_method">
-        <option value="UPI" {% if not prefill or prefill.payment_method=='UPI' %}selected{% endif %}>{% if gw_info.enabled %}Online · Razorpay (UPI, QR, GPay, PhonePe, Paytm, Cards, Netbanking, Wallets){% if gw_info.is_test %} [Test Mode]{% endif %}{% else %}UPI · verify transaction manually{% endif %}</option>
-        <option value="Cash" {% if prefill and prefill.payment_method=='Cash' %}selected{% endif %}>Cash at Pickup</option>
-      </select>
-    </label>
 
     <label>Optional printing instructions
       <textarea name="instructions" maxlength="500" rows="3" placeholder="For example: staple documents separately">{{ prefill.instructions if prefill and prefill.instructions else '' }}</textarea>
