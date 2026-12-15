@@ -109,11 +109,15 @@ CampusPrint ships as an installable Progressive Web App (`/manifest.webmanifest`
   - Because headless test environments lack physical cameras, mobile OS Home Screen launchers, iOS Safari standalone shells, and live push-service endpoints, verify the following on physical Android (Chrome/Edge) and iOS (Safari 16.4+) devices over **HTTPS**: (1) install prompt / Add to Home Screen standalone launch, (2) rear/front camera permission prompt and autofocus QR decode, (3) GPS location permission prompt & denial fallback, and (4) lock-screen Web Push notification receipt & click navigation.
 
 ## Production Deployment, Storage, Cleanup & Backups
-- **Configuration:** Copy [`.env.example`](.env.example) to `.env` (never commit `.env` or real secrets). Set `CAMPUSPRINT_ENV=production`, `SECRET_KEY` (>= 32 chars), `SESSION_COOKIE_SECURE=1`, and `TRUST_PROXY_HEADERS=1` behind HTTPS.
-- **WSGI entrypoint:** Run `wsgi:application` (`gunicorn -c gunicorn.conf.py wsgi:application` on Linux, or `waitress-serve --host=127.0.0.1 --port=8000 wsgi:application` on Windows).
-- **Persistent storage & health check:** Set `CAMPUSPRINT_INSTANCE_DIR` to a persistent `0700` directory (`SQLITE_WAL=1` is automatic in production) and probe `GET /health` or `GET /healthz`.
-- **Scheduled PDF cleanup:** Run `.\.venv\Scripts\python.exe app.py cleanup-pdfs` (or `--dry-run`).
-- **Online SQLite backup & recovery:**
+- **Vercel + Neon PostgreSQL + Supabase Storage:** See **[DEPLOYMENT.md](DEPLOYMENT.md)** for full instructions covering:
+  - Vercel Python Fluid Compute (`api/index.py`, `vercel.json`, `pyproject.toml`) and CDN static build (`scripts/build_static.py`).
+  - Managed Neon PostgreSQL (`DATABASE_URL`, `app.py migrate-db`, `scripts/migrate_sqlite_to_postgres.py`).
+  - Private Supabase Storage (`STORAGE_PROVIDER=supabase`, browser direct upload presigning `/api/uploads/presign`, server validation `/api/uploads/validate`, short-lived signed downloads).
+  - Scheduled Vercel Cron PDF cleanup (`/api/cron/cleanup-pdfs`, `CRON_SECRET`), Razorpay Live webhooks, and admin bootstrap.
+  - Run pre-deploy validation with `.\.venv\Scripts\python.exe app.py check-config`.
+- **Self-hosted / Local Configuration:** Copy [`.env.example`](.env.example) to `.env` (never commit `.env` or real secrets). For single-server local/VM WSGI hosting, run `wsgi:application` (`gunicorn -c gunicorn.conf.py wsgi:application` on Linux, or `waitress-serve --host=127.0.0.1 --port=8000 wsgi:application` on Windows), set `CAMPUSPRINT_INSTANCE_DIR`, and probe `GET /health` or `GET /healthz`.
+- **Scheduled PDF cleanup (local):** Run `.\.venv\Scripts\python.exe app.py cleanup-pdfs` (or `--dry-run`).
+- **Online SQLite backup & recovery (local SQLite only):**
   ```powershell
   .\.venv\Scripts\python.exe app.py backup-db C:\backups\campus-backup.db
   ```

@@ -1,4 +1,4 @@
-import csv, hmac, importlib.util, io, json, math, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64, urllib.request, urllib.error
+import csv, hmac, importlib.util, io, json, logging, math, os, re, sqlite3, secrets, sys, uuid, time, hashlib, base64, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -6,6 +6,7 @@ from functools import wraps
 from urllib.parse import urlencode
 import click
 from flask import Flask, request, render_template, redirect, url_for, session, flash, abort, send_from_directory, g, has_app_context, has_request_context, make_response
+from werkzeug.middleware.proxy_fix import ProxyFix
 try:
     from dotenv import load_dotenv
 except ImportError:
@@ -27,13 +28,41 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from pypdf import PdfReader
 
+from db_backend import (
+    DB_INTEGRITY_ERRORS,
+    acquire_tx_lock,
+    active_database_backend,
+    connection_backend,
+    is_postgres_url,
+    open_db_connection,
+    resolve_database_url,
+)
+from migrations import run_migrations
+from storage_backend import (
+    LocalPDFStorage,
+    SupabasePDFStorage,
+    active_storage_provider,
+    get_storage_backend,
+    validate_object_key,
+)
+
 load_dotenv(Path(__file__).resolve().parent / '.env')
 
 app = Flask(__name__)
-IS_PRODUCTION = os.getenv('CAMPUSPRINT_ENV','').lower()=='production' or os.getenv('FLASK_ENV','').lower()=='production'
-_env_secret = os.getenv('SECRET_KEY','')
+IS_VERCEL = os.getenv('VERCEL', '').strip() == '1' or bool(os.getenv('VERCEL_ENV', '').strip())
+IS_PRODUCTION = (
+    os.getenv('CAMPUSPRINT_ENV', '').strip().lower() == 'production'
+    or os.getenv('FLASK_ENV', '').strip().lower() == 'production'
+    or os.getenv('VERCEL_ENV', '').strip().lower() == 'production'
+)
+_env_secret = os.getenv('SECRET_KEY', '').strip()
 if IS_PRODUCTION and len(_env_secret) < 32:
     raise RuntimeError('SECRET_KEY environment variable of at least 32 characters is required in production.')
+if IS_VERCEL or os.getenv('TRUST_PROXY_HEADERS', '0') == '1':
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+_logger = logging.getLogger('campusprint')
+if not _logger.handlers:
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 app.config.update(
     SECRET_KEY=_env_secret or secrets.token_hex(32),
     MAX_CONTENT_LENGTH=20*1024*1024,
@@ -58,8 +87,12 @@ BW_PAGE_PRICE_PAISE=200
 COLOR_PAGE_PRICE_PAISE=800
 A3_PRICE_MULTIPLIER=2
 SPIRAL_BINDING_PRICE_PAISE=3000
-ROOT=Path(os.getenv('CAMPUSPRINT_INSTANCE_DIR') or app.instance_path); ROOT.mkdir(mode=0o700,exist_ok=True)
-UPLOAD=ROOT/'uploads'; UPLOAD.mkdir(mode=0o700,exist_ok=True)
+_default_root = os.getenv('CAMPUSPRINT_INSTANCE_DIR') or ('/tmp/campusprint' if IS_VERCEL else app.instance_path)
+ROOT = Path(_default_root)
+UPLOAD = ROOT / 'uploads'
+if not IS_VERCEL:
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    UPLOAD.mkdir(mode=0o700, parents=True, exist_ok=True)
 UPI=os.getenv('SHOP_UPI_ID','')
 STATES=['Queued','Printing','Ready','Collected']
 COMPLAINT_CATEGORIES=('Print quality','Payment / refund','Queue / delay','Missing pages / binding','Pickup / QR issue','Other')
@@ -67,155 +100,57 @@ COMPLAINT_STATUSES=('Open','In review','Resolved','Closed')
 PRINTER_STATUSES=('available','busy','offline','maintenance')
 DUMMY_PASSWORD_HASH=generate_password_hash('campusprint-dummy-password-check')
 
+def log_event(event, **fields):
+    safe = {k: v for k, v in fields.items() if k not in ('password', 'secret', 'key', 'token', 'signature', 'pin')}
+    _logger.info('%s %s', event, json.dumps(safe, default=str))
+
+def storage():
+    provider = active_storage_provider(is_production=IS_PRODUCTION)
+    if provider == 'supabase':
+        return get_storage_backend(UPLOAD, is_production=IS_PRODUCTION)
+    return LocalPDFStorage(UPLOAD)
+
+def validate_production_config():
+    errors = []
+    warnings = []
+    if len((os.getenv('SECRET_KEY') or '').strip()) < 32:
+        errors.append('SECRET_KEY must be set to at least 32 characters.')
+    db_url = resolve_database_url()
+    if not db_url:
+        errors.append('DATABASE_URL (or POSTGRES_URL) must point to managed PostgreSQL (e.g., Neon).')
+    elif not is_postgres_url(db_url):
+        errors.append('DATABASE_URL must use a postgresql:// or postgres:// scheme in production.')
+    try:
+        prov = active_storage_provider(is_production=True)
+        if prov != 'supabase':
+            errors.append('STORAGE_PROVIDER must be supabase with private bucket credentials in production.')
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    cron_secret = (os.getenv('CRON_SECRET') or '').strip()
+    if len(cron_secret) < 24:
+        errors.append('CRON_SECRET must be set to at least 24 characters for scheduled cleanup endpoint.')
+    if not (os.getenv('RAZORPAY_KEY_ID') or '').strip() or not (os.getenv('RAZORPAY_KEY_SECRET') or '').strip():
+        warnings.append('RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET not set: online card/UPI checkout falls back to manual UPI verification.')
+    elif not (os.getenv('RAZORPAY_WEBHOOK_SECRET') or '').strip():
+        warnings.append('RAZORPAY_WEBHOOK_SECRET not set: automated webhook reconciliation endpoint will return 503.')
+    return {'ok': len(errors) == 0, 'is_production': IS_PRODUCTION, 'errors': errors, 'warnings': warnings}
+
 def db():
     if 'db' not in g:
-        g.db=sqlite3.connect(ROOT/'campus.db'); g.db.row_factory=sqlite3.Row
-        g.db.execute('PRAGMA foreign_keys=ON')
-        g.db.execute('PRAGMA busy_timeout=5000')
-        if IS_PRODUCTION or os.getenv('SQLITE_WAL')=='1':
-            g.db.execute('PRAGMA journal_mode=WAL')
+        g.db = open_db_connection(ROOT)
     return g.db
 
 @app.teardown_appcontext
 def close(_):
-    if 'db' in g: g.db.close()
+    if 'db' in g:
+        g.db.close()
+
+_SCHEMA_INITIALIZED=False
 
 def init():
-    db().executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'student',status TEXT NOT NULL DEFAULT 'active',created TEXT DEFAULT CURRENT_TIMESTAMP,approved_by INTEGER REFERENCES users(id),approved_at TEXT,suspended_reason TEXT NOT NULL DEFAULT '',college TEXT NOT NULL DEFAULT '',department TEXT NOT NULL DEFAULT '',roll_number TEXT NOT NULL DEFAULT '',deletion_status TEXT NOT NULL DEFAULT '',deletion_reason TEXT NOT NULL DEFAULT '',deletion_requested_at TEXT,deletion_decided_at TEXT,deletion_decision_note TEXT NOT NULL DEFAULT '');
-    CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,copies INTEGER NOT NULL,mode TEXT NOT NULL,binding TEXT NOT NULL,total INTEGER NOT NULL,payment TEXT NOT NULL DEFAULT 'Unpaid',reference TEXT UNIQUE,status TEXT NOT NULL DEFAULT 'Awaiting payment',created TEXT DEFAULT CURRENT_TIMESTAMP);''')
-    user_columns={row['name'] for row in db().execute('PRAGMA table_info(users)')}
-    for name, definition in [('status',"TEXT NOT NULL DEFAULT 'active'"), ('created',"TEXT NOT NULL DEFAULT ''"), ('approved_by','INTEGER REFERENCES users(id)'), ('approved_at','TEXT'), ('suspended_reason',"TEXT NOT NULL DEFAULT ''"), ('college',"TEXT NOT NULL DEFAULT ''"), ('department',"TEXT NOT NULL DEFAULT ''"), ('roll_number',"TEXT NOT NULL DEFAULT ''"), ('deletion_status',"TEXT NOT NULL DEFAULT ''"), ('deletion_reason',"TEXT NOT NULL DEFAULT ''"), ('deletion_requested_at','TEXT'), ('deletion_decided_at','TEXT'), ('deletion_decision_note',"TEXT NOT NULL DEFAULT ''"), ('password_changed_at','INTEGER NOT NULL DEFAULT 0')]:
-        if name not in user_columns: db().execute(f'ALTER TABLE users ADD COLUMN {name} {definition}')
-    db().execute("UPDATE users SET status='active' WHERE status IS NULL OR status=''")
-    db().execute("UPDATE users SET created=CURRENT_TIMESTAMP WHERE created IS NULL OR created=''")
-    columns={row['name'] for row in db().execute('PRAGMA table_info(orders)')}
-    for name, definition in [('paper_size', "TEXT NOT NULL DEFAULT 'A4'"), ('sidedness', "TEXT NOT NULL DEFAULT 'single'"), ('instructions', "TEXT NOT NULL DEFAULT ''"), ('selected_pages', 'INTEGER NOT NULL DEFAULT 0'), ('total_paise', 'INTEGER NOT NULL DEFAULT 0'), ('payment_method', "TEXT NOT NULL DEFAULT 'UPI'"), ('cash_accepted', 'INTEGER NOT NULL DEFAULT 0'), ('payment_verified_at', 'TEXT'), ('payment_amount_paise', 'INTEGER'), ('payment_verified_by', 'INTEGER REFERENCES users(id)'), ('cash_received_paise', 'INTEGER'), ('cash_change_paise', 'INTEGER')]:
-        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('pickup_token_hash','TEXT'), ('pickup_token_expires_at','INTEGER'), ('pickup_token_issued_at','INTEGER'), ('pickup_pin_hash','TEXT'), ('pickup_pin_sealed','TEXT'), ('pickup_pin_issued_at','INTEGER'), ('pickup_pin_expires_at','INTEGER'), ('collection_qr_hash','TEXT'), ('collection_qr_expires_at','INTEGER'), ('collection_qr_issued_by','INTEGER REFERENCES users(id)'), ('collected_at','TEXT'), ('collected_by','INTEGER REFERENCES users(id)')]:
-        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('page_charge_paise','INTEGER'), ('binding_charge_paise','INTEGER'), ('printing_started_at','TEXT'), ('ready_at','TEXT'), ('refund_paise','INTEGER NOT NULL DEFAULT 0'), ('refunded_at','TEXT'), ('refunded_by','INTEGER REFERENCES users(id)'), ('refund_reason','TEXT')]:
-        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('cancel_status',"TEXT NOT NULL DEFAULT ''"), ('cancel_reason',"TEXT NOT NULL DEFAULT ''"), ('cancel_requested_at','TEXT'), ('cancel_decided_at','TEXT'), ('cancel_decided_by','INTEGER REFERENCES users(id)'), ('cancel_decision_note',"TEXT NOT NULL DEFAULT ''"), ('reordered_from_id','INTEGER REFERENCES orders(id)'), ('files_deleted_at','TEXT')]:
-        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    for name, definition in [('gateway_provider',"TEXT NOT NULL DEFAULT ''"), ('gateway_order_id','TEXT'), ('gateway_payment_id','TEXT'), ('gateway_refund_id','TEXT'), ('gateway_status',"TEXT NOT NULL DEFAULT ''"), ('gateway_error',"TEXT NOT NULL DEFAULT ''"), ('gateway_mode',"TEXT NOT NULL DEFAULT ''"), ('gateway_method',"TEXT NOT NULL DEFAULT ''")]:
-        if name not in columns: db().execute(f'ALTER TABLE orders ADD COLUMN {name} {definition}')
-    if 'shop_id' not in columns:
-        db().execute('ALTER TABLE orders ADD COLUMN shop_id INTEGER REFERENCES shops(id)')
-    if 'printer_id' not in columns:
-        db().execute('ALTER TABLE orders ADD COLUMN printer_id INTEGER')
-    db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_token ON orders(pickup_token_hash) WHERE pickup_token_hash IS NOT NULL')
-    db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pickup_pin ON orders(pickup_pin_hash) WHERE pickup_pin_hash IS NOT NULL')
-    db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_collection_qr ON orders(collection_qr_hash) WHERE collection_qr_hash IS NOT NULL')
-    db().execute('UPDATE orders SET selected_pages=pages WHERE selected_pages=0')
-    db().execute('UPDATE orders SET total_paise=total*100 WHERE total_paise=0')
-    db().execute('''CREATE TABLE IF NOT EXISTS order_documents(
-        id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-        filename TEXT NOT NULL,stored TEXT NOT NULL,pages INTEGER NOT NULL,selected_pages INTEGER NOT NULL,
-        page_range TEXT NOT NULL DEFAULT '')''')
-    db().execute('CREATE TABLE IF NOT EXISTS app_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL)')
-    db().execute("INSERT OR IGNORE INTO app_settings(name,value) VALUES('pending_cash_order_limit','3')")
-    db().execute('''CREATE TABLE IF NOT EXISTS print_queue(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id),
-        priority INTEGER NOT NULL DEFAULT 0,available_at INTEGER NOT NULL DEFAULT 0,created TEXT DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('''CREATE TABLE IF NOT EXISTS queue_priority_audit(
-        id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),shopkeeper_id INTEGER NOT NULL REFERENCES users(id),
-        old_priority INTEGER NOT NULL,new_priority INTEGER NOT NULL,reason TEXT NOT NULL,created TEXT DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('''CREATE TABLE IF NOT EXISTS notifications(
-        id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,event_key TEXT NOT NULL,
-        title TEXT NOT NULL,message TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,read_at TEXT,
-        UNIQUE(user_id,event_key))''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id,id)')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(user_id,read_at)')
-    db().execute('''CREATE TABLE IF NOT EXISTS order_audit_logs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-        actor_id INTEGER REFERENCES users(id),actor_role TEXT NOT NULL,event_type TEXT NOT NULL,
-        old_status TEXT,new_status TEXT,old_payment TEXT,new_payment TEXT,amount_paise INTEGER,
-        details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_order_audit_order_id ON order_audit_logs(order_id,id)')
-    db().execute('''CREATE TABLE IF NOT EXISTS account_audit_logs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,actor_role TEXT NOT NULL,action TEXT NOT NULL,
-        details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_account_audit_created ON account_audit_logs(id DESC)')
-    db().execute('''CREATE TABLE IF NOT EXISTS complaints(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL,
-        category TEXT NOT NULL,subject TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Open',
-        resolution_note TEXT NOT NULL DEFAULT '',resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,resolved_at TEXT)''')
-    complaint_columns={row['name'] for row in db().execute('PRAGMA table_info(complaints)')}
-    if 'shop_id' not in complaint_columns:
-        db().execute('ALTER TABLE complaints ADD COLUMN shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL')
-    for name, definition in [('escalated','INTEGER NOT NULL DEFAULT 0'), ('escalation_note',"TEXT NOT NULL DEFAULT ''")]:
-        if name not in complaint_columns: db().execute(f'ALTER TABLE complaints ADD COLUMN {name} {definition}')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_user_id ON complaints(user_id,id DESC)')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status,id DESC)')
-    db().execute('''CREATE TABLE IF NOT EXISTS shops(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER UNIQUE REFERENCES users(id) ON DELETE SET NULL,
-        name TEXT NOT NULL,contact_phone TEXT NOT NULL DEFAULT '',contact_email TEXT NOT NULL DEFAULT '',
-        location TEXT NOT NULL DEFAULT '',upi_id TEXT NOT NULL DEFAULT '',is_active INTEGER NOT NULL DEFAULT 1,
-        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    shop_columns={row['name'] for row in db().execute('PRAGMA table_info(shops)')}
-    if 'is_active' not in shop_columns:
-        db().execute('ALTER TABLE shops ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1')
-    for name, definition in [('address',"TEXT NOT NULL DEFAULT ''"), ('latitude','REAL'), ('longitude','REAL'), ('qr_code_id','TEXT')]:
-        if name not in shop_columns:
-            db().execute(f'ALTER TABLE shops ADD COLUMN {name} {definition}')
-    db().execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_shops_qr_code_id ON shops(qr_code_id) WHERE qr_code_id IS NOT NULL')
-    db().execute('''CREATE TABLE IF NOT EXISTS printers(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,supports_bw INTEGER NOT NULL DEFAULT 1,supports_color INTEGER NOT NULL DEFAULT 1,
-        supports_a4 INTEGER NOT NULL DEFAULT 1,supports_a3 INTEGER NOT NULL DEFAULT 1,
-        supports_duplex INTEGER NOT NULL DEFAULT 1,bw_ppm INTEGER NOT NULL DEFAULT 30,color_ppm INTEGER NOT NULL DEFAULT 12,
-        status TEXT NOT NULL DEFAULT 'available',status_note TEXT NOT NULL DEFAULT '',
-        is_active INTEGER NOT NULL DEFAULT 1,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_printers_shop_id ON printers(shop_id,is_active,id)')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_orders_printer_id ON orders(printer_id,status)')
-    db().execute('''CREATE TABLE IF NOT EXISTS announcements(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,message TEXT NOT NULL,
-        audience TEXT NOT NULL DEFAULT 'all',is_active INTEGER NOT NULL DEFAULT 1,
-        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_announcements_active ON announcements(is_active,id DESC)')
-    db().execute('''CREATE TABLE IF NOT EXISTS shop_settings(
-        shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(shop_id,name))''')
-    db().execute('''CREATE TABLE IF NOT EXISTS shop_audit_logs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
-        actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,event_type TEXT NOT NULL,
-        details TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_shop_audit_shop_id ON shop_audit_logs(shop_id,id DESC)')
-    db().execute('''CREATE TABLE IF NOT EXISTS rate_limits(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,actor TEXT NOT NULL,ts INTEGER NOT NULL)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup ON rate_limits(scope,actor,ts)')
-    db().execute('''CREATE TABLE IF NOT EXISTS gateway_payments(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-        provider TEXT NOT NULL DEFAULT 'razorpay',gateway_order_id TEXT NOT NULL UNIQUE,
-        gateway_payment_id TEXT,amount_paise INTEGER NOT NULL,currency TEXT NOT NULL DEFAULT 'INR',
-        status TEXT NOT NULL DEFAULT 'created',error_message TEXT NOT NULL DEFAULT '',
-        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    gw_columns={row['name'] for row in db().execute('PRAGMA table_info(gateway_payments)')}
-    for name, definition in [('mode',"TEXT NOT NULL DEFAULT ''"), ('payment_method_detail',"TEXT NOT NULL DEFAULT ''")]:
-        if name not in gw_columns: db().execute(f'ALTER TABLE gateway_payments ADD COLUMN {name} {definition}')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_gateway_payments_order ON gateway_payments(order_id,id)')
-    db().execute('''CREATE TABLE IF NOT EXISTS gateway_webhook_events(
-        event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL,
-        order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
-        received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('''CREATE TABLE IF NOT EXISTS push_subscriptions(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        endpoint TEXT NOT NULL UNIQUE,
-        p256dh TEXT NOT NULL,
-        auth TEXT NOT NULL,
-        user_agent TEXT NOT NULL DEFAULT '',
-        is_active INTEGER NOT NULL DEFAULT 1,
-        last_error TEXT NOT NULL DEFAULT '',
-        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id,is_active)')
-    for name,value in [('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168'),('allow_student_registration','1'),('allow_shopkeeper_applications','1'),('max_upload_documents',str(MAX_DOCUMENTS)),('max_upload_mb','20'),('max_pdf_pages',str(MAX_PDF_PAGES)),('global_max_pdf_retention_hours','720'),('support_email','')]:
+    global _SCHEMA_INITIALIZED
+    run_migrations(db())
+    for name,value in [('pending_cash_order_limit','3'),('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168'),('allow_student_registration','1'),('allow_shopkeeper_applications','1'),('max_upload_documents',str(MAX_DOCUMENTS)),('max_upload_mb','20'),('max_pdf_pages',str(MAX_PDF_PAGES)),('global_max_pdf_retention_hours','720'),('support_email','')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
         SELECT id FROM orders WHERE status IN ('Queued','Printing')
@@ -243,13 +178,17 @@ def init():
         default_sid=int(default_shop_row['id'])
         db().execute('UPDATE orders SET shop_id=? WHERE shop_id IS NULL',(default_sid,))
         db().execute('UPDATE complaints SET shop_id=COALESCE((SELECT o.shop_id FROM orders o WHERE o.id=complaints.order_id),?) WHERE shop_id IS NULL',(default_sid,))
-    db().execute('CREATE INDEX IF NOT EXISTS idx_orders_shop_id ON orders(shop_id,id DESC)')
-    db().execute('CREATE INDEX IF NOT EXISTS idx_complaints_shop_id ON complaints(shop_id,id DESC)')
     for srow in db().execute('SELECT id, qr_code_id FROM shops ORDER BY id ASC').fetchall():
         ensure_default_printer(int(srow['id']))
         if not srow['qr_code_id']:
             db().execute('UPDATE shops SET qr_code_id=? WHERE id=? AND qr_code_id IS NULL',(secrets.token_urlsafe(12),int(srow['id'])))
     db().commit()
+    _SCHEMA_INITIALIZED=True
+
+def ensure_local_schema_once():
+    global _SCHEMA_INITIALIZED
+    if not _SCHEMA_INITIALIZED and not IS_PRODUCTION and active_database_backend()=='sqlite':
+        init()
 
 def normalize_role(raw):
     value=(raw or '').strip().lower()
@@ -403,7 +342,8 @@ def log_shop_audit(shop_id,event_type,details='',actor_id=None):
 
 @app.before_request
 def protect():
-    if request.endpoint=='razorpay_webhook': return
+    ensure_local_schema_once()
+    if request.endpoint in ('razorpay_webhook', 'cron_cleanup_pdfs'): return
     if request.method in ('POST','PUT','PATCH','DELETE') and (not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf',''))):
         g.csrf_failed = True
         abort(400, description='Your form session expired or changed in another tab. Refresh the page and submit again.')
@@ -428,7 +368,7 @@ def handle_bad_request(err):
     message=getattr(err,'description',None) or 'Invalid request. Check your form inputs and try again.'
     csrf_expired=bool(getattr(g,'csrf_failed',False))
     wants_json=(
-        request.path in ('/orders/quote','/orders/compare','/shop/pickup/scan-qr','/student/qr/scan','/api/locations/shops','/api/locations/search','/api/locations/reverse','/notifications/push/subscribe','/notifications/push/unsubscribe')
+        request.path in ('/orders/quote','/orders/compare','/api/uploads/presign','/api/uploads/validate','/shop/pickup/scan-qr','/student/qr/scan','/api/locations/shops','/api/locations/search','/api/locations/reverse','/notifications/push/subscribe','/notifications/push/unsubscribe')
         or request.path.endswith(('/gateway/order','/gateway/status'))
         or request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']
     )
@@ -441,13 +381,41 @@ def handle_bad_request(err):
     else: back_url=url_for('login')
     return render_template('bad_request.html',error_message=message,csrf_expired=csrf_expired,back_url=back_url),400
 
+@app.errorhandler(403)
+def handle_forbidden(_err):
+    if request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']:
+        return {'error':'Forbidden'},403
+    return render_template('bad_request.html',error_message='Access forbidden for your account role.',csrf_expired=False,back_url=url_for('login')),403
+
+@app.errorhandler(413)
+def handle_payload_too_large(_err):
+    msg='Upload exceeds server request size limit. Use direct upload or smaller PDFs.'
+    wants_json=(
+        request.path in ('/orders/quote','/orders/compare','/api/uploads/presign','/api/uploads/validate')
+        or request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']
+    )
+    if wants_json:
+        return {'error':msg},413
+    return render_template('bad_request.html',error_message=msg,csrf_expired=False,back_url=url_for('student')),413
+
+@app.errorhandler(500)
+def handle_internal_error(err):
+    log_event('unhandled_internal_error',path=request.path,error_type=type(err).__name__)
+    if request.accept_mimetypes['application/json'] > request.accept_mimetypes['text/html']:
+        return {'error':'An internal server error occurred.'},500
+    return render_template('bad_request.html',error_message='Something went wrong processing that request. Please try again.',csrf_expired=False,back_url='/'),500
+
 @app.after_request
 def security_headers(response):
     response.headers.setdefault('X-Content-Type-Options','nosniff')
     response.headers.setdefault('X-Frame-Options','SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy','strict-origin-when-cross-origin')
     response.headers.setdefault('Permissions-Policy','geolocation=(self), microphone=(), camera=(self)')
-    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
+    if IS_PRODUCTION and (request.is_secure or request.headers.get('X-Forwarded-Proto','')=='https'):
+        response.headers.setdefault('Strict-Transport-Security','max-age=31536000; includeSubDomains')
+    supa_origin=(os.getenv('SUPABASE_URL') or '').strip().rstrip('/')
+    connect_extra=f' {supa_origin}' if supa_origin.startswith('https://') else ''
+    response.headers.setdefault('Content-Security-Policy',f"default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.razorpay.com; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; media-src 'self' blob:; connect-src 'self'{connect_extra} https://api.razorpay.com https://checkout.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'")
     if session.get('uid'):
         response.headers.setdefault('Cache-Control','private, no-store')
     if has_app_context() and getattr(g,'_pending_pushes',None):
@@ -550,7 +518,7 @@ def register():
                 log_account_audit(cur.lastrowid,'student_registered',email,actor_id=cur.lastrowid,actor_role='student')
                 db().commit()
                 flash('Account created. Sign in.'); return redirect(url_for('login'))
-            except sqlite3.IntegrityError: flash('Email already registered.')
+            except DB_INTEGRITY_ERRORS: db().rollback(); flash('Email already registered.')
     return render_template('auth.html',register=True,shop_register=False,selected_role='student')
 
 @app.route('/register/shopkeeper',methods=['GET','POST'])
@@ -570,7 +538,7 @@ def register_shopkeeper():
                 db().commit()
                 flash('Shopkeeper account request submitted. An administrator must approve your account before you can sign in.')
                 return redirect(url_for('login'))
-            except sqlite3.IntegrityError: flash('Email already registered.')
+            except DB_INTEGRITY_ERRORS: db().rollback(); flash('Email already registered.')
     return render_template('auth.html',register=False,shop_register=True,selected_role='shop')
 
 @app.route('/register/admin',methods=['GET','POST'])
@@ -1505,11 +1473,38 @@ def pdf_has_active_actions(data,reader=None):
                 return True
     return False
 
+def validate_pdf_bytes(data,filename,limits):
+    max_bytes=limits['max_upload_mb']*1024*1024
+    max_pages=limits['max_pdf_pages']
+    if not data or len(data)>max_bytes:
+        raise ValueError(f"Each PDF must be smaller than {limits['max_upload_mb']} MB.")
+    if b'%PDF-' not in data[:1024]:
+        raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.')
+    if pdf_has_active_actions(data):
+        raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
+    try:
+        reader=PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            try:
+                decrypted=reader.decrypt('')
+            except Exception as exc:
+                raise ValueError('Encrypted PDFs are not supported.') from exc
+            if not decrypted:
+                raise ValueError('Encrypted PDFs are not supported.')
+        if pdf_has_active_actions(b'',reader):
+            raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
+        pages=len(reader.pages)
+    except Exception as exc:
+        if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges','PDF documents')): raise
+        raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.') from exc
+    if not 1<=pages<=max_pages:
+        raise ValueError(f'Each PDF must contain 1–{max_pages} pages.')
+    return pages
+
 def validate_documents(files,ranges,page_modes=None,first_n_values=None):
     limits=platform_settings()
     max_docs=limits['max_upload_documents']
     max_bytes=limits['max_upload_mb']*1024*1024
-    max_pages=limits['max_pdf_pages']
     files=[f for f in files if f and f.filename]
     if not files: raise ValueError('Choose at least one PDF document.')
     if len(files)>max_docs: raise ValueError(f'Choose no more than {max_docs} PDF documents per order.')
@@ -1524,33 +1519,53 @@ def validate_documents(files,ranges,page_modes=None,first_n_values=None):
         filename=secure_filename(original) or 'document.pdf'
         if not filename.lower().endswith('.pdf'): filename='document.pdf'
         data=f.read(max_bytes+1)
-        if not data or len(data)>max_bytes: raise ValueError(f"Each PDF must be smaller than {limits['max_upload_mb']} MB.")
+        pages=validate_pdf_bytes(data,filename,limits)
         total_bytes+=len(data)
         if total_bytes>max_bytes: raise ValueError(f"Combined PDF upload must be {limits['max_upload_mb']} MB or smaller.")
-        if b'%PDF-' not in data[:1024]: raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.')
-        if pdf_has_active_actions(data):
-            raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
-        try:
-            reader=PdfReader(io.BytesIO(data))
-            if reader.is_encrypted:
-                try:
-                    decrypted=reader.decrypt('')
-                except Exception as exc:
-                    raise ValueError('Encrypted PDFs are not supported.') from exc
-                if not decrypted:
-                    raise ValueError('Encrypted PDFs are not supported.')
-            if pdf_has_active_actions(b'',reader):
-                raise ValueError('PDF documents containing embedded scripts or launch actions are not permitted.')
-            pages=len(reader.pages)
-        except Exception as exc:
-            if isinstance(exc,ValueError) and str(exc).startswith(('Encrypted','Page ranges','PDF documents')): raise
-            raise ValueError('Could not read a PDF. Check that each file is a valid, unencrypted PDF.') from exc
-        if not 1<=pages<=max_pages: raise ValueError(f'Each PDF must contain 1–{max_pages} pages.')
         mode_raw=page_modes[index] if page_modes else ''
         first_n_raw=first_n_values[index] if first_n_values else ''
         custom_raw=ranges[index] if ranges else ''
         chosen,normalized,sel_mode,summary=resolve_page_selection(mode_raw,first_n_raw,custom_raw,pages)
         documents.append({'filename':filename,'data':data,'pages':pages,'selected_pages':chosen,'page_range':normalized,'selection_mode':sel_mode,'selection_summary':summary})
+    return documents
+
+def load_staged_documents(upload_ids,ranges,page_modes=None,first_n_values=None,user_id=None):
+    uid=int(user_id if user_id is not None else session['uid'])
+    limits=platform_settings()
+    max_docs=limits['max_upload_documents']
+    max_bytes=limits['max_upload_mb']*1024*1024
+    cleaned_ids=[str(item or '').strip() for item in (upload_ids or []) if str(item or '').strip()]
+    if not cleaned_ids: raise ValueError('Choose at least one PDF document.')
+    if len(cleaned_ids)>max_docs: raise ValueError(f'Choose no more than {max_docs} PDF documents per order.')
+    if len(set(cleaned_ids))!=len(cleaned_ids): raise ValueError('Duplicate staged document references are not allowed.')
+    if ranges and len(ranges)!=len(cleaned_ids): raise ValueError('A page range is required for each document.')
+    if page_modes and len(page_modes)!=len(cleaned_ids): raise ValueError('A page selection mode is required for each document.')
+    if first_n_values and len(first_n_values)!=len(cleaned_ids): raise ValueError('A page count is required for each document.')
+    placeholders=','.join('?' for _ in cleaned_ids)
+    rows=db().execute(f'SELECT * FROM staged_uploads WHERE user_id=? AND id IN ({placeholders})',[uid,*cleaned_ids]).fetchall()
+    by_id={row['id']:row for row in rows}
+    if len(by_id)!=len(cleaned_ids):
+        raise ValueError('One or more uploaded PDFs expired or belong to another account. Re-upload and try again.')
+    now_ts=int(time.time())
+    total_bytes=0
+    documents=[]
+    for index,up_id in enumerate(cleaned_ids):
+        row=by_id[up_id]
+        if row['status']!='validated' or int(row['expires_at'] or 0)<=now_ts or int(row['pages'] or 0)<1:
+            raise ValueError('One or more uploaded PDFs are unvalidated or expired. Re-upload and try again.')
+        if not validate_object_key(row['object_key']):
+            raise ValueError('Invalid staged PDF reference.')
+        size_b=int(row['size_bytes'] or 0)
+        if size_b<=0 or size_b>max_bytes:
+            raise ValueError(f"Each PDF must be smaller than {limits['max_upload_mb']} MB.")
+        total_bytes+=size_b
+        if total_bytes>max_bytes:
+            raise ValueError(f"Combined PDF upload must be {limits['max_upload_mb']} MB or smaller.")
+        mode_raw=page_modes[index] if page_modes else ''
+        first_n_raw=first_n_values[index] if first_n_values else ''
+        custom_raw=ranges[index] if ranges else ''
+        chosen,normalized,sel_mode,summary=resolve_page_selection(mode_raw,first_n_raw,custom_raw,int(row['pages']))
+        documents.append({'filename':row['filename'],'stored':row['object_key'],'staged_id':up_id,'pages':int(row['pages']),'selected_pages':chosen,'page_range':normalized,'selection_mode':sel_mode,'selection_summary':summary})
     return documents
 
 def quote_order(form,files,ranges,shop_id=None,page_modes=None,first_n_values=None):
@@ -1559,7 +1574,13 @@ def quote_order(form,files,ranges,shop_id=None,page_modes=None,first_n_values=No
         page_modes=form.getlist('page_modes')
     if first_n_values is None and hasattr(form,'getlist'):
         first_n_values=form.getlist('first_n_pages')
-    documents=validate_documents(files,ranges,page_modes=page_modes,first_n_values=first_n_values)
+    staged_ids=form.getlist('staged_upload_ids') if hasattr(form,'getlist') else []
+    staged_ids=[s.strip() for s in staged_ids if s and s.strip()]
+    valid_files=[f for f in (files or []) if f and f.filename]
+    if staged_ids and not valid_files:
+        documents=load_staged_documents(staged_ids,ranges,page_modes=page_modes,first_n_values=first_n_values)
+    else:
+        documents=validate_documents(files,ranges,page_modes=page_modes,first_n_values=first_n_values)
     selected=sum(doc['selected_pages'] for doc in documents)
     paper=paper_requirements(documents,options['copies'])
     page_charge,binding_charge=price_breakdown(selected,options['copies'],options['mode'],options['binding'],options['paper_size'],sidedness=options['sidedness'],sheets_saved=paper['sheets_saved'],shop_id=shop_id)
@@ -1588,10 +1609,10 @@ def filter_student_orders(user_id,args):
     if q_raw:
         like=f'%{q_raw.lower()}%'
         if q_raw.lstrip('#').isdigit():
-            clauses.append('(orders.id=? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ? OR LOWER(COALESCE(orders.instructions,"")) LIKE ? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND LOWER(d.filename) LIKE ?))')
+            clauses.append("(orders.id=? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,'')) LIKE ? OR LOWER(COALESCE(orders.instructions,'')) LIKE ? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND LOWER(d.filename) LIKE ?))")
             params.extend([int(q_raw.lstrip('#')),like,like,like,like])
         else:
-            clauses.append('(LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ? OR LOWER(COALESCE(orders.instructions,"")) LIKE ? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND LOWER(d.filename) LIKE ?))')
+            clauses.append("(LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,'')) LIKE ? OR LOWER(COALESCE(orders.instructions,'')) LIKE ? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND LOWER(d.filename) LIKE ?))")
             params.extend([like,like,like,like])
     if status_raw:
         if status_raw=='Cancellation requested':
@@ -1642,7 +1663,8 @@ def render_student(pickup_data=None,form_prefill=None,order_error=None):
     printer_names={int(p['id']):p['name'] for p in db().execute('SELECT id,name FROM printers').fetchall()}
     pin_data={int(o['id']):student_pin_view(o) for o in orders if o['status']=='Ready'}
     submission_token=secrets.token_hex(16)
-    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},pin_data=pin_data,shops=shops,selected_shop=selected_shop,shop_names=shop_names,shop_map=shop_map,printer_names=printer_names,pricing=pricing_config(selected_sid))
+    direct_upload_enabled=bool(getattr(storage(),'supports_direct_upload',False))
+    return render_template('student.html',orders=orders,all_orders_count=len(all_orders),active_orders_count=active_orders_count,open_complaints_count=open_complaints_count,student_profile=student_profile,order_documents=all_documents,filters=filters,has_filters=has_filters,reorder_prefill=reorder_prefill,form_prefill=form_prefill,order_error=order_error,submission_token=submission_token,direct_upload_enabled=direct_upload_enabled,paper_saved=completed_paper_savings(all_orders,all_documents),availability=availability,queue_estimates=estimates,statuses=statuses,pickup_data=pickup_data or {},pin_data=pin_data,shops=shops,selected_shop=selected_shop,shop_names=shop_names,shop_map=shop_map,printer_names=printer_names,pricing=pricing_config(selected_sid))
 
 def student_account_context(uid):
     user=db().execute('SELECT id,name,email,role,status,created,college,department,roll_number,deletion_status,deletion_reason,deletion_requested_at,deletion_decided_at,deletion_decision_note FROM users WHERE id=?',(uid,)).fetchone()
@@ -1677,7 +1699,7 @@ def student_update_profile():
         session['name']=name
         flash('Student profile updated.')
         return redirect(url_for('student_account'))
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         db().rollback()
         flash('Email is already registered to another account.')
         return render_template('student_account.html',**student_account_context(session['uid'])),409
@@ -2317,6 +2339,73 @@ def api_location_reverse():
     except GeocodingError as exc:
         return {'error':str(exc),'geocoder_unavailable':True},503
 
+@app.post('/api/uploads/presign')
+@auth('student')
+def presign_upload():
+    limited=enforce_upload_rate_limit()
+    if limited: return limited
+    limits=platform_settings()
+    max_bytes=limits['max_upload_mb']*1024*1024
+    raw_name=(request.form.get('filename') or '').strip()
+    original=Path(raw_name).name
+    if not original.lower().endswith('.pdf'):
+        return {'error':'Every document must be a PDF file.'},400
+    filename=secure_filename(original) or 'document.pdf'
+    if not filename.lower().endswith('.pdf'): filename='document.pdf'
+    try:
+        size_bytes=int((request.form.get('size_bytes') or '0').strip())
+    except (TypeError,ValueError):
+        return {'error':'Invalid PDF file size.'},400
+    if size_bytes<=0 or size_bytes>max_bytes:
+        return {'error':f"Each PDF must be smaller than {limits['max_upload_mb']} MB."},400
+    store=storage()
+    if not getattr(store,'supports_direct_upload',False):
+        return {'mode':'multipart'},200
+    upload_id=uuid.uuid4().hex
+    object_key=f"orders/{session['uid']}/{upload_id}.pdf"
+    expires_at=int(time.time())+1800
+    signed_url=store.create_signed_upload_url(object_key,expires_in=120)
+    db().execute(
+        "INSERT INTO staged_uploads(id,user_id,object_key,filename,size_bytes,pages,status,expires_at) VALUES(?,?,?,?,?,0,'pending',?)",
+        (upload_id,session['uid'],object_key,filename,size_bytes,expires_at),
+    )
+    db().commit()
+    return {'mode':'direct','upload_id':upload_id,'signed_url':signed_url,'method':'PUT','content_type':'application/pdf','expires_at':expires_at},200
+
+@app.post('/api/uploads/validate')
+@auth('student')
+def validate_staged_upload():
+    upload_id=(request.form.get('upload_id') or '').strip()
+    if not upload_id:
+        return {'error':'Upload reference is required.'},400
+    row=db().execute('SELECT * FROM staged_uploads WHERE id=? AND user_id=?',(upload_id,session['uid'])).fetchone()
+    if not row:
+        return {'error':'Staged upload not found.'},404
+    now_ts=int(time.time())
+    if int(row['expires_at'] or 0)<=now_ts:
+        try: storage().delete(row['object_key'])
+        except Exception: pass
+        db().execute('DELETE FROM staged_uploads WHERE id=?',(upload_id,))
+        db().commit()
+        return {'error':'Upload session expired. Re-upload your PDF.'},400
+    limits=platform_settings()
+    max_bytes=limits['max_upload_mb']*1024*1024
+    store=storage()
+    try:
+        data=store.get_bytes(row['object_key'],max_bytes)
+        if not data:
+            raise ValueError('Uploaded PDF was not found in private storage. Try uploading again.')
+        pages=validate_pdf_bytes(data,row['filename'],limits)
+    except ValueError as exc:
+        try: store.delete(row['object_key'])
+        except Exception: pass
+        db().execute('DELETE FROM staged_uploads WHERE id=?',(upload_id,))
+        db().commit()
+        return {'error':str(exc)},400
+    db().execute("UPDATE staged_uploads SET status='validated',pages=?,size_bytes=? WHERE id=? AND user_id=?",(pages,len(data),upload_id,session['uid']))
+    db().commit()
+    return {'upload_id':upload_id,'filename':row['filename'],'pages':pages,'size_bytes':len(data),'status':'validated'},200
+
 @app.post('/orders/compare')
 @auth('student')
 def compare_orders():
@@ -2328,9 +2417,12 @@ def compare_orders():
         options=order_options(request.form)
         student_lat,student_lng=parse_coordinates(request.form.get('student_lat',''),request.form.get('student_lng',''))
         files=[f for f in (request.files.getlist('pdfs') or request.files.getlist('pdf')) if f and f.filename]
+        staged_ids=[s.strip() for s in request.form.getlist('staged_upload_ids') if s and s.strip()]
         uses_sample_pages=False
         if files:
             documents=validate_documents(files,request.form.getlist('page_ranges'),page_modes=request.form.getlist('page_modes'),first_n_values=request.form.getlist('first_n_pages'))
+        elif staged_ids:
+            documents=load_staged_documents(staged_ids,request.form.getlist('page_ranges'),page_modes=request.form.getlist('page_modes'),first_n_values=request.form.getlist('first_n_pages'))
         else:
             uses_sample_pages=True
             try:
@@ -2353,10 +2445,12 @@ def create_order():
     sub_tok=(request.form.get('submission_token') or '').strip()
     if sub_tok:
         used_tokens=list(session.get('used_order_tokens',[]))
-        if sub_tok in used_tokens:
+        existing_tok=db().execute('SELECT 1 FROM order_submission_tokens WHERE token=?',(sub_tok,)).fetchone()
+        if sub_tok in used_tokens or existing_tok:
             flash('This order was already submitted.')
             return redirect(url_for('student'))
-    created=[]
+    created_keys=[]
+    store=storage()
     try:
         target_shop=resolve_student_shop(request.form.get('shop_id'))
         sid=target_shop['id']
@@ -2385,9 +2479,27 @@ def create_order():
         total=total_paise//100
         stored_documents=[]
         for doc in documents:
-            stored=uuid.uuid4().hex+'.pdf'; path=UPLOAD/stored; path.write_bytes(doc['data']); created.append(path)
+            if doc.get('staged_id') and doc.get('stored'):
+                stored=doc['stored']
+            else:
+                obj_key=f"orders/{session['uid']}/{uuid.uuid4().hex}.pdf" if store.provider_name!='local' else uuid.uuid4().hex+'.pdf'
+                stored=store.put_bytes(obj_key,doc['data'])
+                created_keys.append(stored)
             stored_documents.append((doc,stored))
         db().execute('BEGIN IMMEDIATE')
+        acquire_tx_lock(db(),'create_order_user',session['uid'])
+        if sub_tok:
+            tok_claim=db().execute('INSERT OR IGNORE INTO order_submission_tokens(token,user_id,created_at) VALUES(?,?,?)',(sub_tok,session['uid'],int(time.time())))
+            if tok_claim.rowcount!=1:
+                db().rollback()
+                for key in created_keys: store.delete(key)
+                flash('This order was already submitted.')
+                return redirect(url_for('student'))
+        for doc,_ in stored_documents:
+            if doc.get('staged_id'):
+                st_upd=db().execute("UPDATE staged_uploads SET status='committed' WHERE id=? AND user_id=? AND status='validated'",(doc['staged_id'],session['uid']))
+                if st_upd.rowcount!=1:
+                    raise ValueError('One or more uploaded PDFs are no longer available. Re-upload and try again.')
         if options['payment_method']=='Cash':
             try: pending_limit=int(setting('pending_cash_order_limit','3',shop_id=sid))
             except (TypeError,ValueError): pending_limit=3
@@ -2412,12 +2524,16 @@ def create_order():
             flash(f'Cash at Pickup order #{cur.lastrowid} submitted and awaiting shopkeeper acceptance.')
     except ValueError as exc:
         db().rollback()
-        for path in created: path.unlink(missing_ok=True)
+        for key in created_keys:
+            try: store.delete(key)
+            except Exception: pass
         flash(str(exc))
         return render_student(form_prefill=request.form,order_error=str(exc)),400
     except Exception:
         db().rollback()
-        for path in created: path.unlink(missing_ok=True)
+        for key in created_keys:
+            try: store.delete(key)
+            except Exception: pass
         err_msg='Could not save the order. Please try again.'
         flash(err_msg)
         return render_student(form_prefill=request.form,order_error=err_msg),400
@@ -2604,7 +2720,7 @@ def payment(oid):
                 if cur.rowcount!=1: db().rollback(); abort(400)
                 log_order_audit(oid,'payment_reference_submitted',old_status=o['status'],new_status=o['status'],old_payment='Unpaid',new_payment='Pending verification',amount_paise=o['total_paise'],details=f'Reference {ref}')
                 db().commit(); return redirect(url_for('student'))
-            except sqlite3.IntegrityError: db().rollback(); flash('Reference already used.')
+            except DB_INTEGRITY_ERRORS: db().rollback(); flash('Reference already used.')
     order_shop=shop_by_id(o['shop_id']) or default_shop()
     assigned_pid=row_get(o,'printer_id',None)
     order_printer=db().execute('SELECT * FROM printers WHERE id=?',(int(assigned_pid),)).fetchone() if assigned_pid else None
@@ -2813,26 +2929,34 @@ def reorder_order(oid):
         return redirect(url_for('student',reorder=oid,shop_id=sid))
     docs=documents_for([oid]).get(oid,[])
     source_docs=docs if docs else [{'filename':o['filename'],'stored':o['stored'],'pages':o['pages'],'selected_pages':o['selected_pages'] or o['pages'],'page_range':''}]
+    store=storage()
     resolved_docs=[]
     for doc in source_docs:
-        src_path=resolve_private_pdf(doc['stored'])
-        if not src_path:
+        src_key=doc['stored']
+        if isinstance(store,LocalPDFStorage):
+            src_ok=bool(resolve_private_pdf(src_key))
+        else:
+            src_ok=bool(validate_object_key(src_key) and store.exists(src_key))
+        if not src_ok:
             flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
             return redirect(url_for('student',reorder=oid,shop_id=sid))
-        resolved_docs.append((doc,src_path))
+        resolved_docs.append((doc,src_key))
     selected=sum(int(doc['selected_pages'] or doc['pages']) for doc,_ in resolved_docs)
     paper=paper_requirements([{'selected_pages':int(doc['selected_pages'] or doc['pages'])} for doc,_ in resolved_docs],int(o['copies']))
     page_charge,binding_charge=price_breakdown(selected,int(o['copies']),o['mode'],o['binding'],o['paper_size'],sidedness=o['sidedness'],sheets_saved=paper['sheets_saved'],shop_id=sid)
     total_paise=page_charge+binding_charge
     total=total_paise//100
-    created=[]
+    created_keys=[]
     try:
         stored_copies=[]
-        for doc,src_path in resolved_docs:
-            new_stored=uuid.uuid4().hex+'.pdf'; dst=UPLOAD/new_stored
-            dst.write_bytes(src_path.read_bytes()); created.append(dst)
+        key_prefix=f"orders/{session['uid']}/" if store.provider_name!='local' else ''
+        for doc,src_key in resolved_docs:
+            new_stored=f'{key_prefix}{uuid.uuid4().hex}.pdf'
+            store.copy(src_key,new_stored)
+            created_keys.append(new_stored)
             stored_copies.append((doc,new_stored))
         db().execute('BEGIN IMMEDIATE')
+        acquire_tx_lock(db(),'reorder_user',session['uid'])
         if o['payment_method']=='Cash':
             try: pending_limit=int(setting('pending_cash_order_limit','3',shop_id=sid))
             except (TypeError,ValueError): pending_limit=3
@@ -2849,11 +2973,15 @@ def reorder_order(oid):
         db().commit()
     except ValueError as exc:
         db().rollback()
-        for path in created: path.unlink(missing_ok=True)
+        for key in created_keys:
+            try: store.delete(key)
+            except Exception: pass
         flash(str(exc)); return redirect(url_for('student'))
     except Exception:
         db().rollback()
-        for path in created: path.unlink(missing_ok=True)
+        for key in created_keys:
+            try: store.delete(key)
+            except Exception: pass
         flash('Could not reorder this job. Please try again.'); return redirect(url_for('student'))
     flash(f'Reordered from order #{oid} using current rates (₹{money(total_paise)}).')
     return redirect(url_for('payment',oid=cur.lastrowid))
@@ -3002,14 +3130,21 @@ def purge_order_pdfs(oid,reason='Retention policy',actor_id=None,actor_role='sys
     already_marked=bool(o['files_deleted_at'])
     db().execute('UPDATE orders SET files_deleted_at=COALESCE(files_deleted_at,CURRENT_TIMESTAMP) WHERE id=?',(oid,))
     deleted=0
+    store=storage()
     for stored_name in candidates:
         if not stored_name: continue
         still_used=db().execute('''SELECT 1 FROM orders WHERE id<>? AND files_deleted_at IS NULL AND (stored=? OR EXISTS (SELECT 1 FROM order_documents d WHERE d.order_id=orders.id AND d.stored=?)) LIMIT 1''',(oid,stored_name,stored_name)).fetchone()
         if still_used: continue
-        path=resolve_private_pdf(stored_name)
-        if path:
-            path.unlink(missing_ok=True)
-            deleted+=1
+        if isinstance(store,LocalPDFStorage):
+            path=resolve_private_pdf(stored_name)
+            if path:
+                path.unlink(missing_ok=True)
+                deleted+=1
+        elif validate_object_key(stored_name):
+            try:
+                if store.delete(stored_name): deleted+=1
+            except Exception as exc:
+                log_event('storage_delete_failed', order_id=oid, error=str(exc))
     if not already_marked:
         log_order_audit(oid,'documents_purged',old_status=o['status'],new_status=o['status'],old_payment=o['payment'],new_payment=o['payment'],details=f'{reason} ({deleted} file(s) deleted)',actor_id=actor_id,actor_role=actor_role)
     return deleted
@@ -3022,15 +3157,18 @@ def purge_order_if_immediate(oid,reason):
     db().commit()
     return deleted
 
-def cleanup_expired_pdfs(now=None,dry_run=False,shop_id=None):
+def cleanup_expired_pdfs(now=None,dry_run=False,shop_id=None,max_orders=None):
     now_ts=int(time.time() if now is None else now)
     now_dt=datetime.fromtimestamp(now_ts,timezone.utc)
-    orders_purged=0; files_deleted=0; orphan_files_deleted=0
+    orders_purged=0; files_deleted=0; orphan_files_deleted=0; staged_deleted=0
     if shop_id is not None:
-        active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL AND shop_id=?',(shop_id,)).fetchall()
+        active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL AND shop_id=? ORDER BY id ASC',(shop_id,)).fetchall()
     else:
-        active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL').fetchall()
+        active_rows=db().execute('SELECT * FROM orders WHERE files_deleted_at IS NULL ORDER BY id ASC').fetchall()
+    processed_orders=0
     for o in active_rows:
+        if max_orders and processed_orders>=int(max_orders):
+            break
         ret=retention_config(o['shop_id'])
         terminal_cutoff=now_dt-timedelta(hours=ret['pdf_retention_hours'])
         abandoned_cutoff=now_dt-timedelta(hours=ret['abandoned_pdf_retention_hours'])
@@ -3038,23 +3176,41 @@ def cleanup_expired_pdfs(now=None,dry_run=False,shop_id=None):
             closed_dt=parse_ts(o['collected_at']) or parse_ts(o['cancel_decided_at']) or parse_ts(o['refunded_at']) or parse_ts(o['created'])
             if closed_dt and closed_dt<=terminal_cutoff:
                 orders_purged+=1
+                processed_orders+=1
                 if not dry_run:
                     files_deleted+=purge_order_pdfs(o['id'],reason='Scheduled retention cleanup')
         elif o['status']=='Awaiting payment' and o['payment']=='Unpaid' and o['cancel_status']!='Pending approval':
             created_dt=parse_ts(o['created'])
             if created_dt and created_dt<=abandoned_cutoff:
                 orders_purged+=1
+                processed_orders+=1
                 if not dry_run:
                     db().execute("UPDATE orders SET status='Cancelled',cancel_status='Approved',cancel_reason='Expired unpaid order cleanup',cancel_decided_at=CURRENT_TIMESTAMP WHERE id=? AND status='Awaiting payment' AND payment='Unpaid'",(o['id'],))
                     files_deleted+=purge_order_pdfs(o['id'],reason='Expired unpaid retention cleanup')
+    store=storage()
+    if shop_id is None:
+        expired_staged=db().execute("SELECT id,object_key FROM staged_uploads WHERE status<>'committed' AND expires_at<=?",(now_ts,)).fetchall()
+        for srow in expired_staged:
+            staged_deleted+=1
+            if not dry_run:
+                still_ref=db().execute('SELECT 1 FROM orders WHERE stored=? UNION ALL SELECT 1 FROM order_documents WHERE stored=? LIMIT 1',(srow['object_key'],srow['object_key'])).fetchone()
+                if not still_ref and validate_object_key(srow['object_key']):
+                    try: store.delete(srow['object_key'])
+                    except Exception: pass
+                db().execute('DELETE FROM staged_uploads WHERE id=?',(srow['id'],))
+        if not dry_run:
+            db().execute('DELETE FROM order_submission_tokens WHERE created_at<=?',(now_ts-86400,))
+            db().execute('DELETE FROM rate_limits WHERE ts<=?',(now_ts-86400,))
     if not dry_run:
         db().commit()
-    if shop_id is None:
+    if shop_id is None and isinstance(store,LocalPDFStorage):
         referenced=set()
         for row in db().execute('SELECT stored FROM orders WHERE files_deleted_at IS NULL').fetchall():
             if row['stored']: referenced.add(row['stored'])
         for row in db().execute('SELECT d.stored FROM order_documents d JOIN orders o ON o.id=d.order_id WHERE o.files_deleted_at IS NULL').fetchall():
             if row['stored']: referenced.add(row['stored'])
+        for row in db().execute('SELECT object_key FROM staged_uploads').fetchall():
+            if row['object_key']: referenced.add(row['object_key'])
         upload_root=UPLOAD.resolve()
         if upload_root.is_dir():
             for entry in upload_root.iterdir():
@@ -3066,7 +3222,7 @@ def cleanup_expired_pdfs(now=None,dry_run=False,shop_id=None):
                         if not dry_run: entry.unlink(missing_ok=True)
                 except OSError:
                     pass
-    return {'orders_purged':orders_purged,'files_deleted':files_deleted,'orphan_files_deleted':orphan_files_deleted,'dry_run':dry_run}
+    return {'orders_purged':orders_purged,'files_deleted':files_deleted,'orphan_files_deleted':orphan_files_deleted,'staged_deleted':staged_deleted,'dry_run':dry_run}
 
 def shop_order(oid,shop_id):
     o=order(oid)
@@ -3097,10 +3253,10 @@ def filter_shop_orders(args,shop_id=None):
     if q_raw:
         like=f'%{q_raw.lower()}%'
         if q_raw.lstrip('#').isdigit():
-            clauses.append('(orders.id=? OR LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            clauses.append("(orders.id=? OR LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,'')) LIKE ?)")
             params.extend([int(q_raw.lstrip('#')),like,like,like,like])
         else:
-            clauses.append('(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            clauses.append("(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(orders.filename) LIKE ? OR LOWER(COALESCE(orders.reference,'')) LIKE ?)")
             params.extend([like,like,like,like])
     if status_raw:
         if status_raw=='Incoming':
@@ -3335,7 +3491,7 @@ def shop_update_profile():
         session['name']=name
         flash('Shopkeeper profile updated.')
         return redirect(url_for('shop_account'))
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         db().rollback()
         flash('Email is already registered to another account.')
         return render_template('shop_account.html',**shop_account_context(session['uid'])),409
@@ -4622,6 +4778,25 @@ def update(oid,action):
         purge_order_if_immediate(oid,'Rejected cash order')
     return redirect(url_for('shop'))
 
+def _serve_authorized_pdf(stored_key,download_name):
+    store=storage()
+    if isinstance(store,LocalPDFStorage):
+        path=resolve_private_pdf(stored_key)
+        if not path: abort(404)
+        response=send_from_directory(UPLOAD.resolve(),path.name,as_attachment=True,download_name=download_name,mimetype='application/pdf')
+        response.headers['X-Content-Type-Options']='nosniff'
+        response.headers['Cache-Control']='private, no-store'
+        return response
+    if not validate_object_key(stored_key): abort(404)
+    try:
+        signed_url=store.create_signed_download_url(stored_key,download_name=download_name)
+    except Exception:
+        abort(404)
+    response=redirect(signed_url,code=302)
+    response.headers['Cache-Control']='private, no-store'
+    response.headers['Referrer-Policy']='no-referrer'
+    return response
+
 @app.get('/shop/<int:oid>/pdf')
 @auth('shop')
 def pdf(oid):
@@ -4630,12 +4805,7 @@ def pdf(oid):
     if not can_download_order_pdf(o): abort(403)
     docs=documents_for([oid]).get(oid,[])
     selected=docs[0] if docs else {'stored':o['stored'],'filename':o['filename']}
-    path=resolve_private_pdf(selected['stored'])
-    if not path: abort(404)
-    response=send_from_directory(UPLOAD.resolve(),path.name,as_attachment=True,download_name=selected['filename'],mimetype='application/pdf')
-    response.headers['X-Content-Type-Options']='nosniff'
-    response.headers['Cache-Control']='private, no-store'
-    return response
+    return _serve_authorized_pdf(selected['stored'],selected['filename'])
 
 @app.get('/shop/<int:oid>/documents/<int:document_id>/pdf')
 @auth('shop')
@@ -4645,12 +4815,7 @@ def pdf_document(oid,document_id):
     if not can_download_order_pdf(o): abort(403)
     doc=db().execute('SELECT * FROM order_documents WHERE id=? AND order_id=?',(document_id,oid)).fetchone()
     if not doc: abort(404)
-    path=resolve_private_pdf(doc['stored'])
-    if not path: abort(404)
-    response=send_from_directory(UPLOAD.resolve(),path.name,as_attachment=True,download_name=doc['filename'],mimetype='application/pdf')
-    response.headers['X-Content-Type-Options']='nosniff'
-    response.headers['Cache-Control']='private, no-store'
-    return response
+    return _serve_authorized_pdf(doc['stored'],doc['filename'])
 
 def admin_dashboard_context():
     q=(request.args.get('q') or '').strip()
@@ -4662,10 +4827,10 @@ def admin_dashboard_context():
     if q:
         like=f'%{q}%'
         if q.isdigit():
-            clauses.append('(users.id=? OR LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?) OR LOWER(COALESCE(users.roll_number,"")) LIKE LOWER(?) OR LOWER(COALESCE(s.name,"")) LIKE LOWER(?))')
+            clauses.append("(users.id=? OR LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?) OR LOWER(COALESCE(users.roll_number,'')) LIKE LOWER(?) OR LOWER(COALESCE(s.name,'')) LIKE LOWER(?))")
             params.extend([int(q),like,like,like,like])
         else:
-            clauses.append('(LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?) OR LOWER(COALESCE(users.college,"")) LIKE LOWER(?) OR LOWER(COALESCE(users.department,"")) LIKE LOWER(?) OR LOWER(COALESCE(users.roll_number,"")) LIKE LOWER(?) OR LOWER(COALESCE(s.name,"")) LIKE LOWER(?))')
+            clauses.append("(LOWER(users.name) LIKE LOWER(?) OR LOWER(users.email) LIKE LOWER(?) OR LOWER(COALESCE(users.college,'')) LIKE LOWER(?) OR LOWER(COALESCE(users.department,'')) LIKE LOWER(?) OR LOWER(COALESCE(users.roll_number,'')) LIKE LOWER(?) OR LOWER(COALESCE(s.name,'')) LIKE LOWER(?))")
             params.extend([like,like,like,like,like,like])
     if role_filter:
         clauses.append('users.role=?'); params.append(role_filter)
@@ -4802,10 +4967,10 @@ def admin_platform():
     if oq_raw:
         like=f'%{oq_raw.lower()}%'
         if oq_raw.lstrip('#').isdigit():
-            clauses.append('(orders.id=? OR LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            clauses.append("(orders.id=? OR LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(orders.reference,'')) LIKE ?)")
             params.extend([int(oq_raw.lstrip('#')),like,like,like])
         else:
-            clauses.append('(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(orders.reference,"")) LIKE ?)')
+            clauses.append("(LOWER(users.name) LIKE ? OR LOWER(users.email) LIKE ? OR LOWER(COALESCE(orders.reference,'')) LIKE ?)")
             params.extend([like,like,like])
     where=('WHERE '+' AND '.join(clauses)) if clauses else ''
     platform_orders=db().execute(f'''SELECT orders.*, users.name AS student_name, users.email AS student_email, s.name AS shop_name
@@ -5071,7 +5236,7 @@ def admin_update_profile():
         session['name']=name
         flash('Administrator profile updated.')
         return redirect(url_for('admin_account'))
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         db().rollback()
         flash('Email is already registered to another account.')
         return render_template('admin_account.html',**admin_account_context(session['uid'])),409
@@ -5123,7 +5288,8 @@ def admin_create_shopkeeper():
         db().commit()
         ensure_shop_for_owner(cur.lastrowid)
         flash(f'Shopkeeper account created for {email}.')
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
+        db().rollback()
         existing=db().execute('SELECT id,role,status FROM users WHERE email=?',(email,)).fetchone()
         if existing and existing['role']=='shop' and existing['status']=='pending_approval':
             flash('That shopkeeper email already has a pending request; approve it below.')
@@ -5275,6 +5441,23 @@ def offline_page():
     resp.headers['Cache-Control']='public, max-age=3600'
     return resp
 
+@app.route('/api/cron/cleanup-pdfs',methods=['GET','POST'])
+def cron_cleanup_pdfs():
+    expected=(os.getenv('CRON_SECRET') or '').strip()
+    if len(expected)<24:
+        return {'status':'error','error':'CRON_SECRET not configured.'},503
+    auth_header=(request.headers.get('Authorization') or '').strip()
+    expected_header=f'Bearer {expected}'
+    if not auth_header or not secrets.compare_digest(auth_header,expected_header):
+        log_event('cron_unauthorized',path=request.path)
+        return {'status':'error','error':'Unauthorized.'},401
+    dry=request.args.get('dry_run')=='1'
+    result=cleanup_expired_pdfs(dry_run=dry,max_orders=100)
+    log_event('cron_cleanup_completed',**result)
+    resp=make_response({'status':'ok',**result},200)
+    resp.headers['Cache-Control']='no-store'
+    return resp
+
 @app.get('/health')
 @app.get('/healthz')
 def health():
@@ -5284,8 +5467,8 @@ def health():
     except Exception:
         db_ok=False
     try:
-        storage_ok=UPLOAD.is_dir() and os.access(UPLOAD,os.W_OK)
-    except OSError:
+        storage_ok=bool(storage().health_check())
+    except Exception:
         storage_ok=False
     ok=db_ok and storage_ok
     resp=make_response({'status':'ok' if ok else 'degraded','database':'ok' if db_ok else 'error','storage':'ok' if storage_ok else 'error'},200 if ok else 503)
@@ -5293,6 +5476,8 @@ def health():
     return resp
 
 def backup_database(destination_path):
+    if active_database_backend()!='sqlite':
+        raise RuntimeError('PostgreSQL backups must use your managed provider (Neon PITR/snapshots) or pg_dump rather than SQLite file backup.')
     dest=Path(destination_path).expanduser().resolve()
     dest.parent.mkdir(parents=True,exist_ok=True)
     src_path=ROOT/'campus.db'
@@ -5399,9 +5584,32 @@ def setup_demo_accounts_command():
     except (RuntimeError,ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-with app.app_context(): init()
+@app.cli.command('migrate-db')
+def migrate_db_command():
+    init()
+    click.echo(json.dumps({'status':'ok','database_backend':active_database_backend()}))
+
+@app.cli.command('check-config')
+def check_config_command():
+    report=validate_production_config()
+    click.echo(json.dumps(report))
+    if not report['ok'] and report['is_production']:
+        sys.exit(1)
+
+if os.getenv('AUTO_RUN_MIGRATIONS', '0' if IS_VERCEL else '1')=='1':
+    with app.app_context():
+        init()
 if __name__=='__main__':
-    if len(sys.argv)>1 and sys.argv[1]=='cleanup-pdfs':
+    if len(sys.argv)>1 and sys.argv[1]=='migrate-db':
+        with app.app_context():
+            init()
+            print(json.dumps({'status':'ok','database_backend':active_database_backend()}))
+    elif len(sys.argv)>1 and sys.argv[1]=='check-config':
+        report=validate_production_config()
+        print(json.dumps(report))
+        if not report['ok'] and report['is_production']:
+            sys.exit(1)
+    elif len(sys.argv)>1 and sys.argv[1]=='cleanup-pdfs':
         dry='--dry-run' in sys.argv[2:]
         with app.app_context():
             print(json.dumps(cleanup_expired_pdfs(dry_run=dry)))

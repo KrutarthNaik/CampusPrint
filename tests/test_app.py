@@ -4481,11 +4481,11 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
 
     def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
-        # 1. Verify SW push + notificationclick handlers, version v11, & print3d.js allowlisted
+        # 1. Verify SW push + notificationclick handlers, version v12, & print3d.js allowlisted
         sw_resp = self.client.get("/sw.js")
         sw_js = sw_resp.data.decode("utf-8")
         sw_resp.close()
-        self.assertIn("campusprint-static-v11", sw_js)
+        self.assertIn("campusprint-static-v12", sw_js)
         self.assertIn("/static/print3d.js", sw_js)
         self.assertNotIn("/static/pickup.js", sw_js)
         self.assertIn("addEventListener('push'", sw_js)
@@ -4897,6 +4897,329 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertIn('data-flow-step="6"', stu_html)
         self.assertIn('data-order-timeline', stu_html)
         self.assertNotIn("onclick=", stu_html.lower())
+
+    def test_postgres_sql_translator_and_versioned_migrations(self):
+        import db_backend
+
+        # Preserve '?' inside string literals while converting bind placeholders outside quotes
+        sql_lit, ret_id = db_backend.translate_sql_for_postgres(
+            "SELECT * FROM users WHERE note='why?' AND id=?"
+        )
+        self.assertEqual(sql_lit, "SELECT * FROM users WHERE note='why?' AND id=%s")
+        self.assertFalse(ret_id)
+
+        sql_ins, ret_ins = db_backend.translate_sql_for_postgres(
+            "INSERT INTO orders(user_id,status,created) VALUES(?,?,CURRENT_TIMESTAMP)"
+        )
+        self.assertIn("TO_CHAR(NOW() AT TIME ZONE 'UTC'", sql_ins)
+        self.assertTrue(sql_ins.endswith("RETURNING id"))
+        self.assertTrue(ret_ins)
+
+        sql_ign, ret_ign = db_backend.translate_sql_for_postgres(
+            "INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)"
+        )
+        self.assertEqual(sql_ign, "INSERT INTO app_settings(name,value) VALUES(%s,%s) ON CONFLICT DO NOTHING")
+        self.assertFalse(ret_ign)
+
+        sql_beg, ret_beg = db_backend.translate_sql_for_postgres("BEGIN IMMEDIATE")
+        self.assertEqual((sql_beg, ret_beg), ("BEGIN", False))
+
+        # Verify versioned schema_migrations tracking and idempotent re-run
+        with campusprint.app.app_context():
+            versions = [
+                row["version"]
+                for row in campusprint.db().execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+            ]
+            self.assertEqual(versions, ["001_core_schema", "002_legacy_columns_and_backfills", "003_production_indexes"])
+            campusprint.init()
+            versions_after = [
+                row["version"]
+                for row in campusprint.db().execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+            ]
+            self.assertEqual(versions_after, versions)
+
+    def test_production_config_validation_blocks_sqlite_and_local_storage(self):
+        from unittest.mock import patch
+        import db_backend
+        import storage_backend
+
+        with patch.object(campusprint, "IS_PRODUCTION", True), patch.dict(
+            os.environ,
+            {
+                "CAMPUSPRINT_ENV": "production",
+                "SECRET_KEY": "too-short",
+                "DATABASE_URL": "",
+                "POSTGRES_URL": "",
+                "NEON_DATABASE_URL": "",
+                "STORAGE_PROVIDER": "local",
+                "SUPABASE_URL": "",
+                "SUPABASE_SERVICE_ROLE_KEY": "",
+                "CRON_SECRET": "short",
+            },
+            clear=False,
+        ):
+            report = campusprint.validate_production_config()
+            self.assertFalse(report["ok"])
+            joined = "\n".join(report["errors"])
+            self.assertIn("SECRET_KEY", joined)
+            self.assertIn("DATABASE_URL", joined)
+            self.assertIn("STORAGE_PROVIDER", joined)
+            self.assertIn("CRON_SECRET", joined)
+            with self.assertRaises(RuntimeError):
+                db_backend.open_db_connection(self.root)
+            with self.assertRaises(RuntimeError):
+                storage_backend.active_storage_provider(is_production=True)
+
+        with patch.object(campusprint, "IS_PRODUCTION", True), patch.dict(
+            os.environ,
+            {
+                "CAMPUSPRINT_ENV": "production",
+                "SECRET_KEY": "a" * 48,
+                "DATABASE_URL": "postgresql://user:pass@ep-demo.us-east-1.aws.neon.tech/campusprint?sslmode=require",
+                "STORAGE_PROVIDER": "supabase",
+                "SUPABASE_URL": "https://demo-project.supabase.co",
+                "SUPABASE_SERVICE_ROLE_KEY": "service-role-secret-placeholder",
+                "CRON_SECRET": "c" * 32,
+            },
+            clear=False,
+        ):
+            ok_report = campusprint.validate_production_config()
+            self.assertTrue(ok_report["ok"], ok_report)
+            self.assertEqual(db_backend.active_database_backend(), "postgres")
+            self.assertEqual(storage_backend.active_storage_provider(is_production=True), "supabase")
+
+    def test_supabase_direct_upload_validation_signed_download_and_cleanup(self):
+        from unittest.mock import patch
+
+        class FakeSupabaseStorage:
+            provider_name = "supabase"
+            supports_direct_upload = True
+
+            def __init__(self):
+                self.objects = {}
+
+            def create_signed_upload_url(self, object_key, expires_in=120):
+                return f"https://demo-project.supabase.co/storage/v1/object/upload/sign/campusprint-pdfs/{object_key}?token=up123"
+
+            def create_signed_download_url(self, object_key, expires_in=None, download_name=None):
+                if object_key not in self.objects:
+                    raise FileNotFoundError(object_key)
+                name = download_name or "file.pdf"
+                return f"https://demo-project.supabase.co/storage/v1/object/sign/campusprint-pdfs/{object_key}?token=dl123&download={name}"
+
+            def put_bytes(self, object_key, data):
+                self.objects[object_key] = bytes(data)
+                return object_key
+
+            def get_bytes(self, object_key, max_bytes):
+                data = self.objects.get(object_key)
+                if data is not None and len(data) > max_bytes:
+                    raise ValueError("PDF exceeds maximum size.")
+                return data
+
+            def exists(self, object_key):
+                return object_key in self.objects
+
+            def copy(self, src_key, dst_key):
+                self.objects[dst_key] = self.objects[src_key]
+                return dst_key
+
+            def delete(self, object_key):
+                return self.objects.pop(object_key, None) is not None
+
+            def health_check(self):
+                return True
+
+        fake_store = FakeSupabaseStorage()
+        def current_csrf():
+            with self.client.session_transaction() as sess:
+                return sess["csrf"]
+
+        with patch.object(campusprint, "storage", return_value=fake_store):
+            self.login("other@example.test", "other-password")
+            stu_page = self.client.get("/student")
+            self.assertEqual(stu_page.status_code, 200)
+            self.assertIn(b'data-direct-upload="1"', stu_page.data)
+
+            # Bad PDF gets rejected during /api/uploads/validate and removed from fake storage
+            bad_pre = self.client.post(
+                "/api/uploads/presign",
+                data={"csrf": current_csrf(), "filename": "bad.pdf", "size_bytes": "12"},
+            )
+            self.assertEqual(bad_pre.status_code, 200)
+            bad_id = bad_pre.get_json()["upload_id"]
+            with campusprint.app.app_context():
+                bad_key = campusprint.db().execute("SELECT object_key FROM staged_uploads WHERE id=?", (bad_id,)).fetchone()["object_key"]
+            fake_store.put_bytes(bad_key, b"NOT A REAL PDF")
+            bad_val = self.client.post("/api/uploads/validate", data={"csrf": current_csrf(), "upload_id": bad_id})
+            self.assertEqual(bad_val.status_code, 400)
+            self.assertFalse(fake_store.exists(bad_key))
+
+            # Valid direct upload -> quote -> checkout -> signed shopkeeper download redirect -> reorder -> retention purge
+            pdf_bytes = make_pdf(3).read()
+            pre = self.client.post(
+                "/api/uploads/presign",
+                data={"csrf": current_csrf(), "filename": "direct-notes.pdf", "size_bytes": str(len(pdf_bytes))},
+            )
+            self.assertEqual(pre.status_code, 200)
+            pre_json = pre.get_json()
+            self.assertEqual(pre_json["mode"], "direct")
+            self.assertIn("supabase.co/storage/v1/object/upload/sign", pre_json["signed_url"])
+            with campusprint.app.app_context():
+                obj_key = campusprint.db().execute("SELECT object_key FROM staged_uploads WHERE id=?", (pre_json["upload_id"],)).fetchone()["object_key"]
+            fake_store.put_bytes(obj_key, pdf_bytes)
+
+            val = self.client.post("/api/uploads/validate", data={"csrf": current_csrf(), "upload_id": pre_json["upload_id"]})
+            self.assertEqual(val.status_code, 200)
+            self.assertEqual(val.get_json()["pages"], 3)
+
+            quote_resp = self.client.post(
+                "/orders/quote",
+                data={
+                    "csrf": current_csrf(),
+                    "staged_upload_ids": pre_json["upload_id"],
+                    "copies": "1",
+                    "mode": "bw",
+                    "paper_size": "A4",
+                    "sidedness": "single",
+                    "binding": "none",
+                },
+            )
+            self.assertEqual(quote_resp.status_code, 200)
+            self.assertEqual(quote_resp.get_json()["total_paise"], 600)
+
+            order_resp = self.client.post(
+                "/orders",
+                data={
+                    "csrf": current_csrf(),
+                    "staged_upload_ids": pre_json["upload_id"],
+                    "copies": "1",
+                    "mode": "bw",
+                    "paper_size": "A4",
+                    "sidedness": "single",
+                    "binding": "none",
+                    "payment_method": "Cash",
+                },
+            )
+            self.assertEqual(order_resp.status_code, 302)
+            with campusprint.app.app_context():
+                oid = campusprint.db().execute("SELECT MAX(id) FROM orders").fetchone()[0]
+                staged_status = campusprint.db().execute("SELECT status FROM staged_uploads WHERE id=?", (pre_json["upload_id"],)).fetchone()["status"]
+                self.assertEqual(staged_status, "committed")
+
+            # Shopkeeper accepts cash order and receives signed URL redirect (private/no-store)
+            self.login("shop@example.test", "shop-password")
+            self.post(f"/shop/{oid}/accept-cash")
+            dl_resp = self.client.get(f"/shop/{oid}/pdf")
+            self.assertEqual(dl_resp.status_code, 302)
+            self.assertIn("supabase.co/storage/v1/object/sign", dl_resp.location)
+            self.assertEqual(dl_resp.headers.get("Referrer-Policy"), "no-referrer")
+            self.assertIn("no-store", dl_resp.headers.get("Cache-Control", ""))
+
+            # Other student cannot download
+            self.login("other@example.test", "other-password")
+            self.assertEqual(self.client.get(f"/shop/{oid}/pdf").status_code, 403)
+
+            # Expired un-committed staged upload cleanup
+            exp_pre = self.client.post(
+                "/api/uploads/presign",
+                data={"csrf": current_csrf(), "filename": "abandoned.pdf", "size_bytes": str(len(pdf_bytes))},
+            ).get_json()
+            with campusprint.app.app_context():
+                exp_key = campusprint.db().execute("SELECT object_key FROM staged_uploads WHERE id=?", (exp_pre["upload_id"],)).fetchone()["object_key"]
+                fake_store.put_bytes(exp_key, pdf_bytes)
+                campusprint.db().execute("UPDATE staged_uploads SET expires_at=1 WHERE id=?", (exp_pre["upload_id"],))
+                campusprint.db().commit()
+                res = campusprint.cleanup_expired_pdfs()
+                self.assertGreaterEqual(res["staged_deleted"], 1)
+                self.assertFalse(fake_store.exists(exp_key))
+
+    def test_cron_cleanup_endpoint_auth_and_duplicate_submission_token_db(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"CRON_SECRET": ""}, clear=False):
+            self.assertEqual(self.client.get("/api/cron/cleanup-pdfs").status_code, 503)
+
+        secret = "vercel-cron-secret-key-at-least-24-chars"
+        with patch.dict(os.environ, {"CRON_SECRET": secret}, clear=False):
+            self.assertEqual(self.client.get("/api/cron/cleanup-pdfs").status_code, 401)
+            self.assertEqual(
+                self.client.get("/api/cron/cleanup-pdfs", headers={"Authorization": "Bearer wrong-secret"}).status_code,
+                401,
+            )
+            ok = self.client.get(
+                "/api/cron/cleanup-pdfs?dry_run=1",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            self.assertEqual(ok.status_code, 200)
+            payload = ok.get_json()
+            self.assertEqual(payload["status"], "ok")
+            self.assertIn("staged_deleted", payload)
+
+        # Persistent DB submission token blocks duplicates across fresh sessions/instances
+        self.login("other@example.test", "other-password")
+        dup_token = "persisted-submit-token-123"
+        first = self.post(
+            "/orders",
+            pdfs=[(make_pdf(1), "once.pdf")],
+            copies="1",
+            mode="bw",
+            binding="none",
+            payment_method="Cash",
+            submission_token=dup_token,
+        )
+        self.assertEqual(first.status_code, 200)
+
+        client2 = campusprint.app.test_client()
+        with client2.session_transaction() as sess:
+            sess["csrf"] = "second-session-csrf"
+        client2.post("/login", data={"csrf": "second-session-csrf", "email": "other@example.test", "password": "other-password"})
+        with client2.session_transaction() as sess:
+            csrf2 = sess["csrf"]
+        second = client2.post(
+            "/orders",
+            data={
+                "csrf": csrf2,
+                "pdfs": (make_pdf(1), "once.pdf"),
+                "copies": "1",
+                "mode": "bw",
+                "paper_size": "A4",
+                "sidedness": "single",
+                "binding": "none",
+                "payment_method": "Cash",
+                "submission_token": dup_token,
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(second.status_code, 302)
+        with campusprint.app.app_context():
+            order_count = campusprint.db().execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+            self.assertEqual(order_count, 1)
+
+    def test_vercel_build_static_and_wsgi_entrypoint(self):
+        import json as _json
+        import tempfile
+        from pathlib import Path
+        from api import index as vercel_index
+        from scripts.build_static import build_static
+
+        self.assertIs(vercel_index.app, campusprint.app)
+        self.assertIs(vercel_index.application, campusprint.app)
+
+        vercel_cfg = _json.loads((Path(__file__).resolve().parent.parent / "vercel.json").read_text(encoding="utf-8"))
+        self.assertTrue(vercel_cfg["fluid"])
+        self.assertEqual(vercel_cfg["outputDirectory"], "public")
+        self.assertIn("api/index.py", vercel_cfg["functions"])
+        self.assertEqual(vercel_cfg["crons"][0]["path"], "/api/cron/cleanup-pdfs")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir) / "public"
+            res = build_static(output_root=out_dir)
+            self.assertGreater(res["files_copied"], 5)
+            self.assertTrue((out_dir / "static" / "style.css").is_file())
+            self.assertTrue((out_dir / "static" / "upload.js").is_file())
+            self.assertFalse((out_dir / "static" / "sw.js").exists())
+            self.assertFalse((out_dir / "sw.js").exists())
 
 
 if __name__ == "__main__":

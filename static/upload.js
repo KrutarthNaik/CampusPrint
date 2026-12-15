@@ -14,6 +14,8 @@
   const quoteError = form.querySelector('#quote-error');
   const submitButton = form.querySelector('#confirm-order');
   const paymentSelect = form.querySelector('[name="payment_method"]');
+  const csrfInput = form.querySelector('input[name="csrf"]');
+  const directUploadEnabled = form.dataset.directUpload === '1';
 
   let files = [];
   let quoteValid = false;
@@ -129,15 +131,100 @@
     fileInput.files = transfer.files;
   };
 
+  const syncStagedInputs = (useStaged) => {
+    form.querySelectorAll('input[data-staged-hidden="1"]').forEach((el) => el.remove());
+    if (!useStaged) return;
+    files.forEach((item) => {
+      if (!item.stagedId) return;
+      const hidden = document.createElement('input');
+      hidden.type = 'hidden';
+      hidden.name = 'staged_upload_ids';
+      hidden.value = item.stagedId;
+      hidden.dataset.stagedHidden = '1';
+      form.append(hidden);
+    });
+    if (typeof DataTransfer !== 'undefined') {
+      fileInput.files = new DataTransfer().files;
+    } else {
+      fileInput.value = '';
+    }
+  };
+
+  const ensureStagedUploads = async () => {
+    if (!directUploadEnabled || !files.length) return false;
+    const csrfToken = csrfInput ? csrfInput.value : '';
+    for (const item of files) {
+      if (item.stagedId) continue;
+      if (item.stagingPromise) {
+        await item.stagingPromise;
+        continue;
+      }
+      item.stagingPromise = (async () => {
+        const presignBody = new FormData();
+        presignBody.append('csrf', csrfToken);
+        presignBody.append('filename', item.file.name);
+        presignBody.append('size_bytes', String(item.file.size));
+        const presignResp = await fetch('/api/uploads/presign', {
+          method: 'POST',
+          body: presignBody,
+          headers: { Accept: 'application/json' },
+        });
+        const presignData = await presignResp.json().catch(() => ({}));
+        if (!presignResp.ok) {
+          throw new Error(presignData.error || `Could not start upload for ${item.file.name}.`);
+        }
+        if (presignData.mode !== 'direct' || !presignData.signed_url) {
+          return false;
+        }
+        const putResp = await fetch(presignData.signed_url, {
+          method: presignData.method || 'PUT',
+          headers: { 'Content-Type': presignData.content_type || 'application/pdf' },
+          body: item.file,
+        });
+        if (!putResp.ok) {
+          throw new Error(`Direct upload failed for ${item.file.name} (HTTP ${putResp.status}).`);
+        }
+        const valBody = new FormData();
+        valBody.append('csrf', csrfToken);
+        valBody.append('upload_id', presignData.upload_id);
+        const valResp = await fetch('/api/uploads/validate', {
+          method: 'POST',
+          body: valBody,
+          headers: { Accept: 'application/json' },
+        });
+        const valData = await valResp.json().catch(() => ({}));
+        if (!valResp.ok) {
+          throw new Error(valData.error || `Server validation failed for ${item.file.name}.`);
+        }
+        item.stagedId = valData.upload_id;
+        item.knownPages = valData.pages;
+        return true;
+      })();
+      try {
+        const usedDirect = await item.stagingPromise;
+        if (!usedDirect) return false;
+      } finally {
+        item.stagingPromise = null;
+      }
+    }
+    return files.every((item) => Boolean(item.stagedId));
+  };
+
   const buildOrderFormData = () => {
-    syncFiles();
+    const allStaged = directUploadEnabled && files.length && files.every((item) => Boolean(item.stagedId));
+    if (!allStaged) syncFiles();
     const formData = new FormData(form);
     formData.delete('pdfs');
+    formData.delete('staged_upload_ids');
     formData.delete('page_modes');
     formData.delete('first_n_pages');
     formData.delete('page_ranges');
     files.forEach((item) => {
-      formData.append('pdfs', item.file, item.file.name);
+      if (allStaged) {
+        formData.append('staged_upload_ids', item.stagedId);
+      } else {
+        formData.append('pdfs', item.file, item.file.name);
+      }
       formData.append('page_modes', item.pageMode || 'all');
       formData.append('first_n_pages', item.pageMode === 'first_n' ? (item.firstN || '').trim() : '');
       formData.append('page_ranges', item.pageMode === 'custom' ? (item.range || '').trim() : '');
@@ -295,6 +382,9 @@
 
     const run = (async () => {
       try {
+        if (directUploadEnabled) {
+          await ensureStagedUploads();
+        }
         const response = await fetch('/orders/quote', {
           method: 'POST',
           body: buildOrderFormData(),
@@ -489,7 +579,7 @@
         && item.file.lastModified === file.lastModified
       ));
       if (!alreadyAdded) {
-        files.push({ file, pageMode: 'all', firstN: '', range: '', knownPages: null, previewUrl: null });
+        files.push({ file, pageMode: 'all', firstN: '', range: '', knownPages: null, stagedId: null, stagingPromise: null, previewUrl: null });
       }
     });
     syncFiles();
@@ -545,6 +635,7 @@
 
   window.campusPrintOrderForm = {
     buildFormData: buildOrderFormData,
+    ensureStagedUploads,
     hasFiles: () => files.length > 0,
     hasPendingModeInput,
     requestQuote,
@@ -567,15 +658,32 @@
       if (!files.length) fileInput.focus();
       return;
     }
-    if (!quoteValid) {
+    const needsStaging = directUploadEnabled && files.some((item) => !item.stagedId);
+    if (!quoteValid || needsStaging) {
       event.preventDefault();
-      const ok = activeQuotePromise ? await activeQuotePromise : await requestQuote();
-      if (!ok) {
+      try {
+        if (directUploadEnabled) {
+          await ensureStagedUploads();
+        }
+      } catch (err) {
+        showError(err.message || 'Could not upload PDF to private storage.');
         quoteError.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         return;
       }
+      if (!quoteValid) {
+        const ok = activeQuotePromise ? await activeQuotePromise : await requestQuote();
+        if (!ok) {
+          quoteError.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          return;
+        }
+      }
       isSubmitting = true;
-      syncFiles();
+      const useStaged = directUploadEnabled && files.every((item) => Boolean(item.stagedId));
+      if (useStaged) syncStagedInputs(true);
+      else {
+        syncStagedInputs(false);
+        syncFiles();
+      }
       if (submitButton) {
         submitButton.disabled = true;
         submitButton.textContent = 'Submitting order…';
@@ -584,7 +692,12 @@
       return;
     }
     isSubmitting = true;
-    syncFiles();
+    const useStaged = directUploadEnabled && files.every((item) => Boolean(item.stagedId));
+    if (useStaged) syncStagedInputs(true);
+    else {
+      syncStagedInputs(false);
+      syncFiles();
+    }
     if (submitButton) {
       submitButton.disabled = true;
       submitButton.textContent = 'Submitting order…';

@@ -140,7 +140,7 @@
 </section>
 
 <div class="layout">
-  <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}">
+  <form id="order-form" class="panel" method="post" action="/orders" enctype="multipart/form-data" data-max-docs="{{ platform_cfg.max_upload_documents }}" data-max-mb="{{ platform_cfg.max_upload_mb }}" data-direct-upload="{{ '1' if direct_upload_enabled else '0' }}">
     <h2>New print order</h2>
     {% set prefill = form_prefill or reorder_prefill %}
     {% if reorder_prefill and not form_prefill %}

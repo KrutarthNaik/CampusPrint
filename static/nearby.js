@@ -489,6 +489,9 @@
     if (compareBtn) compareBtn.disabled = true;
 
     try {
+      if (orderHelper && orderHelper.hasFiles() && orderHelper.ensureStagedUploads) {
+        await orderHelper.ensureStagedUploads();
+      }
       const formData = orderHelper && orderHelper.hasFiles()
         ? orderHelper.buildFormData()
         : new FormData(form);

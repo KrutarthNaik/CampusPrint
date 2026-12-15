@@ -17,6 +17,11 @@ instance/
 *credentials*.json
 secrets.*
 uploads/
+public/
+.vercel/
+*.sql
+*.dump
+*.bak
 .pytest_cache/
 .coverage
 htmlcov/
