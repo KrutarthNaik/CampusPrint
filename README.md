@@ -110,7 +110,7 @@ CampusPrint ships as an installable Progressive Web App (`/manifest.webmanifest`
 
 ## Production Deployment, Storage, Cleanup & Backups
 - **Vercel + Neon PostgreSQL + Supabase Storage:** See **[DEPLOYMENT.md](DEPLOYMENT.md)** for full instructions covering:
-  - Vercel Python Fluid Compute (`api/index.py`, `vercel.json`, `pyproject.toml`) and CDN static build (`scripts/build_static.py`).
+  - Vercel Python Fluid Compute (`"framework": "flask"`, `app.py`, `vercel.json`, `pyproject.toml`) and CDN static build (`scripts/build_static.py`).
   - Managed Neon PostgreSQL (`DATABASE_URL`, `app.py migrate-db`, `scripts/migrate_sqlite_to_postgres.py`).
   - Private Supabase Storage (`STORAGE_PROVIDER=supabase`, browser direct upload presigning `/api/uploads/presign`, server validation `/api/uploads/validate`, short-lived signed downloads).
   - Scheduled Vercel Cron PDF cleanup (`/api/cron/cleanup-pdfs`, `CRON_SECRET`), Razorpay Live webhooks, and admin bootstrap.

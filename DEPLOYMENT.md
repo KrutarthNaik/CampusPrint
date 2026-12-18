@@ -1,6 +1,6 @@
 # CampusPrint Production Deployment Guide (Vercel + Neon PostgreSQL + Supabase Storage)
 
-This guide covers deploying CampusPrint to **Vercel Python Serverless (Fluid Compute)** backed by **Neon PostgreSQL** and private **Supabase Storage** for uploaded PDFs, while keeping local SQLite development intact.
+This guide covers deploying CampusPrint to **Vercel Python Serverless (Fluid Compute)** using Vercel's native Flask preset (`app.py`) backed by **Neon PostgreSQL** and private **Supabase Storage** for uploaded PDFs, while keeping local SQLite development intact.
 
 ---
 
@@ -8,7 +8,7 @@ This guide covers deploying CampusPrint to **Vercel Python Serverless (Fluid Com
 
 | Concern | Local Development | Production (Vercel) |
 | :--- | :--- | :--- |
-| **Runtime** | `python app.py` / `wsgi:application` | `api/index.py` (Vercel Python Fluid Compute, Python `>=3.12,<3.14`) |
+| **Runtime** | `python app.py` / `wsgi:application` | `app.py` (`"framework": "flask"`, `[tool.vercel] entrypoint = "app:app"`, Fluid Compute, Python `>=3.12,<3.14`) |
 | **Database** | SQLite in `instance/campus.db` | Managed **Neon PostgreSQL** via `DATABASE_URL` (`psycopg` + `psycopg_pool`) |
 | **PDF Storage** | Private local directory `instance/uploads/` | Private **Supabase Storage** bucket (`campusprint-pdfs`) via short-lived signed URLs |
 | **Static Assets** | Flask `/static/...` | `scripts/build_static.py` -> `public/static/` served on Vercel CDN (`/sw.js` stays on Flask for `Service-Worker-Allowed: /` & `no-store`) |
@@ -118,18 +118,24 @@ Only administrators can approve or create shopkeeper accounts from `/admin`.
 
 ---
 
-## 8. Pre-Deploy Validation, Preview Testing, Promotion & Rollback
+## 8. Vercel Dashboard Settings, Validation, Promotion & Rollback
 
-1. **Validate production config locally before deploying:**
+1. **Vercel Project Settings -> Build and Deployment:**
+   - **Framework Preset:** `Flask` (or auto-detected from `"framework": "flask"` in `vercel.json`)
+   - **Root Directory:** `./` (or `CampusPrint` if `CampusPrint` sits inside a parent folder in your Git repo)
+   - **Build Command Override:** Leave OFF/default (uses `[tool.vercel.scripts].build = "python3 scripts/build_static.py"` in `pyproject.toml`)
+   - **Output Directory Override:** Leave OFF/default (Vercel serves `public/**` automatically for Flask static assets while routing Flask endpoints directly to `app:app`)
+   - **Fluid Compute:** Enabled (`"fluid": true` in `vercel.json`)
+2. **Validate production config locally before deploying:**
    ```powershell
    .\.venv\Scripts\python.exe app.py check-config
    .\.venv\Scripts\python.exe scripts\build_static.py
    .\.venv\Scripts\python.exe -m unittest tests.test_app
    ```
-2. **Deploy Preview first:**
+3. **Deploy Preview first:**
    - Push to a feature branch or deploy a Vercel Preview (`vercel`).
    - Run smoke checks on the Preview URL: `GET /healthz`, student signup/login, direct PDF upload + quote, Cash at Pickup & Razorpay Test Mode checkout, shopkeeper PDF download redirect, 6-digit + QR collection, and admin dashboard.
-3. **Promote / Deploy Production & Rollback:**
+4. **Promote / Deploy Production & Rollback:**
    - Run `app.py migrate-db` against the production Neon database (`001`–`003` are backward-compatible and additive).
    - Deploy to production (`vercel --prod` or merge to `main` via Vercel Git integration).
    - Verify **HTTPS & Custom Domain** (`https://...`), HSTS header, PWA manifest (`/manifest.webmanifest`), service worker (`/sw.js`), camera QR scanner permissions, geolocation, and iOS standalone Web Push.

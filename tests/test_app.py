@@ -5200,17 +5200,32 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         import json as _json
         import tempfile
         from pathlib import Path
-        from api import index as vercel_index
         from scripts.build_static import build_static
 
-        self.assertIs(vercel_index.app, campusprint.app)
-        self.assertIs(vercel_index.application, campusprint.app)
-
-        vercel_cfg = _json.loads((Path(__file__).resolve().parent.parent / "vercel.json").read_text(encoding="utf-8"))
+        repo_root = Path(__file__).resolve().parent.parent
+        vercel_cfg = _json.loads((repo_root / "vercel.json").read_text(encoding="utf-8"))
+        self.assertEqual(vercel_cfg["framework"], "flask")
         self.assertTrue(vercel_cfg["fluid"])
-        self.assertEqual(vercel_cfg["outputDirectory"], "public")
-        self.assertIn("api/index.py", vercel_cfg["functions"])
+        self.assertIn("app.py", vercel_cfg["functions"])
+        self.assertNotIn("rewrites", vercel_cfg)
+        self.assertNotIn("outputDirectory", vercel_cfg)
+        self.assertNotIn("buildCommand", vercel_cfg)
         self.assertEqual(vercel_cfg["crons"][0]["path"], "/api/cron/cleanup-pdfs")
+
+        pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('entrypoint = "app:app"', pyproject_text)
+        self.assertIn('build = "python3 scripts/build_static.py"', pyproject_text)
+        self.assertFalse((repo_root / "api" / "index.py").exists())
+
+        for route_path in ("/", "/login", "/health", "/static/style.css", "/sw.js", "/manifest.webmanifest", "/offline"):
+            resp = self.client.get(route_path)
+            self.assertEqual(resp.status_code, 200, route_path)
+            if route_path == "/":
+                self.assertIn(b"CampusPrint", resp.data)
+                self.assertIn(b"/static/style.css", resp.data)
+            elif route_path == "/sw.js":
+                self.assertEqual(resp.headers.get("Service-Worker-Allowed"), "/")
+            resp.close()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_dir = Path(tmpdir) / "public"

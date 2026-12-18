@@ -1,20 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "flask",
   "fluid": true,
-  "buildCommand": "python3 scripts/build_static.py",
-  "outputDirectory": "public",
   "functions": {
-    "api/index.py": {
+    "app.py": {
       "maxDuration": 30,
-      "includeFiles": "{templates/**,static/**,app.py,db_backend.py,storage_backend.py,migrations.py}"
+      "includeFiles": "{templates/**,static/**,db_backend.py,storage_backend.py,migrations.py}"
     }
   },
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/api/index"
-    }
-  ],
   "headers": [
     {
       "source": "/static/(.*)",
