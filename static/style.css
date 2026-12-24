@@ -2349,3 +2349,44 @@ details.refund-box summary {
     border-color: #ccc;
   }
 }
+
+.requirement-filter-bar {
+  margin: 12px 0;
+  padding: 12px 14px;
+}
+
+.req-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.req-filter-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.checkbox-inline input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+
+.shop-specialty-line {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--brand, #4f46e5);
+  margin: 4px 0;
+}

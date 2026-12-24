@@ -26,6 +26,16 @@
   const searchBtn = document.querySelector('#student-address-search-btn');
   const searchResultsBox = document.querySelector('#student-search-results');
 
+  const filterMode = document.querySelector('#filter-mode');
+  const filterPaperSize = document.querySelector('#filter-paper-size');
+  const filterPayment = document.querySelector('#filter-payment');
+  const filterMaxRate = document.querySelector('#filter-max-rate');
+  const filterMaxDistance = document.querySelector('#filter-max-distance');
+  const filterDuplex = document.querySelector('#filter-duplex');
+  const filterBinding = document.querySelector('#filter-binding');
+  const filterOpenOnly = document.querySelector('#filter-open-only');
+  const resetFiltersBtn = document.querySelector('#reset-shop-filters-btn');
+
   const shopSelect = form.querySelector('[name="shop_id"]');
   const printerInput = form.querySelector('#selected-printer-id');
   const destinationSummary = document.querySelector('#selected-destination-summary');
@@ -113,6 +123,26 @@
   const selectShopAndPrinter = (shopId, printerId, shopName, printerName) => {
     form.dataset.programmaticSelect = '1';
     if (shopSelect) shopSelect.value = String(shopId);
+    if (filterMode && filterMode.value) {
+      const modeInput = form.querySelector('[name="mode"]');
+      if (modeInput) modeInput.value = filterMode.value;
+    }
+    if (filterPaperSize && filterPaperSize.value) {
+      const sizeInput = form.querySelector('[name="paper_size"]');
+      if (sizeInput) sizeInput.value = filterPaperSize.value;
+    }
+    if (filterDuplex && filterDuplex.checked) {
+      const sideInput = form.querySelector('[name="sidedness"]');
+      if (sideInput) sideInput.value = 'double';
+    }
+    if (filterBinding && filterBinding.checked) {
+      const bindInput = form.querySelector('[name="binding"]');
+      if (bindInput) bindInput.value = 'spiral';
+    }
+    if (filterPayment && filterPayment.value) {
+      const payInput = form.querySelector('[name="payment_method"]');
+      if (payInput) payInput.value = filterPayment.value;
+    }
     delete form.dataset.programmaticSelect;
     if (printerInput) printerInput.value = printerId ? String(printerId) : '';
     renderDestinationSummary(shopName, printerName);
@@ -383,9 +413,18 @@
         shopMeta.textContent = parts.join(' · ');
         card.append(shopMeta);
 
+        if (opt.shop_specialty) {
+          const specLine = document.createElement('p');
+          specLine.className = 'shop-specialty-line';
+          specLine.textContent = opt.shop_specialty;
+          card.append(specLine);
+        }
+
         const capLine = document.createElement('p');
         capLine.className = 'muted';
-        capLine.textContent = `${opt.capabilities.join(' · ')} · ${opt.speed_ppm} ppm · ${opt.printer_status}`;
+        const payList = (opt.payment_methods && opt.payment_methods.length) ? opt.payment_methods.join('/') : 'UPI/Cash';
+        const bindLabel = opt.supports_binding === false ? 'No binding' : 'Spiral binding';
+        capLine.textContent = `${opt.capabilities.join(' · ')} · ${bindLabel} · ${payList} · ${opt.speed_ppm} ppm · ${opt.printer_status}`;
         card.append(capLine);
 
         const priceLine = document.createElement('p');
@@ -500,6 +539,22 @@
         formData.set('sample_pages', '1');
       }
       formData.set('sort_by', sortSelect ? sortSelect.value : 'best');
+      if (filterMode && filterMode.value) formData.set('filter_mode', filterMode.value);
+      else formData.delete('filter_mode');
+      if (filterPaperSize && filterPaperSize.value) formData.set('filter_paper_size', filterPaperSize.value);
+      else formData.delete('filter_paper_size');
+      if (filterPayment && filterPayment.value) formData.set('filter_payment', filterPayment.value);
+      else formData.delete('filter_payment');
+      if (filterMaxRate && filterMaxRate.value) formData.set('filter_max_rate', filterMaxRate.value);
+      else formData.delete('filter_max_rate');
+      if (filterMaxDistance && filterMaxDistance.value) formData.set('filter_max_distance_m', filterMaxDistance.value);
+      else formData.delete('filter_max_distance_m');
+      if (filterDuplex && filterDuplex.checked) formData.set('filter_duplex', '1');
+      else formData.delete('filter_duplex');
+      if (filterBinding && filterBinding.checked) formData.set('filter_binding', '1');
+      else formData.delete('filter_binding');
+      if (filterOpenOnly && filterOpenOnly.checked) formData.set('filter_open_only', '1');
+      else formData.delete('filter_open_only');
       if (studentLat !== null && studentLng !== null) {
         formData.set('student_lat', studentLat.toFixed(6));
         formData.set('student_lng', studentLng.toFixed(6));
@@ -759,6 +814,23 @@
   if (compareBtn) compareBtn.addEventListener('click', () => runComparison());
   if (sortSelect) sortSelect.addEventListener('change', () => runComparison());
   if (clearLocBtn) clearLocBtn.addEventListener('click', clearStudentCoordinates);
+
+  [filterMode, filterPaperSize, filterPayment, filterMaxRate, filterMaxDistance, filterDuplex, filterBinding, filterOpenOnly].forEach((el) => {
+    if (el) el.addEventListener('change', () => runComparison());
+  });
+  if (resetFiltersBtn) {
+    resetFiltersBtn.addEventListener('click', () => {
+      if (filterMode) filterMode.value = '';
+      if (filterPaperSize) filterPaperSize.value = '';
+      if (filterPayment) filterPayment.value = '';
+      if (filterMaxRate) filterMaxRate.value = '';
+      if (filterMaxDistance) filterMaxDistance.value = '';
+      if (filterDuplex) filterDuplex.checked = false;
+      if (filterBinding) filterBinding.checked = false;
+      if (filterOpenOnly) filterOpenOnly.checked = false;
+      runComparison();
+    });
+  }
 
   if (applyManualBtn) {
     applyManualBtn.addEventListener('click', () => {

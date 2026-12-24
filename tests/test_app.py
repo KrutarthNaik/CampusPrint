@@ -4481,11 +4481,11 @@ class CampusPrintWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmp_denied["eligible"]), 2)
 
     def test_web_push_subscriptions_privacy_lifecycle_and_delivery(self):
-        # 1. Verify SW push + notificationclick handlers, version v12, & print3d.js allowlisted
+        # 1. Verify SW push + notificationclick handlers, version v13, & print3d.js allowlisted
         sw_resp = self.client.get("/sw.js")
         sw_js = sw_resp.data.decode("utf-8")
         sw_resp.close()
-        self.assertIn("campusprint-static-v12", sw_js)
+        self.assertIn("campusprint-static-v13", sw_js)
         self.assertIn("/static/print3d.js", sw_js)
         self.assertNotIn("/static/pickup.js", sw_js)
         self.assertIn("addEventListener('push'", sw_js)
@@ -5235,6 +5235,150 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertTrue((out_dir / "static" / "upload.js").is_file())
             self.assertFalse((out_dir / "static" / "sw.js").exists())
             self.assertFalse((out_dir / "sw.js").exists())
+
+    def test_multi_shop_seeding_and_student_requirement_filters(self):
+        with campusprint.app.app_context():
+            first = campusprint.seed_campus_shops()
+            self.assertEqual(len(first["shops"]), 5)
+            self.assertTrue(all(s["created"] for s in first["shops"]))
+            second = campusprint.seed_campus_shops()
+            self.assertTrue(all(not s["created"] for s in second["shops"]))
+            total_shops = campusprint.db().execute("SELECT COUNT(*) FROM shops").fetchone()[0]
+            self.assertEqual(total_shops, 6)
+            hostel_sid = campusprint.db().execute(
+                "SELECT id FROM shops WHERE name='Hostel Gate 24x7 Quick Copy'"
+            ).fetchone()["id"]
+
+        self.login("other@example.test", "other-password")
+        stu_html = self.client.get("/student").data.decode("utf-8")
+        for fid in ("filter-mode", "filter-paper-size", "filter-payment", "filter-max-rate", "filter-max-distance", "filter-duplex", "filter-binding", "filter-open-only"):
+            self.assertIn(f'id="{fid}"', stu_html)
+
+        # Color filter excludes Hostel Gate (B&W only)
+        cmp_color = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_mode="color").get_json()
+        color_shops = {e["shop_name"] for e in cmp_color["eligible"]}
+        self.assertIn("Engineering Block Color & A3 Studio", color_shops)
+        self.assertNotIn("Hostel Gate 24x7 Quick Copy", color_shops)
+
+        # A3 filter excludes A4-only shops
+        cmp_a3 = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_paper_size="A3").get_json()
+        a3_shops = {e["shop_name"] for e in cmp_a3["eligible"]}
+        self.assertIn("Engineering Block Color & A3 Studio", a3_shops)
+        self.assertNotIn("Central Library Express Print", a3_shops)
+        self.assertNotIn("Hostel Gate 24x7 Quick Copy", a3_shops)
+
+        # Duplex filter excludes single-sided plotter lab
+        cmp_dup = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_duplex="1").get_json()
+        dup_shops = {e["shop_name"] for e in cmp_dup["eligible"]}
+        self.assertIn("Central Library Express Print", dup_shops)
+        self.assertNotIn("Architecture & Design Plotter Lab", dup_shops)
+
+        # Binding filter excludes Hostel Gate (no binding)
+        cmp_bind = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_binding="1").get_json()
+        bind_shops = {e["shop_name"] for e in cmp_bind["eligible"]}
+        self.assertIn("Main Canteen Thesis & Binding Hub", bind_shops)
+        self.assertNotIn("Hostel Gate 24x7 Quick Copy", bind_shops)
+
+        # Cash filter excludes Hostel Gate (UPI only)
+        cmp_cash = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_payment="Cash").get_json()
+        cash_shops = {e["shop_name"] for e in cmp_cash["eligible"]}
+        self.assertNotIn("Hostel Gate 24x7 Quick Copy", cash_shops)
+        self.assertIn("Central Library Express Print", cash_shops)
+
+        # Max rate ₹2/page excludes ₹2.50/₹3.00 shops
+        cmp_rate = self.post("/orders/compare", sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_max_rate="2").get_json()
+        rate_shops = {e["shop_name"] for e in cmp_rate["eligible"]}
+        self.assertIn("Central Library Express Print", rate_shops)
+        self.assertNotIn("Hostel Gate 24x7 Quick Copy", rate_shops)
+        self.assertNotIn("Architecture & Design Plotter Lab", rate_shops)
+
+        # Max distance 300 m near Central Library keeps nearby shops and filters far ones
+        cmp_dist = self.post(
+            "/orders/compare",
+            sample_pages="2", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none",
+            student_lat="19.0762", student_lng="72.8779", filter_max_distance_m="200",
+        ).get_json()
+        dist_shops = {e["shop_name"] for e in cmp_dist["eligible"]}
+        self.assertIn("Central Library Express Print", dist_shops)
+        self.assertNotIn("Hostel Gate 24x7 Quick Copy", dist_shops)
+
+        # Checkout enforces shop service capabilities (reject Cash and Spiral Binding at Hostel Gate)
+        cash_bad = self.post("/orders", pdfs=[(make_pdf(1), "late.pdf")], shop_id=str(hostel_sid), copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", payment_method="Cash")
+        self.assertIn(b"UPI only", cash_bad.data)
+        bind_bad = self.post("/orders", pdfs=[(make_pdf(1), "thesis.pdf")], shop_id=str(hostel_sid), copies="1", mode="bw", paper_size="A4", sidedness="single", binding="spiral", payment_method="UPI")
+        self.assertIn(b"spiral binding", bind_bad.data)
+        with campusprint.app.app_context():
+            self.assertEqual(campusprint.db().execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+    def test_shopkeeper_and_admin_shop_service_capabilities_and_filtering(self):
+        # Shopkeeper updates service capabilities and cannot disable both Cash & UPI
+        self.login("shop@example.test", "shop-password")
+        shop_page = self.client.get("/shop")
+        self.assertEqual(shop_page.status_code, 200)
+        self.assertIn(b"Student discovery &amp; service capabilities", shop_page.data)
+
+        blocked_both = self.post("/shop/settings/services", shop_specialty="Test Shop")
+        self.assertIn(b"at least one payment method", blocked_both.data)
+
+        self.post("/shop/settings/services", shop_specialty="Fast Thesis Specialist", accepts_upi="1")
+        with campusprint.app.app_context():
+            def_sid = campusprint.default_shop_id()
+            svc = campusprint.shop_service_config(def_sid)
+            self.assertEqual(svc["shop_specialty"], "Fast Thesis Specialist")
+            self.assertFalse(svc["supports_binding"])
+            self.assertFalse(svc["accepts_cash"])
+            self.assertTrue(svc["accepts_upi"])
+
+        # Student sees updated capability reflected in comparison
+        self.login("other@example.test", "other-password")
+        cmp_cash = self.post("/orders/compare", sample_pages="1", copies="1", mode="bw", paper_size="A4", sidedness="single", binding="none", filter_payment="Cash").get_json()
+        self.assertEqual(cmp_cash["eligible"], [])
+
+        # Cross-role guard: student & shopkeeper cannot hit admin seed/services endpoints
+        self.assertEqual(self.post("/admin/shops/seed-samples").status_code, 403)
+        self.login("shop@example.test", "shop-password")
+        self.assertEqual(self.post("/admin/shops/seed-samples").status_code, 403)
+
+        # Admin seeds 5 sample shops, filters by capability/search, and updates shop services
+        with campusprint.app.app_context():
+            campusprint.db().execute(
+                "INSERT INTO users(name,email,password,role,status) VALUES('Admin','admin@example.test',?,'admin','active')",
+                (generate_password_hash("admin-password"),),
+            )
+            campusprint.db().commit()
+        self.login("admin@example.test", "admin-password")
+        seeded = self.post("/admin/shops/seed-samples")
+        self.assertIn(b"5 created", seeded.data)
+
+        def shops_table_slice(html_text):
+            start = html_text.index("Participating print shops")
+            end = html_text.index("Registered printers &amp; availability monitor", start)
+            return html_text[start:end]
+
+        a3_page = shops_table_slice(self.client.get("/admin/platform?shop_cap=a3").data.decode("utf-8"))
+        self.assertIn("Showing 4 of 6 registered shops", a3_page)
+        self.assertIn("<strong>Engineering Block Color &amp; A3 Studio</strong>", a3_page)
+        self.assertNotIn("<strong>Hostel Gate 24x7 Quick Copy</strong>", a3_page)
+
+        upi_page = shops_table_slice(self.client.get("/admin/platform?shop_cap=upi_only").data.decode("utf-8"))
+        self.assertIn("<strong>Hostel Gate 24x7 Quick Copy</strong>", upi_page)
+        self.assertNotIn("<strong>Central Library Express Print</strong>", upi_page)
+
+        search_page = shops_table_slice(self.client.get("/admin/platform?sq=Plotter").data.decode("utf-8"))
+        self.assertIn("Showing 1 of 6 registered shops", search_page)
+        self.assertIn("<strong>Architecture &amp; Design Plotter Lab</strong>", search_page)
+        self.assertNotIn("<strong>Central Library Express Print</strong>", search_page)
+
+        with campusprint.app.app_context():
+            lib_sid = campusprint.db().execute(
+                "SELECT id FROM shops WHERE name='Central Library Express Print'"
+            ).fetchone()["id"]
+        self.post(f"/admin/shops/{lib_sid}/services", shop_specialty="Admin Verified Budget Hub", supports_binding="1", accepts_upi="1")
+        with campusprint.app.app_context():
+            lib_svc = campusprint.shop_service_config(lib_sid)
+            self.assertEqual(lib_svc["shop_specialty"], "Admin Verified Budget Hub")
+            self.assertFalse(lib_svc["accepts_cash"])
+            self.assertTrue(lib_svc["supports_binding"])
 
 
 if __name__ == "__main__":

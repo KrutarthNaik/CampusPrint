@@ -45,6 +45,13 @@
         <label>Contact phone<input name="contact_phone" maxlength="30"></label>
         <label>Contact email<input type="email" name="contact_email" maxlength="254"></label>
       </div>
+      <label>Shop specialty / tagline<input name="shop_specialty" maxlength="160" placeholder="e.g. HD Color, CAD &amp; A3 Prints"></label>
+      <input type="hidden" name="service_fields_present" value="1">
+      <div class="req-filter-checks" style="margin-bottom:10px">
+        <label class="checkbox-inline"><input type="checkbox" name="supports_binding" value="1" checked> Offer spiral binding</label>
+        <label class="checkbox-inline"><input type="checkbox" name="accepts_upi" value="1" checked> Accept UPI</label>
+        <label class="checkbox-inline"><input type="checkbox" name="accepts_cash" value="1" checked> Accept Cash</label>
+      </div>
       <label>Assign shopkeeper (optional)
         <select name="owner_id">
           <option value="">Unassigned</option>
@@ -78,15 +85,85 @@
 </div>
 
 <section class="panel section-gap">
-  <h2>Participating print shops</h2>
+  <div class="split">
+    <div>
+      <h2>Participating print shops</h2>
+      <p class="muted">Showing {{ filtered_shops|length }} of {{ all_shops|length }} registered shops.</p>
+    </div>
+    {% if can_seed_sample_shops %}
+    <form method="post" action="{{ url_for('admin_seed_sample_shops') }}" data-confirm="Load 5 sample campus print shops (Library, Engineering, Hostel Gate, Main Canteen, Design Lab)? Existing shops and orders are preserved.">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="secondary" type="submit">Load 5 sample campus shops</button>
+    </form>
+    {% endif %}
+  </div>
+  <form method="get" action="{{ url_for('admin_platform') }}" class="filter-grid" style="margin:12px 0">
+    <label>Search shops<input type="search" name="sq" value="{{ shop_filters.sq }}" placeholder="Name, location, specialty"></label>
+    <label>Status
+      <select name="shop_status">
+        <option value="">All statuses</option>
+        <option value="active" {{ 'selected' if shop_filters.shop_status=='active' }}>Active</option>
+        <option value="inactive" {{ 'selected' if shop_filters.shop_status=='inactive' }}>Inactive</option>
+      </select>
+    </label>
+    <label>Capability
+      <select name="shop_cap">
+        <option value="">Any capability</option>
+        <option value="color" {{ 'selected' if shop_filters.shop_cap=='color' }}>Color printing</option>
+        <option value="a3" {{ 'selected' if shop_filters.shop_cap=='a3' }}>A3 paper size</option>
+        <option value="duplex" {{ 'selected' if shop_filters.shop_cap=='duplex' }}>Duplex / double-sided</option>
+        <option value="binding" {{ 'selected' if shop_filters.shop_cap=='binding' }}>Spiral binding</option>
+        <option value="cash" {{ 'selected' if shop_filters.shop_cap=='cash' }}>Accepts Cash</option>
+        <option value="upi_only" {{ 'selected' if shop_filters.shop_cap=='upi_only' }}>UPI only</option>
+      </select>
+    </label>
+    <label>Assignment
+      <select name="shop_assign">
+        <option value="">All</option>
+        <option value="assigned" {{ 'selected' if shop_filters.shop_assign=='assigned' }}>Assigned</option>
+        <option value="unassigned" {{ 'selected' if shop_filters.shop_assign=='unassigned' }}>Unassigned</option>
+      </select>
+    </label>
+    <div class="nav">
+      <button type="submit">Filter shops</button>
+      <a class="button secondary" href="{{ url_for('admin_platform') }}">Reset</a>
+    </div>
+  </form>
   <div class="tablewrap">
     <table data-paginate-table="12">
-      <thead><tr><th>ID</th><th>Shop &amp; Location</th><th>Assigned Shopkeeper</th><th>Orders &amp; Net Revenue</th><th>Status &amp; Assignment</th></tr></thead>
+      <thead><tr><th>ID</th><th>Shop &amp; Location</th><th>Capabilities &amp; Rates</th><th>Assigned Shopkeeper</th><th>Orders &amp; Net Revenue</th><th>Status &amp; Assignment</th></tr></thead>
       <tbody>
-      {% for s in all_shops %}
+      {% for s in filtered_shops %}
+        {% set scaps = shop_caps_map.get(s.id) %}
         <tr>
           <td>#{{ s.id }}</td>
-          <td><strong>{{ s.name }}</strong><br><span class="muted">{{ s.location or 'No campus counter' }}</span>{% if s.address %}<br><span class="muted">{{ s.address }}</span>{% endif %}{% if s.latitude is not none and s.longitude is not none %}<br><span class="muted">{{ s.latitude }}, {{ s.longitude }} (<a href="https://www.openstreetmap.org/?mlat={{ s.latitude }}&amp;mlon={{ s.longitude }}#map=17/{{ s.latitude }}/{{ s.longitude }}" target="_blank" rel="noopener">Map</a>)</span>{% endif %}</td>
+          <td><strong>{{ s.name }}</strong>{% if scaps and scaps.shop_specialty %}<br><span class="shop-specialty-line">{{ scaps.shop_specialty }}</span>{% endif %}<br><span class="muted">{{ s.location or 'No campus counter' }}</span>{% if s.address %}<br><span class="muted">{{ s.address }}</span>{% endif %}{% if s.latitude is not none and s.longitude is not none %}<br><span class="muted">{{ s.latitude }}, {{ s.longitude }} (<a href="https://www.openstreetmap.org/?mlat={{ s.latitude }}&amp;mlon={{ s.longitude }}#map=17/{{ s.latitude }}/{{ s.longitude }}" target="_blank" rel="noopener">Map</a>)</span>{% endif %}</td>
+          <td>
+            {% if scaps %}
+              <div class="badge-row">
+                {% if scaps.supports_color %}<span class="tag tag-brand">Color</span>{% else %}<span class="tag">B&amp;W only</span>{% endif %}
+                {% if scaps.supports_a3 %}<span class="tag tag-brand">A3</span>{% else %}<span class="tag">A4</span>{% endif %}
+                {% if scaps.supports_duplex %}<span class="tag tag-success">Duplex</span>{% endif %}
+                <span class="tag {{ 'tag-success' if scaps.supports_binding else 'tag-warn' }}">{{ 'Binding' if scaps.supports_binding else 'No binding' }}</span>
+                {% if scaps.accepts_upi %}<span class="tag">UPI</span>{% endif %}
+                {% if scaps.accepts_cash %}<span class="tag">Cash</span>{% else %}<span class="tag tag-warn">UPI only</span>{% endif %}
+              </div>
+              <span class="muted">B&amp;W ₹{{ rate_label(scaps.bw_page_price_paise) }} · Color ₹{{ rate_label(scaps.color_page_price_paise) }} · Bind ₹{{ rate_label(scaps.spiral_binding_price_paise) }}</span>
+              <details style="margin-top:6px">
+                <summary>Edit services</summary>
+                <form method="post" action="{{ url_for('admin_update_shop_services', sid=s.id) }}" style="margin-top:6px">
+                  <input type="hidden" name="csrf" value="{{ csrf }}">
+                  <label>Specialty<input type="text" name="shop_specialty" maxlength="160" value="{{ scaps.shop_specialty }}"></label>
+                  <div class="req-filter-checks" style="margin:6px 0">
+                    <label class="checkbox-inline"><input type="checkbox" name="supports_binding" value="1" {% if scaps.supports_binding %}checked{% endif %}> Binding</label>
+                    <label class="checkbox-inline"><input type="checkbox" name="accepts_upi" value="1" {% if scaps.accepts_upi %}checked{% endif %}> UPI</label>
+                    <label class="checkbox-inline"><input type="checkbox" name="accepts_cash" value="1" {% if scaps.accepts_cash %}checked{% endif %}> Cash</label>
+                  </div>
+                  <button class="secondary btn-sm" type="submit">Save services</button>
+                </form>
+              </details>
+            {% endif %}
+          </td>
           <td>{% if s.owner_name %}{{ s.owner_name }}<br><span class="muted">{{ s.owner_email }} ({{ s.owner_status }})</span>{% else %}<span class="muted">Unassigned</span>{% endif %}</td>
           <td>{{ s.order_count or 0 }} orders<br><span class="muted">₹{{ money(s.revenue_paise or 0) }} net</span>{% if shop_printer_counts is defined and s.id in shop_printer_counts %}<br><span class="muted">Printers: {{ shop_printer_counts[s.id].available }}/{{ shop_printer_counts[s.id].active }} ready ({{ shop_printer_counts[s.id].total }} total)</span>{% endif %}</td>
           <td>
@@ -106,6 +183,8 @@
             </form>
           </td>
         </tr>
+      {% else %}
+        <tr><td colspan="6"><div class="empty-state">No shops match the selected filters.</div></td></tr>
       {% endfor %}
       </tbody>
     </table>

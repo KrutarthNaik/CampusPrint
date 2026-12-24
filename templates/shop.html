@@ -313,6 +313,29 @@
   </section>
 </div>
 
+<section class="panel config-grid" id="service-capabilities-panel">
+  <h2>Student discovery &amp; service capabilities</h2>
+  <p class="muted">Controls which student requirement filters match your shop in nearby comparisons.</p>
+  <div class="badge-row" style="margin-bottom:10px">
+    {% if shop_caps.supports_bw %}<span class="tag">B&amp;W ₹{{ rate_label(shop_caps.bw_page_price_paise) }}/pg</span>{% endif %}
+    {% if shop_caps.supports_color %}<span class="tag tag-brand">Color ₹{{ rate_label(shop_caps.color_page_price_paise) }}/pg</span>{% endif %}
+    {% if shop_caps.supports_a4 %}<span class="tag">A4</span>{% endif %}
+    {% if shop_caps.supports_a3 %}<span class="tag tag-brand">A3</span>{% endif %}
+    {% if shop_caps.supports_duplex %}<span class="tag tag-success">Duplex</span>{% endif %}
+    <span class="tag {{ 'tag-success' if service_cfg.supports_binding else 'tag-warn' }}">{{ 'Spiral binding' if service_cfg.supports_binding else 'No binding' }}</span>
+    <span class="tag {{ 'tag-success' if service_cfg.accepts_upi else 'tag-warn' }}">{{ 'UPI accepted' if service_cfg.accepts_upi else 'No UPI' }}</span>
+    <span class="tag {{ 'tag-success' if service_cfg.accepts_cash else 'tag-warn' }}">{{ 'Cash accepted' if service_cfg.accepts_cash else 'UPI only' }}</span>
+  </div>
+  <form method="post" action="{{ url_for('configure_shop_services') }}" class="settings-grid">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label style="grid-column:1 / -1">Shop specialty tagline<input type="text" name="shop_specialty" maxlength="160" value="{{ service_cfg.shop_specialty }}" placeholder="e.g. Budget B&amp;W &amp; Fast Duplex or CAD &amp; A3 Color Studio"></label>
+    <label class="checkbox-inline"><input type="checkbox" name="supports_binding" value="1" {% if service_cfg.supports_binding %}checked{% endif %}> Offer spiral binding</label>
+    <label class="checkbox-inline"><input type="checkbox" name="accepts_upi" value="1" {% if service_cfg.accepts_upi %}checked{% endif %}> Accept UPI payments</label>
+    <label class="checkbox-inline"><input type="checkbox" name="accepts_cash" value="1" {% if service_cfg.accepts_cash %}checked{% endif %}> Accept Cash at Pickup</label>
+    <div><button type="submit">Save service capabilities</button></div>
+  </form>
+</section>
+
 <section class="panel config-grid" id="printers-panel">
   <div class="split">
     <div>

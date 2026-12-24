@@ -71,6 +71,56 @@
     <div id="student-search-results" class="search-results-box" aria-live="polite" hidden></div>
   </div>
 
+  <div class="requirement-filter-bar panel-subtle" id="shop-requirement-filters" aria-label="Filter print shops by requirement">
+    <div class="req-filter-grid">
+      <label class="compact-label">Print mode
+        <select id="filter-mode">
+          <option value="">Any mode</option>
+          <option value="bw">Black &amp; white</option>
+          <option value="color">Color</option>
+        </select>
+      </label>
+      <label class="compact-label">Paper size
+        <select id="filter-paper-size">
+          <option value="">Any size</option>
+          <option value="A4">A4</option>
+          <option value="A3">A3</option>
+        </select>
+      </label>
+      <label class="compact-label">Payment
+        <select id="filter-payment">
+          <option value="">Any payment</option>
+          <option value="UPI">UPI</option>
+          <option value="Cash">Cash at Pickup</option>
+        </select>
+      </label>
+      <label class="compact-label">Max rate
+        <select id="filter-max-rate">
+          <option value="">Any price</option>
+          <option value="2">Up to ₹2/page</option>
+          <option value="3">Up to ₹3/page</option>
+          <option value="5">Up to ₹5/page</option>
+          <option value="10">Up to ₹10/page</option>
+        </select>
+      </label>
+      <label class="compact-label">Distance
+        <select id="filter-max-distance">
+          <option value="">Any distance</option>
+          <option value="300">Within 300 m</option>
+          <option value="500">Within 500 m</option>
+          <option value="1000">Within 1 km</option>
+          <option value="2000">Within 2 km</option>
+        </select>
+      </label>
+    </div>
+    <div class="req-filter-checks">
+      <label class="checkbox-inline"><input id="filter-duplex" type="checkbox" value="1"> Double-sided / Duplex</label>
+      <label class="checkbox-inline"><input id="filter-binding" type="checkbox" value="1"> Spiral binding</label>
+      <label class="checkbox-inline"><input id="filter-open-only" type="checkbox" value="1"> Open now only</label>
+      <button id="reset-shop-filters-btn" type="button" class="secondary btn-sm">Reset filters</button>
+    </div>
+  </div>
+
   <p class="muted" id="nearby-location-status" aria-live="polite">Your location is optional and never stored. Use current location, search an address, click the map, or drag the blue pin to compare distances.</p>
 
   <div class="nearby-split">

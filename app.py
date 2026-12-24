@@ -150,7 +150,7 @@ _SCHEMA_INITIALIZED=False
 def init():
     global _SCHEMA_INITIALIZED
     run_migrations(db())
-    for name,value in [('pending_cash_order_limit','3'),('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168'),('allow_student_registration','1'),('allow_shopkeeper_applications','1'),('max_upload_documents',str(MAX_DOCUMENTS)),('max_upload_mb','20'),('max_pdf_pages',str(MAX_PDF_PAGES)),('global_max_pdf_retention_hours','720'),('support_email','')]:
+    for name,value in [('pending_cash_order_limit','3'),('printer_bw_ppm','30'),('printer_color_ppm','12'),('binding_minutes','10'),('printer_paused_until','0'),('bw_page_price_paise',str(BW_PAGE_PRICE_PAISE)),('color_page_price_paise',str(COLOR_PAGE_PRICE_PAISE)),('a4_surcharge_paise','0'),('a3_multiplier_bps',str(A3_PRICE_MULTIPLIER*100)),('spiral_binding_price_paise',str(SPIRAL_BINDING_PRICE_PAISE)),('duplex_sheet_discount_paise','0'),('shop_open_time','00:00'),('shop_close_time','23:59'),('shop_temporarily_closed','0'),('shop_closure_reason',''),('printer_available','1'),('printer_note',''),('pdf_retention_hours','0'),('abandoned_pdf_retention_hours','168'),('allow_student_registration','1'),('allow_shopkeeper_applications','1'),('max_upload_documents',str(MAX_DOCUMENTS)),('max_upload_mb','20'),('max_pdf_pages',str(MAX_PDF_PAGES)),('global_max_pdf_retention_hours','720'),('support_email',''),('supports_binding','1'),('accepts_cash','1'),('accepts_upi','1'),('shop_specialty','')]:
         db().execute('INSERT OR IGNORE INTO app_settings(name,value) VALUES(?,?)',(name,value))
     db().execute('''INSERT OR IGNORE INTO print_queue(order_id)
         SELECT id FROM orders WHERE status IN ('Queued','Printing')
@@ -634,6 +634,35 @@ def pricing_config(shop_id=None):
     config['spiral_binding_price_paise']=min(200000,max(0,config['spiral_binding_price_paise']))
     config['duplex_sheet_discount_paise']=min(50000,max(0,config['duplex_sheet_discount_paise']))
     return config
+
+def shop_service_config(shop_id=None):
+    defaults={'supports_binding':True,'accepts_cash':True,'accepts_upi':True,'shop_specialty':''}
+    if not has_app_context(): return dict(defaults)
+    return {
+        'supports_binding':setting('supports_binding','1',shop_id=shop_id)!='0',
+        'accepts_cash':setting('accepts_cash','1',shop_id=shop_id)!='0',
+        'accepts_upi':setting('accepts_upi','1',shop_id=shop_id)!='0',
+        'shop_specialty':(setting('shop_specialty','',shop_id=shop_id) or '').strip(),
+    }
+
+def shop_capability_summary(shop_id):
+    svc=shop_service_config(shop_id)
+    rates=pricing_config(shop_id)
+    rows=db().execute('SELECT supports_bw,supports_color,supports_a4,supports_a3,supports_duplex FROM printers WHERE shop_id=? AND is_active=1',(int(shop_id),)).fetchall()
+    return {
+        'supports_bw':any(int(r['supports_bw']) for r in rows),
+        'supports_color':any(int(r['supports_color']) for r in rows),
+        'supports_a4':any(int(r['supports_a4']) for r in rows),
+        'supports_a3':any(int(r['supports_a3']) for r in rows),
+        'supports_duplex':any(int(r['supports_duplex']) for r in rows),
+        'supports_binding':svc['supports_binding'],
+        'accepts_cash':svc['accepts_cash'],
+        'accepts_upi':svc['accepts_upi'],
+        'shop_specialty':svc['shop_specialty'],
+        'bw_page_price_paise':rates['bw_page_price_paise'],
+        'color_page_price_paise':rates['color_page_price_paise'],
+        'spiral_binding_price_paise':rates['spiral_binding_price_paise'],
+    }
 
 def rate_label(paise):
     return str(paise//100) if paise%100==0 else money(paise)
@@ -2107,11 +2136,24 @@ def printer_orderable_error(printer,ord_options,shop_id=None,has_printing_job=No
     elif st!='available':
         note=(row_get(printer,'status_note','') or '').strip()
         return f'Printer {st}'+(f' ({note})' if note else '')
+    svc=shop_service_config(sid)
+    if ord_options.get('binding')=='spiral' and not svc['supports_binding']:
+        return 'Shop does not offer spiral binding'
+    if ord_options.get('payment_method')=='Cash' and not svc['accepts_cash']:
+        return 'Shop accepts UPI only (Cash at Pickup disabled)'
+    if ord_options.get('payment_method')=='UPI' and not svc['accepts_upi']:
+        return 'Shop accepts Cash at Pickup only'
     return printer_compatibility_error(printer,ord_options)
 
-def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,sort_by='best',now=None):
+def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,sort_by='best',now=None,filters=None):
     """Compare eligible printers across active shops using Haversine distance, ETA, and independent shop pricing."""
     now=int(time.time() if now is None else now)
+    filters=filters or {}
+    req_payment=(filters.get('payment_method') or '').strip()
+    req_open_only=bool(filters.get('open_only'))
+    req_binding=bool(filters.get('require_binding'))
+    req_max_rate=filters.get('max_rate_paise')
+    req_max_dist=filters.get('max_distance_m')
     sort_key=(sort_by or 'best').strip().lower()
     if sort_key not in ('best','nearest','cheapest','fastest'):
         sort_key='best'
@@ -2127,6 +2169,10 @@ def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,
         is_open,hours_note=shop_open_state(now=now,shop_id=sid)
         cfg=queue_config(sid)
         rates=pricing_config(sid)
+        svc=shop_service_config(sid)
+        payment_methods=[]
+        if svc['accepts_upi']: payment_methods.append('UPI')
+        if svc['accepts_cash']: payment_methods.append('Cash')
         unit_rate=effective_page_rate_paise(options['mode'],options['paper_size'],rates=rates,shop_id=sid)
         page_charge,binding_charge=price_breakdown(
             selected_pages,options['copies'],options['mode'],options['binding'],
@@ -2149,6 +2195,19 @@ def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,
                 continue
             has_printing_job=any(ord_row['status']=='Printing' for ord_row in p.get('assigned_orders',[]))
             reason=printer_orderable_error(p,options,shop_id=sid,has_printing_job=has_printing_job)
+            if reason is None:
+                if req_open_only and not is_open:
+                    reason=f'Shop closed ({hours_note})'
+                elif req_binding and not svc['supports_binding']:
+                    reason='Shop does not offer spiral binding'
+                elif req_payment=='Cash' and not svc['accepts_cash']:
+                    reason='Shop accepts UPI only (Cash at Pickup disabled)'
+                elif req_payment=='UPI' and not svc['accepts_upi']:
+                    reason='Shop accepts Cash at Pickup only'
+                elif req_max_rate is not None and unit_rate>req_max_rate:
+                    reason=f'Rate ₹{money(unit_rate)}/pg exceeds ₹{money(req_max_rate)}/pg filter'
+                elif req_max_dist is not None and (distance_m is None or distance_m>req_max_dist):
+                    reason='Set location to filter by distance' if distance_m is None else f'Outside {req_max_dist} m filter ({format_distance_label(distance_m)})'
             speed=int(p['color_ppm']) if options['mode']=='color' else int(p['bw_ppm'])
             printed_pages=selected_pages*int(options['copies'])
             job_print_sec=(printed_pages*60+max(1,speed)-1)//max(1,speed)
@@ -2177,6 +2236,12 @@ def compare_nearby_printers(options,documents,student_lat=None,student_lng=None,
                 'shop_open':is_open,
                 'shop_hours':shop_hours,
                 'shop_hours_note':hours_note,
+                'shop_specialty':svc['shop_specialty'],
+                'supports_binding':svc['supports_binding'],
+                'accepts_cash':svc['accepts_cash'],
+                'accepts_upi':svc['accepts_upi'],
+                'payment_methods':payment_methods,
+                'service_tags':([*caps]+(['Spiral Binding'] if svc['supports_binding'] else ['No Binding'])+payment_methods),
                 'printer_id':int(p['id']),
                 'printer_name':p['name'],
                 'printer_status':p['status'],
@@ -2431,8 +2496,38 @@ def compare_orders():
                 sample_pages=1
             documents=[{'filename':'sample.pdf','pages':sample_pages,'selected_pages':sample_pages,'page_range':'','selection_mode':'all'}]
         sort_by=request.form.get('sort_by','best')
-        result=compare_nearby_printers(options,documents,student_lat=student_lat,student_lng=student_lng,sort_by=sort_by)
+        f_mode=(request.form.get('filter_mode') or '').strip().lower()
+        if f_mode in ('bw','color'):
+            options=dict(options); options['mode']=f_mode
+        f_size=(request.form.get('filter_paper_size') or '').strip().upper()
+        if f_size in ('A4','A3'):
+            options=dict(options); options['paper_size']=f_size
+        f_duplex=(request.form.get('filter_duplex') or '').strip().lower() in ('1','true','on','yes')
+        if f_duplex:
+            options=dict(options); options['sidedness']='double'
+        f_binding=(request.form.get('filter_binding') or '').strip().lower() in ('1','true','on','yes')
+        if f_binding:
+            options=dict(options); options['binding']='spiral'
+        f_payment=(request.form.get('filter_payment') or '').strip()
+        if f_payment in ('UPI','Cash'):
+            options=dict(options); options['payment_method']=f_payment
+        else:
+            f_payment=''
+        f_open=(request.form.get('filter_open_only') or '').strip().lower() in ('1','true','on','yes')
+        f_max_rate_raw=(request.form.get('filter_max_rate') or '').strip()
+        f_max_rate_paise=None
+        if f_max_rate_raw:
+            try:
+                f_max_rate_paise=int(Decimal(f_max_rate_raw)*100)
+                if f_max_rate_paise<0: f_max_rate_paise=None
+            except (InvalidOperation,ValueError):
+                f_max_rate_paise=None
+        f_max_dist_raw=(request.form.get('filter_max_distance_m') or '').strip()
+        f_max_dist_m=int(f_max_dist_raw) if f_max_dist_raw.isdigit() and int(f_max_dist_raw)>0 else None
+        req_filters={'payment_method':f_payment,'open_only':f_open,'require_binding':f_binding,'max_rate_paise':f_max_rate_paise,'max_distance_m':f_max_dist_m}
+        result=compare_nearby_printers(options,documents,student_lat=student_lat,student_lng=student_lng,sort_by=sort_by,filters=req_filters)
         result['uses_sample_pages']=uses_sample_pages
+        result['active_filters']={'mode':f_mode if f_mode in ('bw','color') else '','paper_size':f_size if f_size in ('A4','A3') else '','duplex':f_duplex,'binding':f_binding,'payment_method':f_payment,'open_only':f_open,'max_rate_paise':f_max_rate_paise,'max_distance_m':f_max_dist_m}
         return result,200
     except ValueError as exc:
         return {'error':str(exc)},400
@@ -2457,6 +2552,13 @@ def create_order():
         is_open,hours_note=shop_open_state(shop_id=sid)
         if not is_open: raise ValueError(f'The shop is currently not accepting new orders ({hours_note}).')
         options,documents,selected,page_charge,binding_charge,total_paise=quote_order(request.form,request.files.getlist('pdfs') or request.files.getlist('pdf'),request.form.getlist('page_ranges'),shop_id=sid)
+        svc=shop_service_config(sid)
+        if options['binding']=='spiral' and not svc['supports_binding']:
+            raise ValueError('Selected print shop does not offer spiral binding.')
+        if options['payment_method']=='Cash' and not svc['accepts_cash']:
+            raise ValueError('Selected print shop accepts UPI only (Cash at Pickup is disabled).')
+        if options['payment_method']=='UPI' and not svc['accepts_upi']:
+            raise ValueError('Selected print shop accepts Cash at Pickup only.')
         raw_pid=(request.form.get('printer_id') or '').strip()
         assigned_pid=None
         assigned_printer_name=None
@@ -2923,6 +3025,16 @@ def reorder_order(oid):
     is_open,hours_note=shop_open_state(shop_id=sid)
     if not is_open:
         flash(f'The shop is currently not accepting new orders ({hours_note}).')
+        return redirect(url_for('student'))
+    svc=shop_service_config(sid)
+    if o['binding']=='spiral' and not svc['supports_binding']:
+        flash('This shop no longer offers spiral binding. Choose another shop to reorder.')
+        return redirect(url_for('student'))
+    if o['payment_method']=='Cash' and not svc['accepts_cash']:
+        flash('This shop currently accepts UPI only. Choose another shop or payment method to reorder.')
+        return redirect(url_for('student'))
+    if o['payment_method']=='UPI' and not svc['accepts_upi']:
+        flash('This shop currently accepts Cash at Pickup only. Choose another shop or payment method to reorder.')
         return redirect(url_for('student'))
     if o['files_deleted_at']:
         flash(f'Previous PDF files for order #{oid} were deleted. Your printing preferences are pre-filled—please upload a fresh PDF.')
@@ -3440,6 +3552,8 @@ def shop():
         availability=availability,
         queue_config=config,
         shop_hours=shop_hours_config(sid),
+        service_cfg=shop_service_config(sid),
+        shop_caps=shop_capability_summary(sid),
         retention=retention_config(sid),
         downtime_minutes=downtime_minutes,
         printers_overview=printers_overview,
@@ -3465,7 +3579,7 @@ def shop_account_context(uid):
     docs=documents_for([o['id'] for o in shop_orders])
     analytics=compute_shop_analytics(shop_orders,docs)
     shop_audits=db().execute('SELECT l.*,u.name AS actor_name FROM shop_audit_logs l LEFT JOIN users u ON u.id=l.actor_id WHERE l.shop_id=? ORDER BY l.id DESC LIMIT 25',(sid,)).fetchall()
-    return dict(user=user,shop_info=shop_row,shop_hours=shop_hours_config(sid),analytics=analytics,shop_audits=shop_audits,printers_overview=shop_printers_overview(sid))
+    return dict(user=user,shop_info=shop_row,shop_hours=shop_hours_config(sid),service_cfg=shop_service_config(sid),shop_caps=shop_capability_summary(sid),analytics=analytics,shop_audits=shop_audits,printers_overview=shop_printers_overview(sid))
 
 @app.get('/shop/account')
 @auth('shop')
@@ -4434,6 +4548,28 @@ def configure_hours():
         db().commit(); flash('Shop hours and availability updated.')
     return redirect(url_for('shop'))
 
+@app.post('/shop/settings/services')
+@auth('shop')
+def configure_shop_services():
+    sid=current_shop()['id']
+    dest_account=(request.form.get('next')=='account')
+    supports_binding='1' if request.form.get('supports_binding') in ('1','on','true') else '0'
+    accepts_cash='1' if request.form.get('accepts_cash') in ('1','on','true') else '0'
+    accepts_upi='1' if request.form.get('accepts_upi') in ('1','on','true') else '0'
+    specialty=clean_profile_text(request.form.get('shop_specialty',''),160)
+    if specialty is None:
+        flash('Keep shop specialty tagline within 160 characters.')
+        return redirect(url_for('shop_account' if dest_account else 'shop'))
+    if accepts_cash=='0' and accepts_upi=='0':
+        flash('Keep at least one payment method (UPI or Cash at Pickup) enabled.')
+        return redirect(url_for('shop_account' if dest_account else 'shop'))
+    for name,value in [('supports_binding',supports_binding),('accepts_cash',accepts_cash),('accepts_upi',accepts_upi),('shop_specialty',specialty)]:
+        set_shop_setting(sid,name,value)
+    log_shop_audit(sid,'shop_services_updated',f'binding={supports_binding}, cash={accepts_cash}, upi={accepts_upi}'+(f' | {specialty}' if specialty else ''))
+    db().commit()
+    flash('Shop service capabilities updated for student discovery filters.')
+    return redirect(url_for('shop_account' if dest_account else 'shop'))
+
 @app.post('/shop/queue-settings')
 @auth('shop')
 def configure_queue():
@@ -4955,6 +5091,31 @@ def admin_platform():
     payment_raw=(request.args.get('payment') or '').strip()
     oq_raw=(request.args.get('oq') or '').strip()
     esc_only=request.args.get('escalated_only')=='1'
+    sq_raw=(request.args.get('sq') or '').strip()
+    shop_status_raw=(request.args.get('shop_status') or '').strip().lower()
+    shop_cap_raw=(request.args.get('shop_cap') or '').strip().lower()
+    shop_assign_raw=(request.args.get('shop_assign') or '').strip().lower()
+    shop_caps_map={int(s['id']):shop_capability_summary(s['id']) for s in ctx['all_shops']}
+    filtered_shops=[]
+    for s in ctx['all_shops']:
+        sid_int=int(s['id'])
+        caps=shop_caps_map[sid_int]
+        is_active_shop=bool(int(s['is_active'] if 'is_active' in s.keys() else 1))
+        if sq_raw:
+            needle=sq_raw.lower()
+            hay=' '.join([str(s['name'] or ''),str(s['location'] or ''),str(s['address'] or ''),str(caps.get('shop_specialty') or '')]).lower()
+            if needle not in hay: continue
+        if shop_status_raw=='active' and not is_active_shop: continue
+        if shop_status_raw=='inactive' and is_active_shop: continue
+        if shop_assign_raw=='assigned' and not s['owner_id']: continue
+        if shop_assign_raw=='unassigned' and s['owner_id']: continue
+        if shop_cap_raw=='color' and not caps['supports_color']: continue
+        if shop_cap_raw=='a3' and not caps['supports_a3']: continue
+        if shop_cap_raw=='duplex' and not caps['supports_duplex']: continue
+        if shop_cap_raw=='binding' and not caps['supports_binding']: continue
+        if shop_cap_raw=='cash' and not caps['accepts_cash']: continue
+        if shop_cap_raw=='upi_only' and not (caps['accepts_upi'] and not caps['accepts_cash']): continue
+        filtered_shops.append(s)
     clauses=[]; params=[]
     if shop_id_raw.isdigit():
         clauses.append('COALESCE(orders.shop_id,?)=?'); params.extend([default_shop_id(),int(shop_id_raw)])
@@ -5004,6 +5165,10 @@ def admin_platform():
         shop_audits=shop_audits,
         security_summary=security_summary,
         order_financials=order_financials,
+        filtered_shops=filtered_shops,
+        shop_caps_map=shop_caps_map,
+        shop_filters={'sq':sq_raw,'shop_status':shop_status_raw,'shop_cap':shop_cap_raw,'shop_assign':shop_assign_raw},
+        can_seed_sample_shops=(not IS_PRODUCTION),
         order_filters={'shop_id':shop_id_raw,'order_status':status_raw,'payment_method':payment_method_raw,'payment':payment_raw,'oq':oq_raw,'escalated_only':esc_only},
     )
 
@@ -5058,11 +5223,27 @@ def admin_create_shop():
         owner=db().execute("SELECT id,role,status FROM users WHERE id=? AND role='shop' AND status<>'deleted'",(int(owner_raw),)).fetchone()
         if not owner: abort(400)
         owner_id=owner['id']
+    supports_binding='1' if (request.form.get('supports_binding') in ('1','on','true') or 'supports_binding' not in request.form) else '0'
+    if 'service_fields_present' in request.form:
+        supports_binding='1' if request.form.get('supports_binding') in ('1','on','true') else '0'
+        accepts_cash='1' if request.form.get('accepts_cash') in ('1','on','true') else '0'
+        accepts_upi='1' if request.form.get('accepts_upi') in ('1','on','true') else '0'
+    else:
+        accepts_cash='1'; accepts_upi='1'
+    specialty=clean_profile_text(request.form.get('shop_specialty',''),160)
+    if specialty is None:
+        flash('Keep shop specialty tagline within 160 characters.')
+        return admin_platform(),400
+    if accepts_cash=='0' and accepts_upi=='0':
+        flash('Enable at least one payment method (UPI or Cash at Pickup).')
+        return admin_platform(),400
     db().execute('BEGIN IMMEDIATE')
     if owner_id is not None:
         db().execute('UPDATE shops SET owner_id=NULL WHERE owner_id=?',(owner_id,))
     cur=db().execute('INSERT INTO shops(owner_id,name,contact_phone,contact_email,location,upi_id,is_active,address,latitude,longitude,qr_code_id) VALUES(?,?,?,?,?,?,1,?,?,?,?)',(owner_id,name,contact_phone,contact_email,location,UPI,address,lat,lng,secrets.token_urlsafe(12)))
     seed_shop_settings(cur.lastrowid)
+    for k,v in [('supports_binding',supports_binding),('accepts_cash',accepts_cash),('accepts_upi',accepts_upi),('shop_specialty',specialty)]:
+        set_shop_setting(cur.lastrowid,k,v)
     log_shop_audit(cur.lastrowid,'shop_created_by_admin',f'{name}'+(f' (owner #{owner_id})' if owner_id else ''))
     log_account_audit(owner_id,'shop_created',f'Shop #{cur.lastrowid}: {name}')
     db().commit()
@@ -5102,6 +5283,39 @@ def admin_toggle_shop(sid):
     log_account_audit(shop_row['owner_id'],'shop_status_changed',f'Shop #{sid} is_active={new_state}')
     db().commit()
     flash(f'Shop "{shop_row["name"]}" {"activated" if new_state else "deactivated"}. Historical orders preserved.')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/shops/<int:sid>/services')
+@auth('admin')
+def admin_update_shop_services(sid):
+    shop_row=shop_by_id(sid)
+    if not shop_row: abort(404)
+    supports_binding='1' if request.form.get('supports_binding') in ('1','on','true') else '0'
+    accepts_cash='1' if request.form.get('accepts_cash') in ('1','on','true') else '0'
+    accepts_upi='1' if request.form.get('accepts_upi') in ('1','on','true') else '0'
+    specialty=clean_profile_text(request.form.get('shop_specialty',''),160)
+    if specialty is None:
+        flash('Keep shop specialty tagline within 160 characters.')
+        return redirect(url_for('admin_platform'))
+    if accepts_cash=='0' and accepts_upi=='0':
+        flash('Keep at least one payment method (UPI or Cash at Pickup) enabled.')
+        return redirect(url_for('admin_platform'))
+    for k,v in [('supports_binding',supports_binding),('accepts_cash',accepts_cash),('accepts_upi',accepts_upi),('shop_specialty',specialty)]:
+        set_shop_setting(sid,k,v)
+    log_shop_audit(sid,'admin_shop_services_updated',f'binding={supports_binding}, cash={accepts_cash}, upi={accepts_upi}'+(f' | {specialty}' if specialty else ''))
+    db().commit()
+    flash(f'Updated service capabilities for "{shop_row["name"]}".')
+    return redirect(url_for('admin_platform'))
+
+@app.post('/admin/shops/seed-samples')
+@auth('admin')
+def admin_seed_sample_shops():
+    if IS_PRODUCTION:
+        abort(403)
+    res=seed_campus_shops()
+    created=sum(1 for s in res['shops'] if s['created'])
+    existing=len(res['shops'])-created
+    flash(f'Loaded sample campus shops: {created} created, {existing} already existed.')
     return redirect(url_for('admin_platform'))
 
 @app.post('/admin/announcements')
@@ -5557,6 +5771,96 @@ def setup_demo_accounts():
             if row: ensure_shop_for_owner(row['id'])
     return {'status':'ok','accounts':accounts}
 
+def seed_campus_shops(allow_in_production=False):
+    if IS_PRODUCTION and not allow_in_production:
+        raise RuntimeError('Sample shop seeding is disabled in production.')
+    specs=[
+        {
+            'email':'library.shop@campus.local','owner_name':'Central Library Express Print',
+            'name':'Central Library Express Print','location':'Central Library Ground Floor',
+            'address':'Reading Hall Wing A, Campus Road','phone':'9000010101',
+            'lat':19.0762,'lng':72.8779,
+            'settings':{'shop_open_time':'07:00','shop_close_time':'22:00','bw_page_price_paise':'150','color_page_price_paise':'700','a4_surcharge_paise':'0','a3_multiplier_bps':'200','spiral_binding_price_paise':'2500','duplex_sheet_discount_paise':'0','supports_binding':'1','accepts_cash':'1','accepts_upi':'1','shop_specialty':'Budget B&W & Fast Duplex'},
+            'printers':[
+                ('Library Duplex Laser A4',1,0,1,0,1,55,10,'available'),
+                ('Library Color Desk A4',1,1,1,0,1,24,16,'available'),
+            ],
+        },
+        {
+            'email':'engineering.shop@campus.local','owner_name':'Engineering Block Color & A3 Studio',
+            'name':'Engineering Block Color & A3 Studio','location':'Engineering Block B',
+            'address':'Lab Corridor Room 104, Tech Quad','phone':'9000010102',
+            'lat':19.0774,'lng':72.8791,
+            'settings':{'shop_open_time':'08:30','shop_close_time':'20:30','bw_page_price_paise':'200','color_page_price_paise':'600','a4_surcharge_paise':'0','a3_multiplier_bps':'200','spiral_binding_price_paise':'3500','duplex_sheet_discount_paise':'0','supports_binding':'1','accepts_cash':'1','accepts_upi':'1','shop_specialty':'HD Color, CAD & A3 Prints'},
+            'printers':[
+                ('CAD Color Laser A4/A3',1,1,1,1,1,36,28,'available'),
+            ],
+        },
+        {
+            'email':'hostel.shop@campus.local','owner_name':'Hostel Gate 24x7 Quick Copy',
+            'name':'Hostel Gate 24x7 Quick Copy','location':'North Hostel Main Gate',
+            'address':'Kiosk 3, Hostel Avenue','phone':'9000010103',
+            'lat':19.0748,'lng':72.8764,
+            'settings':{'shop_open_time':'00:00','shop_close_time':'23:59','bw_page_price_paise':'250','color_page_price_paise':'900','a4_surcharge_paise':'0','a3_multiplier_bps':'200','spiral_binding_price_paise':'3000','duplex_sheet_discount_paise':'0','supports_binding':'0','accepts_cash':'0','accepts_upi':'1','shop_specialty':'24/7 Late-Night B&W (UPI Only)'},
+            'printers':[
+                ('Night Express B&W A4',1,0,1,0,1,42,8,'available'),
+            ],
+        },
+        {
+            'email':'canteen.shop@campus.local','owner_name':'Main Canteen Thesis & Binding Hub',
+            'name':'Main Canteen Thesis & Binding Hub','location':'Student Center / Main Canteen',
+            'address':'Shop 7, Food Court Arcade','phone':'9000010104',
+            'lat':19.0755,'lng':72.8788,
+            'settings':{'shop_open_time':'08:00','shop_close_time':'21:00','bw_page_price_paise':'180','color_page_price_paise':'800','a4_surcharge_paise':'0','a3_multiplier_bps':'200','spiral_binding_price_paise':'2000','duplex_sheet_discount_paise':'20','supports_binding':'1','accepts_cash':'1','accepts_upi':'1','shop_specialty':'Lowest-Cost Spiral Binding & Bulk Jobs'},
+            'printers':[
+                ('Bulk Thesis B&W A4',1,0,1,0,1,60,12,'available'),
+                ('Color Studio A4/A3',1,1,1,1,1,30,20,'available'),
+            ],
+        },
+        {
+            'email':'design.shop@campus.local','owner_name':'Architecture & Design Plotter Lab',
+            'name':'Architecture & Design Plotter Lab','location':'Design Studio Block D',
+            'address':'Atelier Floor 2, South Campus','phone':'9000010105',
+            'lat':19.0781,'lng':72.8770,
+            'settings':{'shop_open_time':'09:00','shop_close_time':'19:00','bw_page_price_paise':'300','color_page_price_paise':'550','a4_surcharge_paise':'0','a3_multiplier_bps':'150','spiral_binding_price_paise':'4000','duplex_sheet_discount_paise':'0','supports_binding':'1','accepts_cash':'1','accepts_upi':'1','shop_specialty':'Cheapest Color & A3 Presentation Sheets'},
+            'printers':[
+                ('Heavy-Stock Plotter A4/A3',1,1,1,1,0,26,22,'available'),
+            ],
+        },
+    ]
+    env_pw=(os.getenv('DEMO_SHOP_PASSWORD') or '').strip()
+    results=[]
+    for spec in specs:
+        existing_shop=db().execute('SELECT id,name FROM shops WHERE contact_email=? OR name=? LIMIT 1',(spec['email'],spec['name'])).fetchone()
+        if existing_shop:
+            results.append({'shop_id':int(existing_shop['id']),'name':existing_shop['name'],'email':spec['email'],'created':False})
+            continue
+        owner=db().execute('SELECT id,role FROM users WHERE email=?',(spec['email'],)).fetchone()
+        if owner:
+            owner_id=int(owner['id'])
+        else:
+            pw=env_pw if 8<=len(env_pw)<=128 else secrets.token_urlsafe(12)
+            cur_u=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,'shop','active',CURRENT_TIMESTAMP)",(spec['owner_name'],spec['email'],generate_password_hash(pw)))
+            owner_id=cur_u.lastrowid
+            log_account_audit(owner_id,'sample_shopkeeper_created',f'{spec["email"]} ({spec["name"]})',actor_id=owner_id,actor_role='cli')
+        cur_s=db().execute(
+            'INSERT INTO shops(owner_id,name,contact_phone,contact_email,location,upi_id,is_active,address,latitude,longitude,qr_code_id) VALUES(?,?,?,?,?,?,1,?,?,?,?)',
+            (owner_id,spec['name'],spec['phone'],spec['email'],spec['location'],UPI,spec['address'],spec['lat'],spec['lng'],secrets.token_urlsafe(12)),
+        )
+        sid=cur_s.lastrowid
+        db().execute('INSERT OR IGNORE INTO shop_settings(shop_id,name,value) SELECT ?,name,value FROM app_settings',(sid,))
+        for k,v in spec['settings'].items():
+            set_shop_setting(sid,k,v)
+        for p_name,s_bw,s_col,s_a4,s_a3,s_dup,bw_ppm,col_ppm,p_status in spec['printers']:
+            db().execute(
+                'INSERT INTO printers(shop_id,name,supports_bw,supports_color,supports_a4,supports_a3,supports_duplex,bw_ppm,color_ppm,status,status_note,is_active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
+                (sid,p_name,s_bw,s_col,s_a4,s_a3,s_dup,bw_ppm,col_ppm,p_status,''),
+            )
+        log_shop_audit(sid,'sample_shop_seeded',f'{spec["name"]} ({spec["settings"]["shop_specialty"]})',actor_id=owner_id)
+        results.append({'shop_id':int(sid),'name':spec['name'],'email':spec['email'],'created':True})
+    db().commit()
+    return {'status':'ok','shops':results}
+
 @app.cli.command('cleanup-pdfs')
 @click.option('--dry-run',is_flag=True,help='Report eligible PDFs without deleting files.')
 def cleanup_pdfs_command(dry_run):
@@ -5581,6 +5885,13 @@ def bootstrap_admin_command(reset_password):
 def setup_demo_accounts_command():
     try:
         click.echo(json.dumps(setup_demo_accounts()))
+    except (RuntimeError,ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+@app.cli.command('seed-campus-shops')
+def seed_campus_shops_command():
+    try:
+        click.echo(json.dumps(seed_campus_shops()))
     except (RuntimeError,ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -5628,6 +5939,13 @@ if __name__=='__main__':
         with app.app_context():
             try:
                 print(json.dumps(setup_demo_accounts()))
+            except (RuntimeError,ValueError) as exc:
+                print(json.dumps({'status':'error','error':str(exc)}),file=sys.stderr)
+                sys.exit(1)
+    elif len(sys.argv)>1 and sys.argv[1]=='seed-campus-shops':
+        with app.app_context():
+            try:
+                print(json.dumps(seed_campus_shops()))
             except (RuntimeError,ValueError) as exc:
                 print(json.dumps({'status':'error','error':str(exc)}),file=sys.stderr)
                 sys.exit(1)
