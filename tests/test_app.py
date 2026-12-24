@@ -5380,6 +5380,16 @@ class CampusPrintWorkflowTests(unittest.TestCase):
             self.assertFalse(lib_svc["accepts_cash"])
             self.assertTrue(lib_svc["supports_binding"])
 
+        # Authenticated admin can also run idempotent shop seeding when IS_PRODUCTION=True; non-admins remain 403
+        with patch.object(campusprint, "IS_PRODUCTION", True):
+            prod_page = self.client.get("/admin/platform")
+            self.assertIn(b"Load 5 sample campus shops", prod_page.data)
+            prod_seed = self.post("/admin/shops/seed-samples")
+            self.assertIn(b"0 created, 5 already existed", prod_seed.data)
+        self.login("other@example.test", "other-password")
+        with patch.object(campusprint, "IS_PRODUCTION", True):
+            self.assertEqual(self.post("/admin/shops/seed-samples").status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

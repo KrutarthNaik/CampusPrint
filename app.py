@@ -5168,7 +5168,7 @@ def admin_platform():
         filtered_shops=filtered_shops,
         shop_caps_map=shop_caps_map,
         shop_filters={'sq':sq_raw,'shop_status':shop_status_raw,'shop_cap':shop_cap_raw,'shop_assign':shop_assign_raw},
-        can_seed_sample_shops=(not IS_PRODUCTION),
+        can_seed_sample_shops=True,
         order_filters={'shop_id':shop_id_raw,'order_status':status_raw,'payment_method':payment_method_raw,'payment':payment_raw,'oq':oq_raw,'escalated_only':esc_only},
     )
 
@@ -5310,9 +5310,7 @@ def admin_update_shop_services(sid):
 @app.post('/admin/shops/seed-samples')
 @auth('admin')
 def admin_seed_sample_shops():
-    if IS_PRODUCTION:
-        abort(403)
-    res=seed_campus_shops()
+    res=seed_campus_shops(allow_in_production=True)
     created=sum(1 for s in res['shops'] if s['created'])
     existing=len(res['shops'])-created
     flash(f'Loaded sample campus shops: {created} created, {existing} already existed.')
@@ -5828,7 +5826,9 @@ def seed_campus_shops(allow_in_production=False):
             ],
         },
     ]
-    env_pw=(os.getenv('DEMO_SHOP_PASSWORD') or '').strip()
+    env_pw='' if IS_PRODUCTION else (os.getenv('DEMO_SHOP_PASSWORD') or '').strip()
+    in_req=has_request_context() and bool(session.get('uid'))
+    actor_role='admin' if (in_req and session.get('role')=='admin') else 'cli'
     results=[]
     for spec in specs:
         existing_shop=db().execute('SELECT id,name FROM shops WHERE contact_email=? OR name=? LIMIT 1',(spec['email'],spec['name'])).fetchone()
@@ -5842,7 +5842,8 @@ def seed_campus_shops(allow_in_production=False):
             pw=env_pw if 8<=len(env_pw)<=128 else secrets.token_urlsafe(12)
             cur_u=db().execute("INSERT INTO users(name,email,password,role,status,created) VALUES(?,?,?,'shop','active',CURRENT_TIMESTAMP)",(spec['owner_name'],spec['email'],generate_password_hash(pw)))
             owner_id=cur_u.lastrowid
-            log_account_audit(owner_id,'sample_shopkeeper_created',f'{spec["email"]} ({spec["name"]})',actor_id=owner_id,actor_role='cli')
+            audit_actor=session.get('uid') if in_req else owner_id
+            log_account_audit(owner_id,'sample_shopkeeper_created',f'{spec["email"]} ({spec["name"]})',actor_id=audit_actor,actor_role=actor_role)
         cur_s=db().execute(
             'INSERT INTO shops(owner_id,name,contact_phone,contact_email,location,upi_id,is_active,address,latitude,longitude,qr_code_id) VALUES(?,?,?,?,?,?,1,?,?,?,?)',
             (owner_id,spec['name'],spec['phone'],spec['email'],spec['location'],UPI,spec['address'],spec['lat'],spec['lng'],secrets.token_urlsafe(12)),
@@ -5856,7 +5857,8 @@ def seed_campus_shops(allow_in_production=False):
                 'INSERT INTO printers(shop_id,name,supports_bw,supports_color,supports_a4,supports_a3,supports_duplex,bw_ppm,color_ppm,status,status_note,is_active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
                 (sid,p_name,s_bw,s_col,s_a4,s_a3,s_dup,bw_ppm,col_ppm,p_status,''),
             )
-        log_shop_audit(sid,'sample_shop_seeded',f'{spec["name"]} ({spec["settings"]["shop_specialty"]})',actor_id=owner_id)
+        audit_actor=session.get('uid') if in_req else owner_id
+        log_shop_audit(sid,'sample_shop_seeded',f'{spec["name"]} ({spec["settings"]["shop_specialty"]})',actor_id=audit_actor)
         results.append({'shop_id':int(sid),'name':spec['name'],'email':spec['email'],'created':True})
     db().commit()
     return {'status':'ok','shops':results}
@@ -5889,9 +5891,10 @@ def setup_demo_accounts_command():
         raise click.ClickException(str(exc)) from exc
 
 @app.cli.command('seed-campus-shops')
-def seed_campus_shops_command():
+@click.option('--allow-production',is_flag=True,help='Allow seeding the 5 campus sample shops in production.')
+def seed_campus_shops_command(allow_production):
     try:
-        click.echo(json.dumps(seed_campus_shops()))
+        click.echo(json.dumps(seed_campus_shops(allow_in_production=allow_production)))
     except (RuntimeError,ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -5943,9 +5946,10 @@ if __name__=='__main__':
                 print(json.dumps({'status':'error','error':str(exc)}),file=sys.stderr)
                 sys.exit(1)
     elif len(sys.argv)>1 and sys.argv[1]=='seed-campus-shops':
+        allow_prod='--allow-production' in sys.argv[2:]
         with app.app_context():
             try:
-                print(json.dumps(seed_campus_shops()))
+                print(json.dumps(seed_campus_shops(allow_in_production=allow_prod)))
             except (RuntimeError,ValueError) as exc:
                 print(json.dumps({'status':'error','error':str(exc)}),file=sys.stderr)
                 sys.exit(1)
